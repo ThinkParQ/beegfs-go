@@ -124,3 +124,50 @@ func (n *MockNode) UpdateWork(request *flex.UpdateWorkRequest) (*flex.Work, erro
 		Status:    status,
 	}.Build(), args.Error(1)
 }
+
+// VerifyBackend behaves like BeeSyncNode.VerifyBackend. A node with no expectation for
+// VerifyBackend passes every verify, as most tests never verify. A test that registers one decides
+// the note and the error.
+func (n *MockNode) VerifyBackend(ctx context.Context, backend *flex.RemoteStorageTarget) (string, error) {
+	if _, ok := n.beginRPC(); !ok {
+		return "", ErrNodeNotConnected
+	}
+	defer n.rpcWG.Done()
+	if !n.hasExpectation("VerifyBackend") {
+		return "", nil
+	}
+	args := n.Called(backend)
+	return args.String(0), args.Error(1)
+}
+
+// UpdateConfig behaves like BeeSyncNode.UpdateConfig. Most tests never push a configuration, so a
+// node with no expectation for UpdateConfig accepts every push. A test that registers one decides
+// the result, and an error places the node offline as a real node's would.
+func (n *MockNode) UpdateConfig(request *flex.UpdateConfigRequest) (string, error) {
+	if _, ok := n.beginRPC(); !ok {
+		return "", ErrNodeNotConnected
+	}
+	defer n.rpcWG.Done()
+	if !n.hasExpectation("UpdateConfig") {
+		return "", nil
+	}
+	err := n.Called(request).Error(0)
+	if err != nil {
+		select {
+		case n.rpcErr <- err:
+		default:
+		}
+	}
+	return "", err
+}
+
+// hasExpectation reports whether the test registered an expectation for method. A method a test
+// may leave out uses it to decide between its default and the expectation.
+func (n *MockNode) hasExpectation(method string) bool {
+	for _, call := range n.ExpectedCalls {
+		if call.Method == method {
+			return true
+		}
+	}
+	return false
+}

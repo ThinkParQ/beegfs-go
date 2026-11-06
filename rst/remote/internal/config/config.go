@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 
@@ -77,8 +78,7 @@ func (c *AppConfig) NewEmptyInstance() configmgr.Configurable {
 }
 
 func (c *AppConfig) UpdateAllowed(newConfig configmgr.Configurable) error {
-	// TODO: https://github.com/ThinkParQ/bee-remote/issues/29.
-	// At least allow RST configuration to be dynamically updated.
+	// Remote keeps its targets in job.rst-db, so a reload of this file never changes them.
 	return nil
 }
 
@@ -92,7 +92,15 @@ func (c *AppConfig) ValidateConfig() error {
 
 	var multiErr types.MultiError
 	if c.Job.PathDBPath == "" {
-		multiErr.Errors = append(multiErr.Errors, fmt.Errorf("job.path-db-path must be set to a valid path (provided path: '%s')", c.Job.PathDBPath))
+		multiErr.Errors = append(multiErr.Errors, fmt.Errorf("job.path-db must be set to a valid path (provided path: '%s')", c.Job.PathDBPath))
+	}
+	// rst-db defaults to rst.badger next to path-db, so a site that keeps path-db on lasting storage
+	// keeps its targets too. An empty database would import the TOML file again, and lose every
+	// delete record, so a deleted target's ID could be handed out again while stubs still name it.
+	// The path is cleaned first: filepath.Dir of "/x/path.badger/" is "/x/path.badger", which would
+	// put rst.badger inside path-db.
+	if c.Job.RSTDBPath == "" && c.Job.PathDBPath != "" {
+		c.Job.RSTDBPath = filepath.Join(filepath.Dir(filepath.Clean(c.Job.PathDBPath)), "rst.badger")
 	}
 
 	// The cleaned state root is written back so everything downstream, including the value sent to
@@ -111,9 +119,6 @@ func (c *AppConfig) ValidateConfig() error {
 	if c.Job.MaxJobEntriesPerRST < c.Job.MinJobEntriesPerRST {
 		return fmt.Errorf("the job.max-job-entries-per-rst (%d) cannot be less than the job.min-job-entries-per-rst (%d)", c.Job.MaxJobEntriesPerRST, c.Job.MinJobEntriesPerRST)
 	}
-
-	// TODO: https://github.com/ThinkParQ/bee-remote/issues/29
-	// At least add checks for RST configuration before allowing it to be updated dynamically.
 
 	if len(multiErr.Errors) > 0 {
 		return &multiErr
@@ -148,9 +153,9 @@ func (c *AppConfig) ValidateConfig() error {
 // The methodology adopted here draws inspiration from:
 // https://sagikazarmark.hu/blog/decoding-custom-formats-with-viper/.
 //
-// IMPORTANT: When a new RST type is added to `beegfs.proto` it must also be
-// added to rst.SupportedRSTTypes before configuration for the new RST type will
-// be unmarshalled from the AppConfig.
+// IMPORTANT: When a new RST type is added to `flex.proto` it must also
+// implement and register an rst.TargetType before configuration for the new RST
+// type will be unmarshalled from the AppConfig.
 func SetRSTTypeHook() mapstructure.DecodeHookFuncType {
 
 	return func(
@@ -165,8 +170,7 @@ func SetRSTTypeHook() mapstructure.DecodeHookFuncType {
 			case reflect.Map:
 				if tmpData, ok := data.(map[string]any); ok {
 					for key, config := range tmpData {
-						if constructor, exists := rst.SupportedRSTTypes[key]; exists {
-							newType, newTypeField := constructor()
+						if newType, newTypeField, exists := rst.TOMLDecodeTarget(key); exists {
 							if _, alreadyExists := tmpData["Type"]; alreadyExists {
 								return nil, fmt.Errorf("cannot mix configuration for different types of remote storage targets on the same target")
 							}

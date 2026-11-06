@@ -2,10 +2,12 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/thinkparq/beegfs-go/common/beegfs/beegrpc"
@@ -23,6 +25,11 @@ type BeeSyncNode struct {
 	*baseNode
 	conn   *grpc.ClientConn
 	client flex.WorkerNodeClient
+	// remote is the Remote address the last successful connect sent to the node. connect
+	// resolves an unspecified listen address (such as 0.0.0.0) to the address the node can reach,
+	// and UpdateConfig must send that same address, so the node keeps its connection to Remote.
+	// connect writes it from the Handle goroutine while UpdateConfig reads it from others.
+	remote atomic.Pointer[flex.BeeRemoteNode]
 }
 
 var _ Worker = &BeeSyncNode{}
@@ -108,10 +115,9 @@ func (n *BeeSyncNode) connect(ctx context.Context, config *flex.UpdateConfigRequ
 		return err
 	}
 
-	// The node received the config but rejected it. This usually needs an operator to fix the
-	// configuration, but the caller still retries with backoff in case the node recovers.
-	if configureResp.GetResult() != flex.UpdateConfigResponse_SUCCESS {
-		return fmt.Errorf("%w: %s: %s", ErrConfigRejected, configureResp.GetResult(), configureResp.GetMessage())
+	// A rejected config fails the attempt, and the caller retries with backoff.
+	if _, err := acceptedConfig(configureResp); err != nil {
+		return err
 	}
 
 	updateWRResp, err := n.client.BulkUpdateWork(ctx, bulkUpdate)
@@ -125,7 +131,84 @@ func (n *BeeSyncNode) connect(ctx context.Context, config *flex.UpdateConfigRequ
 		return fmt.Errorf("bulk update of work requests on node failed with message %s", updateWRResp.GetMessage())
 	}
 
+	n.remote.Store(config.GetBeeRemote())
 	return nil
+}
+
+func (n *BeeSyncNode) UpdateConfig(request *flex.UpdateConfigRequest) (string, error) {
+	if _, ok := n.beginRPC(); !ok {
+		return "", ErrNodeNotConnected
+	}
+	defer n.rpcWG.Done()
+
+	request = proto.Clone(request).(*flex.UpdateConfigRequest)
+	request.SetNodeId(n.GetID())
+	if remote := n.remote.Load(); remote != nil {
+		request.SetBeeRemote(remote)
+	}
+
+	// Remote waits for every node before it answers the admin who made the change, so one node
+	// that never answers must not hold that answer forever.
+	ctx, cancel := context.WithTimeout(n.rpcCtx, connectTimeout)
+	defer cancel()
+	resp, err := n.client.UpdateConfig(ctx, request)
+	var note string
+	if err == nil {
+		note, err = acceptedConfig(resp)
+	}
+	if err != nil {
+		// Place the node offline (see Worker.UpdateConfig).
+		n.reportError(err)
+		return "", err
+	}
+	return note, nil
+}
+
+// acceptedConfig reads a node's answer to a configuration push. It returns:
+//   - "" for SUCCESS: the node applied every target.
+//   - The node's message for PARTIAL: the node applied the configuration, but could not set up the
+//     targets the message lists. The node fails work on those and runs the rest. Remote treats it
+//     as applied, and shows the message to the admin.
+//   - An error wrapping ErrConfigRejected for any other answer: the node kept what it held.
+func acceptedConfig(resp *flex.UpdateConfigResponse) (note string, err error) {
+	switch resp.GetResult() {
+	case flex.UpdateConfigResponse_SUCCESS:
+		return "", nil
+	case flex.UpdateConfigResponse_PARTIAL:
+		return resp.GetMessage(), nil
+	}
+	return "", fmt.Errorf("%w: %s: %s", ErrConfigRejected, resp.GetResult(), resp.GetMessage())
+}
+
+// VerifyBackend sends backend to the node, which contacts the backend's store. The deadline comes
+// from ctx, which Remote sets per node. It is also cancelled when the node disconnects.
+func (n *BeeSyncNode) VerifyBackend(ctx context.Context, backend *flex.RemoteStorageTarget) (string, error) {
+	if _, ok := n.beginRPC(); !ok {
+		return "", ErrNodeNotConnected
+	}
+	defer n.rpcWG.Done()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(n.rpcCtx, cancel)
+	defer stop()
+	resp, err := n.client.VerifyBackend(ctx, &flex.VerifyBackendRequest{Backend: backend})
+	switch status.Code(err) {
+	case codes.Unimplemented:
+		return "", ErrVerifyUnsupported
+	case codes.Unavailable:
+		// The node is gone, such as a sync process that just stopped, but Remote has not noticed
+		// yet and still counts it as connected. That says nothing about the backend, so it is
+		// reported like any node that is not connected, not as a failed check.
+		return "", fmt.Errorf("%w: %s", ErrNodeNotConnected, err)
+	}
+	if err != nil {
+		return "", fmt.Errorf("the request to the node failed: %w", err)
+	}
+	if !resp.GetOk() {
+		return "", errors.New(resp.GetMessage())
+	}
+	return resp.GetMessage(), nil
 }
 
 func (n *BeeSyncNode) heartbeat(ctx context.Context, request *flex.HeartbeatRequest) (*flex.HeartbeatResponse, error) {

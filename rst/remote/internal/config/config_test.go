@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-viper/mapstructure/v2"
@@ -15,6 +16,30 @@ import (
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/job"
 	"github.com/thinkparq/protobuf/go/flex"
 )
+
+// loadConfig writes body to a temporary config file and loads it the way beegfs-remote does.
+func loadConfig(t *testing.T, body string) (*AppConfig, error) {
+	t.Helper()
+	cfgFile := filepath.Join(t.TempDir(), "beegfs-remote.toml")
+	require.NoError(t, os.WriteFile(cfgFile, []byte(body), 0644))
+	flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	flags.String(configmgr.FlagConfigFile, cfgFile, "")
+	cfgMgr, err := configmgr.New(flags, "BEEREMOTE_", &AppConfig{}, SetRSTTypeHook())
+	if err != nil {
+		return nil, err
+	}
+	cfg, ok := cfgMgr.Get().(*AppConfig)
+	require.True(t, ok, "expected the config manager to return an *AppConfig")
+	return cfg, nil
+}
+
+// mustLoadConfig is loadConfig for a body that must load.
+func mustLoadConfig(t *testing.T, body string) *AppConfig {
+	t.Helper()
+	cfg, err := loadConfig(t, body)
+	require.NoError(t, err)
+	return cfg
+}
 
 func TestValidateServiceName(t *testing.T) {
 	t.Run("empty service-name with OTLP enabled returns error", func(t *testing.T) {
@@ -85,25 +110,8 @@ min-job-entries-per-rst = 2
 max-job-entries-per-rst = 4
 `
 
-	// loadCfg writes body to a temporary config file and loads it the way beegfs-remote does.
-	loadCfg := func(t *testing.T, body string) (*AppConfig, error) {
-		t.Helper()
-		cfgFile := filepath.Join(t.TempDir(), "beegfs-remote.toml")
-		require.NoError(t, os.WriteFile(cfgFile, []byte(body), 0644))
-		flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
-		flags.String(configmgr.FlagConfigFile, cfgFile, "")
-
-		cfgMgr, err := configmgr.New(flags, "BEEREMOTE_", &AppConfig{}, SetRSTTypeHook())
-		if err != nil {
-			return nil, err
-		}
-		cfg, ok := cfgMgr.Get().(*AppConfig)
-		require.True(t, ok, "expected the config manager to return an *AppConfig")
-		return cfg, nil
-	}
-
 	t.Run("a config file setting the deprecated key still parses", func(t *testing.T) {
-		cfg, err := loadCfg(t, baseCfg+"request-queue-depth = 2048\n")
+		cfg, err := loadConfig(t, baseCfg+"request-queue-depth = 2048\n")
 		require.NoError(t, err)
 		//lint:ignore SA1019 asserting the deprecated field still decodes is the point of this test.
 		assert.Equal(t, 2048, cfg.Job.RequestQueueDepth)
@@ -112,7 +120,7 @@ max-job-entries-per-rst = 4
 	// Without this case the one above would keep passing if strict decoding were ever turned off,
 	// which would leave the guard above asserting nothing.
 	t.Run("an unknown key in the same section is still rejected", func(t *testing.T) {
-		_, err := loadCfg(t, baseCfg+"not-a-real-setting = 1\n")
+		_, err := loadConfig(t, baseCfg+"not-a-real-setting = 1\n")
 		require.Error(t, err)
 	})
 }
@@ -138,22 +146,6 @@ name = "xtreemstore"
   retryDelay = "45s"
 `
 
-	loadCfg := func(t *testing.T, body string) (*AppConfig, error) {
-		t.Helper()
-		cfgFile := filepath.Join(t.TempDir(), "beegfs-remote.toml")
-		require.NoError(t, os.WriteFile(cfgFile, []byte(body), 0644))
-		flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
-		flags.String(configmgr.FlagConfigFile, cfgFile, "")
-
-		cfgMgr, err := configmgr.New(flags, "BEEREMOTE_", &AppConfig{}, SetRSTTypeHook())
-		if err != nil {
-			return nil, err
-		}
-		cfg, ok := cfgMgr.Get().(*AppConfig)
-		require.True(t, ok, "expected the config manager to return an *AppConfig")
-		return cfg, nil
-	}
-
 	getOperation := func(t *testing.T, cfg *AppConfig) flex.RemoteStorageTarget_XtreemStore_BulkOperation_Operation {
 		t.Helper()
 		require.Len(t, cfg.RemoteStorageTargets, 1)
@@ -163,26 +155,26 @@ name = "xtreemstore"
 	}
 
 	t.Run("an enum value name decodes to that value", func(t *testing.T) {
-		cfg, err := loadCfg(t, baseCfg+`  operation = "EFFICIENT_RETRIEVE"`+"\n")
+		cfg, err := loadConfig(t, baseCfg+`  operation = "EFFICIENT_RETRIEVE"`+"\n")
 		require.NoError(t, err)
 		assert.Equal(t, flex.RemoteStorageTarget_XtreemStore_BulkOperation_EFFICIENT_RETRIEVE, getOperation(t, cfg))
 	})
 
 	// Keys elsewhere in the RST configuration are matched ignoring case and "-", so values are too.
 	t.Run("an enum value name is matched ignoring case and separators", func(t *testing.T) {
-		cfg, err := loadCfg(t, baseCfg+`  operation = "efficient-retrieve"`+"\n")
+		cfg, err := loadConfig(t, baseCfg+`  operation = "efficient-retrieve"`+"\n")
 		require.NoError(t, err)
 		assert.Equal(t, flex.RemoteStorageTarget_XtreemStore_BulkOperation_EFFICIENT_RETRIEVE, getOperation(t, cfg))
 	})
 
 	t.Run("a numeric enum value still decodes", func(t *testing.T) {
-		cfg, err := loadCfg(t, baseCfg+"  operation = 1\n")
+		cfg, err := loadConfig(t, baseCfg+"  operation = 1\n")
 		require.NoError(t, err)
 		assert.Equal(t, flex.RemoteStorageTarget_XtreemStore_BulkOperation_EFFICIENT_RETRIEVE, getOperation(t, cfg))
 	})
 
 	t.Run("a name that is not an enum value is rejected and lists the valid names", func(t *testing.T) {
-		_, err := loadCfg(t, baseCfg+`  operation = "not-an-operation"`+"\n")
+		_, err := loadConfig(t, baseCfg+`  operation = "not-an-operation"`+"\n")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "EFFICIENT_RETRIEVE")
 	})
@@ -262,27 +254,15 @@ path-db = "/var/lib/beegfs/remote/path.badger"
 min-job-entries-per-rst = 2
 max-job-entries-per-rst = 4
 `
-	loadCfg := func(t *testing.T, body string) *AppConfig {
-		t.Helper()
-		cfgFile := filepath.Join(t.TempDir(), "beegfs-remote.toml")
-		require.NoError(t, os.WriteFile(cfgFile, []byte(body), 0644))
-		flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
-		flags.String(configmgr.FlagConfigFile, cfgFile, "")
-		cfgMgr, err := configmgr.New(flags, "BEEREMOTE_", &AppConfig{}, SetRSTTypeHook())
-		require.NoError(t, err)
-		cfg, ok := cfgMgr.Get().(*AppConfig)
-		require.True(t, ok)
-		return cfg
-	}
 
 	t.Run("absent keys decode to nil", func(t *testing.T) {
-		cfg := loadCfg(t, baseCfg)
+		cfg := mustLoadConfig(t, baseCfg)
 		assert.Nil(t, cfg.Auth.AuthFile)
 		assert.Nil(t, cfg.Auth.AuthDisable)
 	})
 
 	t.Run("keys in the config file decode to set values", func(t *testing.T) {
-		cfg := loadCfg(t, baseCfg+"[auth]\nauth-file = \"/run/secrets/conn.auth\"\nauth-disable = false\n")
+		cfg := mustLoadConfig(t, baseCfg+"[auth]\nauth-file = \"/run/secrets/conn.auth\"\nauth-disable = false\n")
 		require.NotNil(t, cfg.Auth.AuthFile)
 		assert.Equal(t, "/run/secrets/conn.auth", *cfg.Auth.AuthFile)
 		require.NotNil(t, cfg.Auth.AuthDisable)
@@ -291,7 +271,7 @@ max-job-entries-per-rst = 4
 
 	t.Run("environment variables decode to set values", func(t *testing.T) {
 		t.Setenv("BEEREMOTE_AUTH__AUTH_DISABLE", "true")
-		cfg := loadCfg(t, baseCfg)
+		cfg := mustLoadConfig(t, baseCfg)
 		require.NotNil(t, cfg.Auth.AuthDisable)
 		assert.True(t, *cfg.Auth.AuthDisable)
 		assert.Nil(t, cfg.Auth.AuthFile)
@@ -312,18 +292,23 @@ path-db = "/var/lib/beegfs/remote/path.badger"
 min-job-entries-per-rst = 2
 max-job-entries-per-rst = 4
 `
-	cfgFile := filepath.Join(t.TempDir(), "beegfs-remote.toml")
-	require.NoError(t, os.WriteFile(cfgFile, []byte(body), 0644))
-	flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
-	flags.String(configmgr.FlagConfigFile, cfgFile, "")
-	cfgMgr, err := configmgr.New(flags, "BEEREMOTE_", &AppConfig{}, SetRSTTypeHook())
-	require.NoError(t, err)
-	cfg, ok := cfgMgr.Get().(*AppConfig)
-	require.True(t, ok)
-
+	cfg := mustLoadConfig(t, body)
 	authFile, authDisable := cfg.Management.AuthFile, cfg.Management.AuthDisable
 	assert.Equal(t, "/etc/beegfs/old.auth", authFile)
 	assert.True(t, authDisable)
 	assert.Nil(t, cfg.Auth.AuthFile, "the deprecated settings must not fill in [auth]")
 	assert.Nil(t, cfg.Auth.AuthDisable, "the deprecated settings must not fill in [auth]")
+}
+
+func TestRSTDBDefaultsNextToPathDB(t *testing.T) {
+	const job = `
+[job]
+path-db = "/data/remote/path.badger"
+min-job-entries-per-rst = 2
+max-job-entries-per-rst = 4
+`
+	assert.Equal(t, "/data/remote/rst.badger", mustLoadConfig(t, job).Job.RSTDBPath, "rst-db lives wherever path-db does")
+	assert.Equal(t, "/elsewhere/rst.badger", mustLoadConfig(t, job+`rst-db = "/elsewhere/rst.badger"`+"\n").Job.RSTDBPath, "an explicit rst-db is kept")
+	slashed := strings.Replace(job, `path.badger"`, `path.badger/"`, 1)
+	assert.Equal(t, "/data/remote/rst.badger", mustLoadConfig(t, slashed).Job.RSTDBPath, "a trailing slash on path-db does not put rst-db inside it")
 }
