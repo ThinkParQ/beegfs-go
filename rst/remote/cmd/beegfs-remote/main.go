@@ -16,12 +16,14 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/thinkparq/beegfs-go/common/beegfs/beegrpc"
 	"github.com/thinkparq/beegfs-go/common/configmgr"
+	"github.com/thinkparq/beegfs-go/common/filesystem"
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/registry"
 	"github.com/thinkparq/beegfs-go/common/rst"
 	"github.com/thinkparq/beegfs-go/common/telemetry"
 	ctl "github.com/thinkparq/beegfs-go/ctl/pkg/config"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/ctl/procfs"
+	"github.com/thinkparq/beegfs-go/rst/internal/connauth"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/config"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/job"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/server"
@@ -58,6 +60,7 @@ var capabilities = map[string]*flex.Feature{
 	registry.FeatureSyncDrain:                nil,
 	registry.FeatureRemoteLockRelease:        nil,
 	registry.FeatureReserveBeforeLock:        nil,
+	registry.FeatureConnAuth:                 nil,
 }
 
 func main() {
@@ -69,6 +72,8 @@ func main() {
 	pflag.Bool("version", false, "Print the version then exit.")
 	pflag.String("cfg-file", "", "The path to the a configuration file (can be omitted to set all configuration using flags and/or environment variables). When Remote Storage Targets are configured using a file, they can be updated without restarting the application.")
 	pflag.String("mount-point", "", "The path where BeeGFS is mounted.")
+	pflag.String("auth.auth-file", "", "Read the connection authentication secret from this file instead of the file the BeeGFS client of mount-point reports. Only needed when the client's settings or its auth file cannot be read, such as in a container.")
+	pflag.Bool("auth.auth-disable", false, "Run without connection authentication when the settings of the BeeGFS client of mount-point cannot be read. Only for file systems that do not use connection authentication.")
 	pflag.String("service-name", "beegfs-remote", "Service name used in telemetry resource attributes.")
 	pflag.String("log.type", "stderr", "Where log messages should be sent ('stderr', 'stdout', 'syslog', 'logfile').")
 	pflag.String("log.file", "/var/log/beegfs/beegfs-remote.log", "The path to the desired log file when logType is 'log.file' (if needed the directory and all parent directories will be created).")
@@ -99,8 +104,6 @@ func main() {
 	pflag.String("management.tls-cert-file", "/etc/beegfs/cert.pem", "Use the specified certificate to verify and encrypt gRPC traffic to the Management node. Leave empty to only use the system's default certificate pool.")
 	pflag.Bool("management.tls-disable-verification", false, "Disable TLS verification for gRPC communication to the Management node.")
 	pflag.Bool("management.tls-disable", false, "Disable TLS entirely for gRPC communication to the Management node.")
-	pflag.String("management.auth-file", "/etc/beegfs/conn.auth", "The file containing the shared secret for BeeGFS connection authentication.")
-	pflag.Bool("management.auth-disable", false, "Disable BeeGFS connection authentication (not recommended).")
 	pflag.String("server.address", "0.0.0.0:9010", "The hostname:port where this Remote node should listen for job requests from the BeeGFS CTL tool.")
 	pflag.String("server.tls-cert-file", "/etc/beegfs/cert.pem", "Path to a certificate file that provides the identify of this Remote node's gRPC server.")
 	pflag.String("server.tls-key-file", "/etc/beegfs/key.pem", "Path to the key file belonging to the certificate for this Remote node's gRPC server.")
@@ -124,6 +127,11 @@ func main() {
 	// and prints a warning if it is set on the command line.
 	pflag.Int("job.request-queue-depth", deprecatedRequestQueueDepth, "Deprecated: no longer used.")
 	pflag.CommandLine.MarkDeprecated("job.request-queue-depth", "it is no longer used and will be removed in a future release")
+	// No default, so empty means unset.
+	pflag.String("management.auth-file", "", "Deprecated: connection authentication follows the BeeGFS client of mount-point.")
+	pflag.CommandLine.MarkDeprecated("management.auth-file", "connection authentication now follows the BeeGFS client of mount-point")
+	pflag.Bool("management.auth-disable", false, "Deprecated: connection authentication follows the BeeGFS client of mount-point.")
+	pflag.CommandLine.MarkDeprecated("management.auth-disable", "connection authentication now follows the BeeGFS client of mount-point")
 
 	pflag.CommandLine.SortFlags = false
 	pflag.Usage = func() {
@@ -212,6 +220,7 @@ Using environment variables:
 	if initialCfg.Job.RequestQueueDepth != deprecatedRequestQueueDepth {
 		logger.Warn("the job.request-queue-depth setting is deprecated and no longer has any effect (it will be removed in a future release)")
 	}
+	warnDeprecatedMgmtdAuth(logger, initialCfg.Management)
 
 	err = ctl.InitLoggerFromExternal(logger.With(zap.String("component", "ctl")))
 	if err != nil {
@@ -220,6 +229,18 @@ Using environment variables:
 
 	cfgMgr.AddListener(logger)
 
+	// CTL is configured once, so the connection authentication state must be known before that.
+	// It follows the BeeGFS client of mount-point, with [auth] only as a fallback (see package
+	// connauth). FromMount needs the root of the mount, and ctl.BeeGFSClient cannot find it before
+	// CTL is configured. NewFromPath finds it the same way ctl.BeeGFSClient does below.
+	authMount, err := filesystem.NewFromPath(initialCfg.MountPoint)
+	if err != nil {
+		logger.Fatal("unable to access BeeGFS mount point", zap.Error(err))
+	}
+	authState, err := connauth.FromMount(context.Background(), authMount.GetMountPath(), initialCfg.Auth, logger)
+	if err != nil {
+		logger.Fatal("unable to determine BeeGFS connection authentication", zap.Error(err))
+	}
 	err = ctl.InitViperFromExternal(
 		ctl.GlobalConfig{
 			MgmtdAddress:                initialCfg.Management.Address,
@@ -227,8 +248,8 @@ Using environment variables:
 			MgmtdTLSDisableVerification: initialCfg.Management.TLSDisableVerification,
 			MgmtdTLSDisable:             initialCfg.Management.TLSDisable,
 			MgmtdUseProxy:               initialCfg.Management.UseProxy,
-			AuthFile:                    initialCfg.Management.AuthFile,
-			AuthDisable:                 initialCfg.Management.AuthDisable,
+			AuthFile:                    authState.AuthFile,
+			AuthDisable:                 !authState.Enabled(),
 			RemoteAddress:               initialCfg.Server.Address,
 			NumWorkers:                  runtime.GOMAXPROCS(0),
 			ConnTimeoutMs:               500,
@@ -290,13 +311,6 @@ Using environment variables:
 			logger.Fatal("unable to read management TLS certificate", zap.Error(err))
 		}
 	}
-	var authSecret []byte
-	if !initialCfg.Management.AuthDisable {
-		authSecret, err = os.ReadFile(initialCfg.Management.AuthFile)
-		if err != nil {
-			logger.Fatal("unable to read management secret from auth file", zap.Error(err))
-		}
-	}
 	// The only thing currently requiring a mgmtd client is license verification. Immediately
 	// disconnect client after determining the license status to discourage reuse without first
 	// evaluating if a more robust strategy to manage long-term connections to the mgmtd is required
@@ -306,7 +320,7 @@ Using environment variables:
 		beegrpc.WithTLSDisable(initialCfg.Management.TLSDisable),
 		beegrpc.WithTLSDisableVerification(initialCfg.Management.TLSDisableVerification),
 		beegrpc.WithTLSCaCert(cert),
-		beegrpc.WithAuthSecret(authSecret),
+		beegrpc.WithAuthSecret(authState.Secret),
 		beegrpc.WithProxy(initialCfg.Management.UseProxy),
 	); err != nil {
 		// If the mgmtd is actually offline, usually we'll never get to this point. Startup will
@@ -336,11 +350,9 @@ Using environment variables:
 		MgmtdTlsDisableVerification: initialCfg.Management.TLSDisableVerification,
 		MgmtdTlsDisable:             initialCfg.Management.TLSDisable,
 		MgmtdUseProxy:               initialCfg.Management.UseProxy,
-		AuthSecret:                  authSecret,
-		AuthDisable:                 initialCfg.Management.AuthDisable,
 	}.Build()
 
-	workerManager, err := workermgr.NewManager(ctx, logger, initialCfg.WorkerMgr, initialCfg.Workers, initialCfg.RemoteStorageTargets, beeRemoteNode, mountPoint, capabilities, initialCfg.Job.StateRoot)
+	workerManager, err := workermgr.NewManager(ctx, logger, initialCfg.WorkerMgr, initialCfg.Workers, authState, initialCfg.RemoteStorageTargets, beeRemoteNode, mountPoint, capabilities, initialCfg.Job.StateRoot)
 	if err != nil {
 		logger.Fatal("unable to initialize worker manager", zap.Error(err))
 	}
@@ -357,7 +369,7 @@ Using environment variables:
 	}
 
 	buildInfo := &flex.BuildInfo{BinaryName: binaryName, Version: version, Commit: commit, BuildTime: buildTime}
-	remoteServer, err := server.New(logger, initialCfg.Server, jobManager, buildInfo, capabilities)
+	remoteServer, err := server.New(logger, initialCfg.Server, jobManager, buildInfo, capabilities, authState.Secret)
 	if err != nil {
 		logger.Fatal("unable to initialize Remote gRPC server", zap.Error(err))
 	}
@@ -402,4 +414,17 @@ Using environment variables:
 	workerManager.Stop()
 
 	logger.Info("shutdown all components, exiting")
+}
+
+// warnDeprecatedMgmtdAuth warns when the deprecated management.auth-file or
+// management.auth-disable setting is set. Neither has a default, so zero values mean unset. It
+// covers the config file and environment, since pflag only warns about flags.
+func warnDeprecatedMgmtdAuth(log *logger.Logger, cfg config.MgmtdConfig) {
+	//lint:ignore SA1019 reading the deprecated settings is how we detect someone set them.
+	authFile, authDisable := cfg.AuthFile, cfg.AuthDisable
+	if authFile == "" && !authDisable {
+		return
+	}
+	log.Warn("ignoring the deprecated management.auth-file and management.auth-disable settings: connection authentication follows the BeeGFS client of mount-point (hint: remove them from the configuration, or set [auth] if the client's settings cannot be read)",
+		zap.String("management.auth-file", authFile), zap.Bool("management.auth-disable", authDisable))
 }

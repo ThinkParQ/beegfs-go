@@ -20,6 +20,7 @@ import (
 	"github.com/thinkparq/beegfs-go/common/telemetry"
 	ctl "github.com/thinkparq/beegfs-go/ctl/pkg/config"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/ctl/procfs"
+	"github.com/thinkparq/beegfs-go/rst/internal/connauth"
 	"github.com/thinkparq/beegfs-go/rst/sync/internal/beeremote"
 	"github.com/thinkparq/beegfs-go/rst/sync/internal/config"
 	"github.com/thinkparq/beegfs-go/rst/sync/internal/server"
@@ -46,12 +47,15 @@ var capabilities = map[string]*flex.Feature{
 	registry.FeatureSyncDrain:                nil,
 	registry.FeatureRemoteLockRelease:        nil,
 	registry.FeatureReserveBeforeLock:        nil,
+	registry.FeatureConnAuth:                 nil,
 }
 
 func main() {
 	pflag.Bool("version", false, "Print the version then exit.")
 	pflag.String("cfg-file", "", "The path to the a configuration file (can be omitted to set all configuration using flags and/or environment variables).")
 	pflag.String("mount-point", "", "The path where BeeGFS is mounted.")
+	pflag.String("auth.auth-file", "", "Read the connection authentication secret from this file instead of the file the BeeGFS client of mount-point reports. Only needed when the client's settings or its auth file cannot be read, such as in a container.")
+	pflag.Bool("auth.auth-disable", false, "Run without connection authentication when the settings of the BeeGFS client of mount-point cannot be read. Only for file systems that do not use connection authentication.")
 	pflag.String("service-name", "beegfs-sync", "Service name used in telemetry resource attributes.")
 	pflag.String("log.type", "stderr", "Where log messages should be sent ('stderr', 'stdout', 'syslog', 'logfile').")
 	pflag.String("log.file", "/var/log/beegfs/beegfs-sync.log", "The path to the desired log file when logType is 'log.file' (if needed the directory and all parent directories will be created).")
@@ -225,6 +229,17 @@ Using environment variables:
 		}
 	}
 
+	// Connection authentication follows this node's BeeGFS client, with [auth] only as a fallback.
+	// Remote never decides it (see package connauth).
+	authState, err := connauth.FromMount(ctx, mountPoint.GetMountPath(), initialCfg.Auth, logger)
+	if err != nil {
+		logger.Fatal("unable to determine BeeGFS connection authentication", zap.Error(err))
+	}
+	if err := beeremote.RemoveLegacyAuthFile(authState.AuthFile); err != nil {
+		logger.Warn("unable to remove the copy of the auth secret written by an earlier version", zap.Error(err))
+	}
+	initialCfg.BeeRemote.SetAuth(authState.Secret, authState.AuthFile)
+
 	beeRemoteClient, err := beeremote.New(initialCfg.BeeRemote)
 	if err != nil {
 		logger.Fatal("failed to initialize Remote gRPC client", zap.Error(err))
@@ -236,7 +251,7 @@ Using environment variables:
 	}
 
 	buildInfo := &flex.BuildInfo{BinaryName: binaryName, Version: version, Commit: commit, BuildTime: buildTime}
-	jobServer, err := server.New(logger, initialCfg.Server, workMgr, buildInfo, capabilities)
+	jobServer, err := server.New(logger, initialCfg.Server, workMgr, buildInfo, capabilities, authState.Secret)
 	if err != nil {
 		logger.Fatal("failed to initialize Sync gRPC server", zap.Error(err))
 	}
