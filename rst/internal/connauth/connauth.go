@@ -57,6 +57,10 @@ const (
 	authFileKey    = "connAuthFile"
 )
 
+// getClients reads the BeeGFS clients from /proc/fs/beegfs. FromMount calls it through this
+// variable, so tests can return fixed clients without a real mount.
+var getClients = procfs.GetBeeGFSClients
+
 // Settings are the optional [auth] settings of Remote and Sync. They can be set from the command
 // line, the environment or the configuration file. The zero value of each field means unset: an
 // empty AuthFile names no file, and AuthDisable = false asks for nothing.
@@ -97,7 +101,7 @@ func FromMount(ctx context.Context, mountPath string, settings Settings, log *lo
 	if mountPath == "" {
 		return State{}, errors.New("mount-point must be set so connection authentication can be read from the BeeGFS client")
 	}
-	clients, err := procfs.GetBeeGFSClients(ctx, procfs.GetBeeGFSClientsConfig{FilterByMounts: []string{mountPath}}, log)
+	clients, err := getClients(ctx, procfs.GetBeeGFSClientsConfig{FilterByMounts: []string{mountPath}}, log)
 	if err != nil {
 		return State{}, fmt.Errorf("reading the BeeGFS client configuration from /proc/fs/beegfs: %w", err)
 	}

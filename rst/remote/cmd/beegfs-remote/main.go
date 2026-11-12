@@ -342,15 +342,7 @@ Using environment variables:
 		}
 	}
 
-	beeRemoteNode := flex.BeeRemoteNode_builder{
-		Id:                          nodeID,
-		Address:                     initialCfg.Server.Address,
-		MgmtdAddress:                initialCfg.Management.Address,
-		MgmtdTlsCert:                cert,
-		MgmtdTlsDisableVerification: initialCfg.Management.TLSDisableVerification,
-		MgmtdTlsDisable:             initialCfg.Management.TLSDisable,
-		MgmtdUseProxy:               initialCfg.Management.UseProxy,
-	}.Build()
+	beeRemoteNode := newBeeRemoteNode(nodeID, initialCfg, cert)
 
 	workerManager, err := workermgr.NewManager(ctx, logger, initialCfg.WorkerMgr, initialCfg.Workers, authState, initialCfg.RemoteStorageTargets, beeRemoteNode, mountPoint, capabilities, initialCfg.Job.StateRoot)
 	if err != nil {
@@ -414,6 +406,23 @@ Using environment variables:
 	workerManager.Stop()
 
 	logger.Info("shutdown all components, exiting")
+}
+
+// newBeeRemoteNode runs once at startup and builds the description of this Remote node that is
+// pushed to every Sync node. nodeID names this Remote. cfg is Remote's configuration, and cert is
+// the content of the management TLS certificate, or nil. It never sets AuthSecret or AuthDisable.
+// Sync nodes take their connection authentication from their own BeeGFS client, so the secret must
+// never travel in this message.
+func newBeeRemoteNode(nodeID string, cfg *config.AppConfig, cert []byte) *flex.BeeRemoteNode {
+	return flex.BeeRemoteNode_builder{
+		Id:                          nodeID,
+		Address:                     cfg.Server.Address,
+		MgmtdAddress:                cfg.Management.Address,
+		MgmtdTlsCert:                cert,
+		MgmtdTlsDisableVerification: cfg.Management.TLSDisableVerification,
+		MgmtdTlsDisable:             cfg.Management.TLSDisable,
+		MgmtdUseProxy:               cfg.Management.UseProxy,
+	}.Build()
 }
 
 // warnDeprecatedMgmtdAuth warns when the deprecated management.auth-file or
