@@ -4,7 +4,8 @@
 # Upgrading: stop Remote, upgrade every Sync node and Watch, then upgrade and start Remote.
 # Remote refuses Sync nodes too old to take target changes while running. A newer Sync node must
 # not run under an older Remote either. When connection authentication is on, older versions also
-# cannot reach newer ones in either direction (see mount-point in Section 3).
+# cannot reach newer ones in either direction (see mount-point in Section 3). Before the first
+# start, check every [[remote-storage-target]] in this file (see Section 1.3).
 
 
 # --- [Table of Contents] ---
