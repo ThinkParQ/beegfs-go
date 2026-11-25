@@ -146,14 +146,13 @@ type S3Client struct {
 
 var _ Provider = &S3Client{}
 
-// newS3 builds the provider of an S3 target. defaultRegion is the region the client uses when
-// rstConfig sets none (see s3Region).
-func newS3(ctx context.Context, rstConfig *flex.RemoteStorageTarget, defaultRegion string, mountPoint filesystem.Provider) (Provider, error) {
+// newS3 builds the provider of an S3 target.
+func newS3(ctx context.Context, rstConfig *flex.RemoteStorageTarget, mountPoint filesystem.Provider) (Provider, error) {
 	if !rstConfig.HasS3() {
 		return nil, ErrConfigRSTTypeIsUnknown
 	}
 
-	s3Client, err := newS3WithOptions(ctx, rstConfig, rstConfig.GetS3(), defaultRegion, mountPoint)
+	s3Client, err := newS3WithOptions(ctx, rstConfig, rstConfig.GetS3(), mountPoint)
 	if err != nil {
 		return nil, err
 	}
@@ -228,11 +227,37 @@ func s3ClientMaxIdleConnsPerHost() int {
 //     share nothing in those modes. s3.New runs the caller's option functions after that step, so
 //     newS3AWSClient assigns the shared client in one, where nothing copies it.
 //
-// The environment is read once, on first use, so a change to it needs a restart. One mode differs
+// The environment is read on first use, and a client built from it is kept, so a later change to
+// the environment needs a restart. A failed build is not kept: the next call tries again. A build
+// fails on a broken environment, such as an AWS_CA_BUNDLE that cannot be read. Without the retry,
+// every S3 provider on the host would stay unbuildable until a restart, even after the file is
+// restored (see ClientStore.UpdateConfig, which builds unbuilt providers again). One mode differs
 // from what each RST's client would have got. With AWS_DEFAULTS_MODE=auto, the SDK compares the
 // client's region with the region the host runs in. A match gives the "in-region" timeouts (1.1 s).
 // The shared client is built without a region, so it falls back to "standard" (3.1 s) for all RSTs.
-var sharedS3HTTPClient = sync.OnceValues(func() (s3.HTTPClient, error) {
+func sharedS3HTTPClient() (s3.HTTPClient, error) {
+	sharedS3HTTPClientMu.Lock()
+	defer sharedS3HTTPClientMu.Unlock()
+	if sharedS3HTTPClientBuilt != nil {
+		return sharedS3HTTPClientBuilt, nil
+	}
+	client, err := buildSharedS3HTTPClient()
+	if err != nil {
+		return nil, err
+	}
+	sharedS3HTTPClientBuilt = client
+	return client, nil
+}
+
+var (
+	// sharedS3HTTPClientMu guards sharedS3HTTPClientBuilt.
+	sharedS3HTTPClientMu sync.Mutex
+	// sharedS3HTTPClientBuilt is the client sharedS3HTTPClient returns once a build succeeded.
+	sharedS3HTTPClientBuilt s3.HTTPClient
+)
+
+// buildSharedS3HTTPClient builds the client sharedS3HTTPClient keeps. See sharedS3HTTPClient.
+func buildSharedS3HTTPClient() (s3.HTTPClient, error) {
 	maxIdleConnsPerHost := s3ClientMaxIdleConnsPerHost()
 	buildable := awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
 		// No limit across endpoints. A site with many endpoints keeps the warm connections of each.
@@ -244,32 +269,22 @@ var sharedS3HTTPClient = sync.OnceValues(func() (s3.HTTPClient, error) {
 		return nil, fmt.Errorf("unable to load the AWS SDK configuration for the shared HTTP client: %w", err)
 	}
 	return s3.NewFromConfig(awsCfg).Options().HTTPClient, nil
-})
-
-// s3Region returns the region of s3Config: the region it sets, or defaultRegion when it sets none.
-// defaultRegion is the default of the target's type (see s3TargetType). Every S3 request reads the
-// region from here: the client signs with it, CreateBucket picks the bucket's location from it,
-// and ListBuckets filters on it.
-func s3Region(s3Config *flex.RemoteStorageTarget_S3, defaultRegion string) string {
-	if region := s3Config.GetRegion(); region != "" {
-		return region
-	}
-	return defaultRegion
 }
 
 // newS3AWSClient builds the AWS SDK client for s3Config: its endpoint, region and static keys, on
 // the shared HTTP client (see sharedS3HTTPClient). A provider, a backend verify and bucket
 // management all build their client here, so a verify tests the same connection a provider would
-// use. s3Config may have no bucket, as a backend has none. defaultRegion is the region when
-// s3Config sets none (see s3Region). options run last, after the client's own settings.
+// use. s3Config may have no bucket, as a backend has none. options run last, after the client's
+// own settings.
 //
 // It refuses to build a client without a region. The SDK needs one to sign requests. Given an
 // empty one, the SDK reads AWS_REGION or the shared config file of the host instead. Remote and
-// each sync node could then sign with a different region.
-func newS3AWSClient(ctx context.Context, s3Config *flex.RemoteStorageTarget_S3, defaultRegion string, options ...func(*s3.Options)) (*s3.Client, error) {
-	region := s3Region(s3Config, defaultRegion)
+// each sync node could then sign with a different region. Region is a required setting, so only a
+// configuration that fails its checks lacks one, and the refusal makes that target unavailable.
+func newS3AWSClient(ctx context.Context, s3Config *flex.RemoteStorageTarget_S3, options ...func(*s3.Options)) (*s3.Client, error) {
+	region := s3Config.GetRegion()
 	if region == "" {
-		return nil, errors.New("the S3 configuration sets no region, and its type has no default region")
+		return nil, errors.New("the S3 configuration sets no region (hint: set --region; a store that ignores regions accepts any valid name, such as us-east-1)")
 	}
 	httpClient, err := sharedS3HTTPClient()
 	if err != nil {
@@ -325,9 +340,8 @@ func s3VirtualHosted(host string, bucket string) bool {
 // newS3WithOptions constructs an S3Client. withS3ApiClient is applied before the client is
 // created, so shared wrapper state can rely on apiClient already being populated. It returns the
 // concrete *S3Client (rather than a Provider) so providers that extend the s3 implementation, such
-// as xtreemstore, can reach shared s3 state like the configured storage classes. defaultRegion is
-// the region the client uses when s3Config sets none (see s3Region).
-func newS3WithOptions(ctx context.Context, rstConfig *flex.RemoteStorageTarget, s3Config *flex.RemoteStorageTarget_S3, defaultRegion string, mountPoint filesystem.Provider, opts ...s3ProviderOption) (*S3Client, error) {
+// as xtreemstore, can reach shared s3 state like the configured storage classes.
+func newS3WithOptions(ctx context.Context, rstConfig *flex.RemoteStorageTarget, s3Config *flex.RemoteStorageTarget_S3, mountPoint filesystem.Provider, opts ...s3ProviderOption) (*S3Client, error) {
 	if s3Config == nil {
 		return nil, fmt.Errorf("s3 configuration must be specified")
 	}
@@ -339,7 +353,7 @@ func newS3WithOptions(ctx context.Context, rstConfig *flex.RemoteStorageTarget, 
 		}
 	}
 
-	awsClient, err := newS3AWSClient(ctx, s3Config, defaultRegion, buildCfg.s3Options...)
+	awsClient, err := newS3AWSClient(ctx, s3Config, buildCfg.s3Options...)
 	if err != nil {
 		return nil, err
 	}
@@ -371,8 +385,7 @@ func newS3WithOptions(ctx context.Context, rstConfig *flex.RemoteStorageTarget, 
 
 // parseS3StorageClass checks one storage class entry on its own and returns it parsed. The provider
 // calls it for every class it is built with. s3StorageClasses.ValidateEntries calls it for a
-// backend's classes, because a backend never builds a provider, and every target that names it
-// inherits each class whole. Rules:
+// backend's classes (see KeyedList.ValidateEntries). Rules:
 //   - The class needs a name, and must be archival.
 //   - retention-days 0 means 1 day. A negative value is refused.
 //   - check-time and recheck-time are required, and must be at least one second.

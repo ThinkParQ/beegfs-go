@@ -6,17 +6,24 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/thinkparq/protobuf/go/beeremote"
 	"github.com/thinkparq/protobuf/go/flex"
 )
+
+// regionWithoutLocationConstraint is the region CreateBucket sends no LocationConstraint for (see
+// the CreateBucket fact below). It is not a default region: every S3 target sets its own.
+const regionWithoutLocationConstraint = "us-east-1"
 
 // This file implements BucketManager for S3 and every type that embeds an S3 part, such as
 // xtreemstore (see bucket.go).
@@ -28,13 +35,13 @@ import (
 //   - CreateBucket takes the bucket's region as LocationConstraint. Without one, AWS creates the
 //     bucket in us-east-1. AWS rejects us-east-1 itself as a LocationConstraint
 //     (InvalidLocationConstraint), because that region existed before the parameter did. So
-//     CreateBucket sends no LocationConstraint when the region is the type's default
-//     (s3TargetType.defaultRegion), and sends the region otherwise.
+//     CreateBucket sends no LocationConstraint for us-east-1 (regionWithoutLocationConstraint),
+//     and sends the region otherwise.
 //   - Some S3-compatible stores check a LocationConstraint against their own location names, such
 //     as zonegroups. Such a store may still accept a region it does not know in a request's
 //     signature. A target with that region then works for every request but CreateBucket, which
-//     fails with the store's error. Leaving the region unset, or creating the bucket outside BeeGFS
-//     and adopting it, avoids the LocationConstraint.
+//     fails with the store's error. Using us-east-1 as the region, or creating the bucket outside
+//     BeeGFS and adopting it, avoids the LocationConstraint.
 //   - In us-east-1, CreateBucket of a bucket the caller already owns succeeds (200 OK) instead of
 //     answering BucketAlreadyOwnedByYou. So CreateBucket checks with HeadBucket first, or a create
 //     would quietly apply its settings to an existing bucket.
@@ -44,16 +51,7 @@ import (
 //   - PutBucketTagging replaces the whole tag set, so a change reads the set first. An empty set
 //     cannot be written; DeleteBucketTagging removes it instead.
 //   - DeleteBucket refuses a bucket that holds objects, old versions or delete markers
-//     (BucketNotEmpty). Unfinished multipart uploads do not always stop it, so IsBucketEmpty checks
-//     for them too.
-//   - ListObjectVersions lists the objects of an unversioned bucket too, each with version ID
-//     "null". A store that does not implement it answers NotImplemented. EmptyBucket then falls back
-//     to ListObjectsV2.
-//   - DeleteObjects deletes at most 1000 objects per request, and reports a failed object in its
-//     response rather than as an error.
-
-// s3DeleteBatch is the most objects one DeleteObjects request may name.
-const s3DeleteBatch = 1000
+//     (BucketNotEmpty).
 
 // s3BucketAPI is the part of the S3 client that bucket management uses. *s3.Client implements it.
 // Tests implement it in memory.
@@ -66,46 +64,32 @@ type s3BucketAPI interface {
 	GetBucketTagging(context.Context, *s3.GetBucketTaggingInput, ...func(*s3.Options)) (*s3.GetBucketTaggingOutput, error)
 	PutBucketTagging(context.Context, *s3.PutBucketTaggingInput, ...func(*s3.Options)) (*s3.PutBucketTaggingOutput, error)
 	DeleteBucketTagging(context.Context, *s3.DeleteBucketTaggingInput, ...func(*s3.Options)) (*s3.DeleteBucketTaggingOutput, error)
-	ListObjectVersions(context.Context, *s3.ListObjectVersionsInput, ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error)
-	ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
-	DeleteObjects(context.Context, *s3.DeleteObjectsInput, ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error)
-	ListMultipartUploads(context.Context, *s3.ListMultipartUploadsInput, ...func(*s3.Options)) (*s3.ListMultipartUploadsOutput, error)
-	AbortMultipartUpload(context.Context, *s3.AbortMultipartUploadInput, ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error)
 }
 
-// s3Buckets manages the buckets of an S3 store. part finds the S3 part of a config, and
-// defaultRegion is the region of a config that sets none, as they are for s3TargetType. api builds
-// the client for an S3 part. It is newS3AWSClient, and tests replace it.
+// s3Buckets manages the buckets of an S3 store. part finds the S3 part of a config, as it does for
+// s3TargetType. api builds the client for an S3 part. It is newS3AWSClient, and tests replace it.
 type s3Buckets struct {
-	part          s3PartFunc
-	defaultRegion string
-	api           func(ctx context.Context, s3Config *flex.RemoteStorageTarget_S3) (s3BucketAPI, error)
+	part s3PartFunc
+	api  func(ctx context.Context, s3Config *flex.RemoteStorageTarget_S3) (s3BucketAPI, error)
 }
 
 var _ BucketManager = s3Buckets{}
 
-func newS3Buckets(part s3PartFunc, defaultRegion string) s3Buckets {
-	return s3Buckets{part: part, defaultRegion: defaultRegion, api: func(ctx context.Context, s3Config *flex.RemoteStorageTarget_S3) (s3BucketAPI, error) {
-		return newS3AWSClient(ctx, s3Config, defaultRegion)
+func newS3Buckets(part s3PartFunc) s3Buckets {
+	return s3Buckets{part: part, api: func(ctx context.Context, s3Config *flex.RemoteStorageTarget_S3) (s3BucketAPI, error) {
+		return newS3AWSClient(ctx, s3Config)
 	}}
 }
 
-// client returns the client for store's S3 part, and the part.
-func (b s3Buckets) client(ctx context.Context, store *flex.RemoteStorageTarget) (s3BucketAPI, *flex.RemoteStorageTarget_S3, error) {
+// bucketClient returns the client for store's S3 part, and the part. A part that names no bucket
+// is an error, because every method that calls it works on that bucket.
+func (b s3Buckets) bucketClient(ctx context.Context, store *flex.RemoteStorageTarget) (s3BucketAPI, *flex.RemoteStorageTarget_S3, error) {
 	s3Config := b.part(store, false)
+	if s3Config.GetBucket() == "" {
+		return nil, nil, errors.New("the target names no bucket")
+	}
 	api, err := b.api(ctx, s3Config)
 	return api, s3Config, err
-}
-
-// bucketClient returns the client for store's S3 part, and the name of store's bucket. A store
-// that names no bucket is an error, because every method that calls it works on that bucket.
-func (b s3Buckets) bucketClient(ctx context.Context, store *flex.RemoteStorageTarget) (s3BucketAPI, string, error) {
-	name := b.part(store, false).GetBucket()
-	if name == "" {
-		return nil, "", errors.New("the target names no bucket")
-	}
-	api, _, err := b.client(ctx, store)
-	return api, name, err
 }
 
 // UsesBucket compares the store as well as the bucket name, because two stores can each have a
@@ -186,11 +170,12 @@ func s3StoreOf(endpoint string, bucket string) (string, error) {
 }
 
 func (b s3Buckets) ListBuckets(ctx context.Context, store *flex.RemoteStorageTarget) ([]string, error) {
-	api, s3Config, err := b.client(ctx, store)
+	s3Config := b.part(store, false)
+	api, err := b.api(ctx, s3Config)
 	if err != nil {
 		return nil, err
 	}
-	storeRegion := s3Region(s3Config, b.defaultRegion)
+	storeRegion := s3Config.GetRegion()
 	buckets := []string{}
 	input := &s3.ListBucketsInput{}
 	for {
@@ -214,14 +199,62 @@ func (b s3Buckets) ListBuckets(ctx context.Context, store *flex.RemoteStorageTar
 }
 
 func (b s3Buckets) CheckBucket(ctx context.Context, store *flex.RemoteStorageTarget) error {
-	api, name, err := b.bucketClient(ctx, store)
+	api, s3Config, err := b.bucketClient(ctx, store)
 	if err != nil {
 		return err
 	}
+	name := s3Config.GetBucket()
 	if _, err := api.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(name)}); err != nil {
-		return bucketError(err, "unable to use bucket %q", name)
+		return bucketError(bucketRegionHint(err, name, s3Config.GetRegion()), "unable to use bucket %q", name)
 	}
 	return nil
+}
+
+// bucketRegionHint names the region to set when a store refused a request to bucket because it was
+// signed for the wrong region. A store that checks the region refuses such a request. AWS refuses
+// it for every bucket outside the signed region, with a 301 or AuthorizationHeaderMalformed, and
+// its reply carries the bucket's real region in the x-amz-bucket-region header. Its inputs:
+//   - err: the error of the refused request.
+//   - bucket: the bucket's name, for the message.
+//   - signedRegion: the region the client signed the request for.
+//
+// It returns err unchanged unless all of these hold:
+//   - err is a reply from the store, as an awshttp.ResponseError or a smithyhttp.ResponseError. A
+//     connection error has no reply to read.
+//   - The reply and its HTTP response are both present. Each is a pointer the SDK may leave nil,
+//     so each is checked before it is read.
+//   - The x-amz-bucket-region header is present and not blank.
+//   - That region differs from signedRegion. A match means the region is not the problem.
+//
+// Then it wraps err with a hint that names the region, so errors.Is and the store's error code
+// still find the original error. It never contacts the store and never changes a configuration.
+func bucketRegionHint(err error, bucket string, signedRegion string) error {
+	response := replyOf(err)
+	if response == nil {
+		return err
+	}
+	region := strings.TrimSpace(response.Header.Get("X-Amz-Bucket-Region"))
+	if region == "" || region == signedRegion {
+		return err
+	}
+	return fmt.Errorf("bucket %s is in %s, but the target signs requests for %s (hint: set --region=%s): %w", bucket, region, signedRegion, region, err)
+}
+
+// replyOf returns the HTTP response of the store's reply in err, or nil when err holds none. The
+// SDK wraps a reply in an awshttp.ResponseError, which embeds a smithyhttp.ResponseError. Either
+// may be found alone in a chain, and any pointer on the way may be nil.
+func replyOf(err error) *http.Response {
+	var smithyReply *smithyhttp.ResponseError
+	var awsReply *awshttp.ResponseError
+	switch {
+	case errors.As(err, &awsReply) && awsReply != nil:
+		smithyReply = awsReply.ResponseError
+	case errors.As(err, &smithyReply):
+	}
+	if smithyReply == nil || smithyReply.Response == nil {
+		return nil
+	}
+	return smithyReply.Response.Response
 }
 
 // readBucketTags returns the tags of the bucket called name. Two answers mean an empty set:
@@ -243,18 +276,18 @@ func readBucketTags(ctx context.Context, api s3BucketAPI, name string) (map[stri
 }
 
 func (b s3Buckets) CreateBucket(ctx context.Context, store *flex.RemoteStorageTarget) error {
-	api, name, err := b.bucketClient(ctx, store)
+	api, s3Config, err := b.bucketClient(ctx, store)
 	if err != nil {
 		return err
 	}
-	region := s3Region(b.part(store, false), b.defaultRegion)
+	name, region := s3Config.GetBucket(), s3Config.GetRegion()
 	// HeadBucket succeeds only when the bucket exists and the caller may use it. A bucket someone
 	// else owns answers 403, and is left to CreateBucket to refuse.
 	if _, err := api.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(name)}); err == nil {
 		return fmt.Errorf("unable to create bucket %q: %w", name, ErrBucketExists)
 	}
 	input := &s3.CreateBucketInput{Bucket: aws.String(name)}
-	if region != b.defaultRegion {
+	if region != regionWithoutLocationConstraint {
 		input.CreateBucketConfiguration = &types.CreateBucketConfiguration{LocationConstraint: types.BucketLocationConstraint(region)}
 	}
 	if _, err := api.CreateBucket(ctx, input); err != nil {
@@ -264,10 +297,11 @@ func (b s3Buckets) CreateBucket(ctx context.Context, store *flex.RemoteStorageTa
 }
 
 func (b s3Buckets) UpdateBucket(ctx context.Context, store *flex.RemoteStorageTarget, changes BucketChanges) error {
-	api, name, err := b.bucketClient(ctx, store)
+	api, s3Config, err := b.bucketClient(ctx, store)
 	if err != nil {
 		return err
 	}
+	name := s3Config.GetBucket()
 	switch changes.Versioning {
 	case beeremote.BucketChanges_UNKNOWN:
 	case beeremote.BucketChanges_ENABLED, beeremote.BucketChanges_SUSPENDED:
@@ -314,147 +348,12 @@ func (b s3Buckets) UpdateBucket(ctx context.Context, store *flex.RemoteStorageTa
 	return nil
 }
 
-func (b s3Buckets) IsBucketEmpty(ctx context.Context, store *flex.RemoteStorageTarget) (bool, error) {
-	api, name, err := b.bucketClient(ctx, store)
-	if err != nil {
-		return false, err
-	}
-	versions, err := api.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(name), MaxKeys: aws.Int32(1)})
-	switch {
-	case errorCode(err) == "NotImplemented":
-		objects, err := api.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(name), MaxKeys: aws.Int32(1)})
-		if err != nil {
-			return false, bucketError(err, "unable to list the objects of bucket %q", name)
-		}
-		if len(objects.Contents) > 0 {
-			return false, nil
-		}
-	case err != nil:
-		return false, bucketError(err, "unable to list the objects of bucket %q", name)
-	case len(versions.Versions) > 0 || len(versions.DeleteMarkers) > 0:
-		return false, nil
-	}
-	uploads, err := api.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: aws.String(name), MaxUploads: aws.Int32(1)})
-	if err != nil {
-		return false, bucketError(err, "unable to list the multipart uploads of bucket %q", name)
-	}
-	return len(uploads.Uploads) == 0, nil
-}
-
-func (b s3Buckets) EmptyBucket(ctx context.Context, store *flex.RemoteStorageTarget) (int64, int64, error) {
-	api, name, err := b.bucketClient(ctx, store)
-	if err != nil {
-		return 0, 0, err
-	}
-	objects, err := deleteObjectVersions(ctx, api, name)
-	if errorCode(err) == "NotImplemented" {
-		objects, err = deleteObjects(ctx, api, name)
-	}
-	if err != nil {
-		return objects, 0, err
-	}
-	uploads, err := abortUploads(ctx, api, name)
-	return objects, uploads, err
-}
-
-// deleteObjectVersions deletes every version and delete marker in the bucket called name, one page
-// of ListObjectVersions at a time. It returns how many it deleted.
-func deleteObjectVersions(ctx context.Context, api s3BucketAPI, name string) (int64, error) {
-	var deleted int64
-	input := &s3.ListObjectVersionsInput{Bucket: aws.String(name), MaxKeys: aws.Int32(s3DeleteBatch)}
-	for {
-		out, err := api.ListObjectVersions(ctx, input)
-		if err != nil {
-			return deleted, bucketError(err, "unable to list the objects of bucket %q", name)
-		}
-		batch := []types.ObjectIdentifier{}
-		for _, v := range out.Versions {
-			batch = append(batch, types.ObjectIdentifier{Key: v.Key, VersionId: v.VersionId})
-		}
-		for _, m := range out.DeleteMarkers {
-			batch = append(batch, types.ObjectIdentifier{Key: m.Key, VersionId: m.VersionId})
-		}
-		n, err := deleteBatch(ctx, api, name, batch)
-		deleted += n
-		if err != nil || !aws.ToBool(out.IsTruncated) {
-			return deleted, err
-		}
-		input.KeyMarker, input.VersionIdMarker = out.NextKeyMarker, out.NextVersionIdMarker
-	}
-}
-
-// deleteObjects deletes every object in the bucket called name, for a store without
-// ListObjectVersions. Such a store keeps no versions to delete.
-func deleteObjects(ctx context.Context, api s3BucketAPI, name string) (int64, error) {
-	var deleted int64
-	input := &s3.ListObjectsV2Input{Bucket: aws.String(name), MaxKeys: aws.Int32(s3DeleteBatch)}
-	for {
-		out, err := api.ListObjectsV2(ctx, input)
-		if err != nil {
-			return deleted, bucketError(err, "unable to list the objects of bucket %q", name)
-		}
-		batch := []types.ObjectIdentifier{}
-		for _, o := range out.Contents {
-			batch = append(batch, types.ObjectIdentifier{Key: o.Key})
-		}
-		n, err := deleteBatch(ctx, api, name, batch)
-		deleted += n
-		if err != nil || !aws.ToBool(out.IsTruncated) {
-			return deleted, err
-		}
-		input.ContinuationToken = out.NextContinuationToken
-	}
-}
-
-// deleteBatch deletes objects, at most s3DeleteBatch of them, with one DeleteObjects request. It
-// returns how many were deleted, and an error naming the first object the store refused.
-func deleteBatch(ctx context.Context, api s3BucketAPI, name string, objects []types.ObjectIdentifier) (int64, error) {
-	if len(objects) == 0 {
-		return 0, nil
-	}
-	out, err := api.DeleteObjects(ctx, &s3.DeleteObjectsInput{
-		Bucket: aws.String(name),
-		Delete: &types.Delete{Objects: objects, Quiet: aws.Bool(true)},
-	})
-	if err != nil {
-		return 0, bucketError(err, "unable to delete objects of bucket %q", name)
-	}
-	deleted := int64(len(objects) - len(out.Errors))
-	if len(out.Errors) > 0 {
-		e := out.Errors[0]
-		return deleted, fmt.Errorf("unable to delete %d objects of bucket %q, such as %q: %s: %s", len(out.Errors), name, aws.ToString(e.Key), aws.ToString(e.Code), aws.ToString(e.Message))
-	}
-	return deleted, nil
-}
-
-// abortUploads aborts every unfinished multipart upload in the bucket called name, and returns how
-// many it aborted.
-func abortUploads(ctx context.Context, api s3BucketAPI, name string) (int64, error) {
-	var aborted int64
-	input := &s3.ListMultipartUploadsInput{Bucket: aws.String(name)}
-	for {
-		out, err := api.ListMultipartUploads(ctx, input)
-		if err != nil {
-			return aborted, bucketError(err, "unable to list the multipart uploads of bucket %q", name)
-		}
-		for _, u := range out.Uploads {
-			if _, err := api.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(name), Key: u.Key, UploadId: u.UploadId}); err != nil && errorCode(err) != "NoSuchUpload" {
-				return aborted, bucketError(err, "unable to abort an upload of %q in bucket %q", aws.ToString(u.Key), name)
-			}
-			aborted++
-		}
-		if !aws.ToBool(out.IsTruncated) {
-			return aborted, nil
-		}
-		input.KeyMarker, input.UploadIdMarker = out.NextKeyMarker, out.NextUploadIdMarker
-	}
-}
-
 func (b s3Buckets) DeleteBucket(ctx context.Context, store *flex.RemoteStorageTarget) error {
-	api, name, err := b.bucketClient(ctx, store)
+	api, s3Config, err := b.bucketClient(ctx, store)
 	if err != nil {
 		return err
 	}
+	name := s3Config.GetBucket()
 	if _, err := api.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(name)}); err != nil {
 		return bucketError(err, "unable to delete bucket %q", name)
 	}

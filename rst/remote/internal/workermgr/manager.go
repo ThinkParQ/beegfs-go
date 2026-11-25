@@ -48,10 +48,8 @@ type Manager struct {
 	// step with them. Other components look providers up through GetRST.
 	//
 	// rstStore holds the live RSTs and the job builder. retired holds the providers of deleted
-	// RSTs. A retired provider is never used for new work. Remote keeps it only to undo jobs
-	// that were still running when their RST was deleted, because undoing a download restores the
-	// local file through the provider. rstMu serializes ApplyRSTs, which holds it for writing.
-	// Nodes hold it for reading while they connect (see connectConfig). retiredMu guards retired.
+	// RSTs (see retiredRST). rstMu serializes ApplyRSTs, which holds it for writing. Nodes hold it
+	// for reading while they connect (see connectConfig). retiredMu guards retired.
 	rstStore  *rst.ClientStore
 	rstMu     sync.RWMutex
 	retired   map[uint32]retiredRST
@@ -101,7 +99,7 @@ type JobUpdate struct {
 // called to shutdown worker nodes.
 //
 // rstConfigs are the live RSTs. deletedRSTs are the RSTs that were deleted, from which the retired
-// providers are rebuilt (see the rstStore field).
+// providers are rebuilt (see retiredRST).
 func NewManager(
 	ctx context.Context,
 	log *logger.Logger,
@@ -126,9 +124,12 @@ func NewManager(
 	}
 
 	rstStore := rst.NewClientStore(mountPoint)
+	// One target that cannot be set up only makes that target unavailable. Only an invalid set,
+	// such as two targets with one ID, fails here.
 	if err := rstStore.UpdateConfig(ctx, rstConfigs, stateRoot); err != nil {
 		return nil, fmt.Errorf("encountered an error setting up remote storage targets: %w", err)
 	}
+	logUnbuilt(log, rstStore)
 
 	retired := make(map[uint32]retiredRST, len(deletedRSTs))
 	for id, deleted := range deletedRSTs {

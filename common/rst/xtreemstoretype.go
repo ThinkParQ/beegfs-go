@@ -10,11 +10,6 @@ import (
 	"github.com/thinkparq/protobuf/go/flex"
 )
 
-// xtreemstoreDefaultRegion is the region of an xtreemstore target that neither it nor its backend
-// sets. XtreemStore documents no default region, so it uses the S3 default. If XtreemStore turns
-// out to assume another region, change it here.
-const xtreemstoreDefaultRegion = s3DefaultRegion
-
 // This file implements TargetType for xtreemstore targets (see targettype.go). An xtreemstore
 // target is an S3 target with bulk operations, so its type extends s3TargetType: it keeps every S3
 // setting and the storage-class list, and adds the bulk-operation list.
@@ -26,7 +21,7 @@ type xtreemstoreTargetType struct {
 var _ TargetType = xtreemstoreTargetType{}
 
 func init() {
-	registerTargetType(xtreemstoreTargetType{s3TargetType{part: xtreemstoreS3Part, defaultRegion: xtreemstoreDefaultRegion}})
+	registerTargetType(xtreemstoreTargetType{s3TargetType{part: xtreemstoreS3Part}})
 }
 
 // xtreemstoreS3Part returns the S3 part embedded in the xtreemstore message of config.
@@ -56,7 +51,7 @@ func (xtreemstoreTargetType) NewConfig() *flex.RemoteStorageTarget {
 }
 
 func (t xtreemstoreTargetType) NewProvider(ctx context.Context, config *flex.RemoteStorageTarget, mountPoint filesystem.Provider, stateRoot string) (Provider, error) {
-	return newXtreemstore(ctx, config, t.defaultRegion, mountPoint, stateRoot)
+	return newXtreemstore(ctx, config, mountPoint, stateRoot)
 }
 
 func (xtreemstoreTargetType) Example() string {

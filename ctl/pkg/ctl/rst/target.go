@@ -15,6 +15,7 @@ import (
 	"github.com/thinkparq/protobuf/go/beeremote"
 	"github.com/thinkparq/protobuf/go/flex"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // TargetChanges is a set of changes to an RST config. A nil or absent field leaves the value it
@@ -27,12 +28,23 @@ type TargetChanges struct {
 	Name *string
 	// Backend names the backend to inherit unset values from. "" removes the backend, and the
 	// caller decides what the RST keeps (see UpdateTarget).
-	Backend  *string
-	Policies PolicyChanges
+	Backend *string
+	// Unavailable marks the RST or backend unavailable, or makes it available. nil leaves its state
+	// as it is.
+	Unavailable *UnavailableChange
+	Policies    PolicyChanges
 	// Settings maps the key of a setting, such as "bucket", to its new value as text.
 	Settings map[string]string
 	// Lists maps the flag of a keyed list, such as "storage-class", to the changes to that list.
 	Lists map[string]ListChanges
+}
+
+// UnavailableChange sets the state an admin gives an RST or backend with set-state.
+type UnavailableChange struct {
+	// Unavailable is true to take the RST out of service, and false to return it to service.
+	Unavailable bool
+	// Message says why, such as a maintenance window. Only an unavailable RST has one.
+	Message string
 }
 
 type PolicyChanges struct {
@@ -77,6 +89,16 @@ func ApplyTargetChanges(target *flex.RemoteStorageTarget, changes TargetChanges)
 	}
 	if changes.Backend != nil {
 		target.SetBackend(*changes.Backend)
+	}
+	if change := changes.Unavailable; change != nil {
+		switch {
+		case change.Unavailable:
+			target.SetUnavailable(&flex.RSTUnavailable{Message: change.Message, Since: timestamppb.Now()})
+		case change.Message != "":
+			return nil, fmt.Errorf("an available target has no message")
+		default:
+			target.ClearUnavailable()
+		}
 	}
 	if changes.Policies.FastStartMaxSize != nil {
 		if !target.HasPolicies() {
@@ -317,11 +339,15 @@ type CreateTargetOptions struct {
 	Adopt bool
 	// Bucket sets up a bucket the create makes. It must be empty with Adopt.
 	Bucket cRst.BucketChanges
+	// AllowUnavailable stores the target, marked unavailable, when Remote cannot verify it. A type
+	// with buckets is still refused, because Remote cannot create or check its bucket.
+	AllowUnavailable bool
 }
 
-// CreateTarget creates target and returns it as Remote stored it. For a type that can manage
-// buckets, Remote also creates the target's bucket in its store, or with opts.Adopt checks that it
-// exists. The response's bucket says which. When target has no name, Remote generates one.
+// CreateTarget creates target and returns it as Remote stored it. Remote verifies the target first:
+// it checks it, then contacts its store. For a type that can manage buckets, Remote then creates the
+// target's bucket in its store, or with opts.Adopt checks that it exists. The response's bucket
+// says which. When target has no name, Remote generates one.
 //
 // Remote refuses a backend that does not exist or has another type. The CLI does not check that
 // first, because it would have to read every backend only for the check.
@@ -330,7 +356,7 @@ func CreateTarget(ctx context.Context, target *flex.RemoteStorageTarget, opts Cr
 	if err != nil {
 		return nil, err
 	}
-	request := &beeremote.CreateRSTRequest{Rst: target, Force: opts.Force, Adopt: opts.Adopt}
+	request := &beeremote.CreateRSTRequest{Rst: target, Force: opts.Force, Adopt: opts.Adopt, AllowUnavailable: opts.AllowUnavailable}
 	if !opts.Bucket.IsEmpty() {
 		request.Bucket = opts.Bucket.Proto()
 	}
@@ -353,10 +379,14 @@ func AdoptBuckets(ctx context.Context, template *flex.RemoteStorageTarget, dryRu
 // was read. With force, Remote moves the RST to another endpoint, region, bucket or partition even
 // while jobs use it.
 //
+// Remote verifies the change before it stores it, unless the change only marks the RST
+// unavailable. A failed verify refuses the change, unless allowUnavailable is set: Remote then
+// stores it marked unavailable, and the response's verify_error says why.
+//
 // Changes apply to the definition, not to the effective configuration, so the RST keeps inheriting
 // what it inherited. Setting a setting to "" makes it inherit again. Removing the backend is the
 // exception: see startingPoint.
-func UpdateTarget(ctx context.Context, id uint32, changes TargetChanges, force bool) (*flex.RemoteStorageTarget, *beeremote.UpdateRSTResponse, error) {
+func UpdateTarget(ctx context.Context, id uint32, changes TargetChanges, force bool, allowUnavailable bool) (*flex.RemoteStorageTarget, *beeremote.UpdateRSTResponse, error) {
 	remote, err := requireRSTManagement(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -381,29 +411,30 @@ func UpdateTarget(ctx context.Context, id uint32, changes TargetChanges, force b
 	if err := checkTargetBackend(updated, targets.Backends); err != nil {
 		return nil, nil, err
 	}
-	resp, err := remote.UpdateRST(ctx, &beeremote.UpdateRSTRequest{Rst: updated, Expected: read, Force: force})
+	resp, err := remote.UpdateRST(ctx, &beeremote.UpdateRSTRequest{Rst: updated, Expected: read, Force: force, AllowUnavailable: allowUnavailable})
 	if err != nil {
 		return nil, nil, err
 	}
 	return updated, resp, nil
 }
 
-// CreateBackend creates backend and returns it as Remote stored it. With verify, Remote first checks
-// that backend reaches its store from Remote, and stores nothing when it does not.
-func CreateBackend(ctx context.Context, backend *flex.RemoteStorageTarget, verify bool) (*beeremote.CreateRSTBackendResponse, error) {
+// CreateBackend creates backend and returns it as Remote stored it. Remote first verifies that
+// backend reaches its store from Remote, and stores nothing when it does not, unless
+// allowUnavailable is set. Then it stores the backend marked unavailable.
+func CreateBackend(ctx context.Context, backend *flex.RemoteStorageTarget, allowUnavailable bool) (*beeremote.CreateRSTBackendResponse, error) {
 	remote, err := requireRSTManagement(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return remote.CreateRSTBackend(ctx, &beeremote.CreateRSTBackendRequest{Backend: backend, Verify: verify})
+	return remote.CreateRSTBackend(ctx, &beeremote.CreateRSTBackendRequest{Backend: backend, AllowUnavailable: allowUnavailable})
 }
 
 // UpdateBackend reads the backend called name, applies changes, and stores the result. It returns
 // the new definition. Remote refuses the update if someone else changed the backend after it was
 // read. With force, Remote applies a change that moves where a target that names the backend keeps
-// its objects, even while jobs use it. With verify, Remote first checks that the new definition
-// reaches its store from Remote, and stores nothing when it does not.
-func UpdateBackend(ctx context.Context, name string, changes TargetChanges, force bool, verify bool) (*flex.RemoteStorageTarget, *beeremote.UpdateRSTBackendResponse, error) {
+// its objects, even while jobs use it. Remote verifies the change as UpdateTarget describes, and
+// allowUnavailable works the same way.
+func UpdateBackend(ctx context.Context, name string, changes TargetChanges, force bool, allowUnavailable bool) (*flex.RemoteStorageTarget, *beeremote.UpdateRSTBackendResponse, error) {
 	remote, err := requireRSTManagement(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -420,7 +451,7 @@ func UpdateBackend(ctx context.Context, name string, changes TargetChanges, forc
 	if err != nil {
 		return nil, nil, err
 	}
-	resp, err := remote.UpdateRSTBackend(ctx, &beeremote.UpdateRSTBackendRequest{Name: name, Backend: updated, Expected: read, Force: force, Verify: verify})
+	resp, err := remote.UpdateRSTBackend(ctx, &beeremote.UpdateRSTBackendRequest{Name: name, Backend: updated, Expected: read, Force: force, AllowUnavailable: allowUnavailable})
 	if err != nil {
 		return nil, nil, err
 	}

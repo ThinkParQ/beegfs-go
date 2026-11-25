@@ -281,21 +281,15 @@ func (m *Manager) IsReady() bool {
 	return m.ready
 }
 
-// UpdateConfig() applies some new configuration to the manager. This is the standard method to
-// apply any configuration that needs to be set after the manager is initialized, notably the RST
-// and BeeRemote client configuration are set automatically by BeeRemote through the gRPC server. It
-// will check if the current configuration can be updated to the proposed configuration, and return
-// an error if the configuration update is invalid/not allowed.
-//
-// Remote calls it on connect and again after every change to its remote storage targets. The RSTs
-// are applied as rst.ClientStore.UpdateConfig describes: unchanged providers are kept, and work
-// already running keeps the provider it holds. stateRoot cannot change while BeeSync runs, because
-// it is where bulk operations persist the state a builder job needs to resume.
+// UpdateConfig applies the RSTs and the Remote address that Remote sends. Remote calls it on
+// connect and again after every change to its remote storage targets. The RSTs are applied as
+// rst.ClientStore.UpdateConfig describes: unchanged providers are kept, and work already running
+// keeps the provider it holds. stateRoot cannot change while BeeSync runs, because it is where bulk
+// operations persist the state a builder job needs to resume.
 //
 // Before it changes anything, it checks that the Remote that remoteConfig names supports every
 // feature in requiredRemoteFeatures. A remote that lacks one is refused, and the previous
-// configuration is kept. An error wrapping beeremote.ErrUnavailable means the remote could not be
-// reached to check, which is expected while remote starts.
+// configuration is kept.
 //
 // A refused configuration makes the node not ready until a later call succeeds. The node may then
 // hold RSTs that Remote no longer serves: Remote has already stored and applied the set this node
@@ -304,9 +298,9 @@ func (m *Manager) IsReady() bool {
 // a node that refused offline, and sends it the current set on every reconnect, so the node
 // becomes ready again once it accepts one.
 //
-// An ErrUnavailable error means the remote could not be reached to check its features, so nothing
-// was applied. It makes the node not ready only when the RSTs or state root it was sent differ from
-// what it holds:
+// An error wrapping beeremote.ErrUnavailable means the remote could not be reached to check its
+// features, which is expected while remote starts. Nothing was applied. It makes the node not
+// ready only when the RSTs or state root it was sent differ from what it holds:
 //   - When they are the same, the node already works with what Remote serves. This is the case
 //     every time Remote restarts and reconnects, and pausing work then would gain nothing.
 //   - When they differ, Remote has changed its RSTs, and the node would go on with ones Remote no
@@ -324,6 +318,12 @@ func (m *Manager) UpdateConfig(ctx context.Context, rstConfigs []*flex.RemoteSto
 		}
 	}
 	return err
+}
+
+// UnbuiltRSTs returns the error of every RST whose provider the last configuration could not build
+// on this node, by ID. The node holds the rest, and fails work on these (see failUnavailable).
+func (m *Manager) UnbuiltRSTs() map[uint32]error {
+	return m.remoteStorageTargets.Unbuilt()
 }
 
 // effectiveStateRoot returns the state root applyConfig uses for stateRoot: the default when Remote

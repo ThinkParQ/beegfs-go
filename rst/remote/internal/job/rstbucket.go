@@ -18,36 +18,21 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// This file holds the bucket step of a target change: the part that runs in the target's store,
-// through its type's rst.BucketManager. Only types that can manage buckets have one, such as s3 and
-// xtreemstore. A target of any other type never contacts its store here.
-//
-// A target change that touches the bucket runs four steps, all under rstConfigMu (see
-// rstconfig.go):
-//  1. Check the request against the stored set, and validate the new target.
-//  2. Run the bucket step in the store. It returns a BucketResult that says what it did, and an
-//     undo func when it changed the store.
-//  3. Store the change in rstDB.
-//  4. When storing fails, run the undo func.
-//
-// Today only create has a bucket step (createBucketStep). It makes the target's bucket, or with
-// adopt checks that the bucket exists. AdoptRSTBuckets lists the unused buckets of a store
-// (unusedBuckets), and changes nothing in it, so it has no undo. A bucket modify or delete would add
-// its own step at the same point of UpdateRST or DeleteRST.
-//
-// The bucket a step works on is the one the target's effective configuration names, in the store
-// that configuration reaches. That is the backend's store, unless the target overrides the
-// endpoint. So a target without a backend gets a bucket too.
-//
-// Store I/O runs under rstConfigMu, but never inside the rstDB.Update callback, which holds the
-// MapStore entry lock. Holding rstConfigMu keeps two creates of one bucket from racing. Without it,
-// both could see "created" in a store that answers 200 for an existing bucket. One undo could then
-// delete the bucket the other target was just stored with.
-
 const (
 	// bucketRequestTimeout bounds the store requests of one bucket step, and of its undo.
 	bucketRequestTimeout = 5 * time.Minute
 )
+
+// This file holds the bucket step of a target change (step 3 in rstconfig.go): the part that runs
+// in the target's store, through its type's rst.BucketManager. Only types that can manage buckets
+// have one, such as s3 and xtreemstore. A target of any other type never contacts its store here.
+//
+// A bucket step returns a BucketResult that says what it did, and an undo func when it changed the
+// store. The caller runs the undo func when storing the change fails (undoBucketStep).
+//
+// The bucket a step works on is the one the target's effective configuration names, in the store
+// that configuration reaches. That is the backend's store, unless the target overrides the
+// endpoint. So a target without a backend gets a bucket too.
 
 // bucketManagerOf returns the bucket manager of config's type, through m.bucketsOf. It returns
 // false for a type that cannot manage buckets.
@@ -70,9 +55,8 @@ func bucketSettingOf(config *flex.RemoteStorageTarget) (rst.Setting, bool) {
 }
 
 // bucketStatus turns an error of a bucket manager into a gRPC status: ErrBucketNotFound is
-// NotFound, ErrBucketExists is AlreadyExists, ErrBucketNotEmpty is FailedPrecondition, and any other
-// error is Unavailable, because it comes from the store. hint, when not "", is added to the
-// message.
+// NotFound, ErrBucketExists is AlreadyExists, and any other error is Unavailable, because it comes
+// from the store. hint, when not "", is added to the message.
 func bucketStatus(err error, hint string) error {
 	code := codes.Unavailable
 	switch {
@@ -80,8 +64,6 @@ func bucketStatus(err error, hint string) error {
 		code = codes.NotFound
 	case errors.Is(err, rst.ErrBucketExists):
 		code = codes.AlreadyExists
-	case errors.Is(err, rst.ErrBucketNotEmpty):
-		code = codes.FailedPrecondition
 	}
 	if hint != "" && code != codes.Unavailable {
 		return status.Errorf(code, "%s (hint: %s)", err, hint)
@@ -163,10 +145,8 @@ func undoBucketStep(ctx context.Context, result *beeremote.BucketResult, undo bu
 //
 // Targets of every type are checked, because a target of another type can use the same store.
 func unusedBuckets(ctx context.Context, set rstdb.Set, buckets rst.BucketManager, setting rst.Setting, store *flex.RemoteStorageTarget) ([]string, []*beeremote.AdoptRSTBucketsResponse_Skipped, error) {
-	live, err := set.EffectiveLive()
-	if err != nil {
-		return nil, nil, status.Error(codes.Internal, err.Error())
-	}
+	// A target whose backend does not resolve is still counted, as its definition.
+	live, _ := set.CheckedLive(nil)
 	names, err := buckets.ListBuckets(ctx, store)
 	if err != nil {
 		return nil, nil, bucketStatus(err, "")

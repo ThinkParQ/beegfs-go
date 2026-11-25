@@ -119,7 +119,8 @@ func runListDeletedCmd(cmd *cobra.Command) error {
 
 // targetColumns are the columns of the target and backend tables:
 //   - First the columns that say what the row is. For a target: id, name, type and backend. For a
-//     backend: name, type, and the targets that name it.
+//     backend: name, type, and the targets that name it. Then whether it may take work: state, and
+//     the message that says why not.
 //   - Then every setting and every keyed list any registered type declares (see rst.TargetType in
 //     common/rst). The backend table leaves out the bucket setting, which no backend has. A row
 //     whose type lacks a column shows "-" in it.
@@ -162,10 +163,10 @@ func newTargetColumns(forBackend bool) targetColumns {
 		}
 	}
 	// A backend names no backend and inherits nothing, so it has neither column.
-	lead := []string{"id", "name", "type", "backend"}
+	lead := []string{"id", "name", "type", "backend", "state", "message"}
 	trail := []string{"policies", "inherited"}
 	if forBackend {
-		lead = []string{"name", "type", "targets"}
+		lead = []string{"name", "type", "targets", "state", "message"}
 		trail = []string{"policies"}
 	}
 	c.all = slices.Concat(lead, c.settings, c.lists, trail)
@@ -181,6 +182,7 @@ func newTargetColumns(forBackend bool) targetColumns {
 func (c targetColumns) row(shown shownTarget, showSecrets bool, structured bool) []any {
 	if structured {
 		view := targetView(shown, showSecrets)
+		view["message"] = shown.unavailable().GetMessage()
 		row := make([]any, 0, len(c.all))
 		for _, column := range c.all {
 			row = append(row, view[column])
@@ -189,9 +191,9 @@ func (c targetColumns) row(shown shownTarget, showSecrets bool, structured bool)
 	}
 
 	target := shown.effective
-	row := []any{target.GetId(), target.GetName(), cRst.TypeName(target), orDash(shown.backend)}
+	row := []any{target.GetId(), target.GetName(), cRst.TypeName(target), orDash(shown.backend), shown.stateText(), shown.stateMessage()}
 	if c.forBackend {
-		row = []any{target.GetName(), cRst.TypeName(target), shown.usedByText()}
+		row = []any{target.GetName(), cRst.TypeName(target), shown.usedByText(), shown.stateText(), shown.stateMessage()}
 	}
 	t, typed := cRst.TargetTypeOf(target)
 	for _, key := range c.settings {

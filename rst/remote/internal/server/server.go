@@ -244,21 +244,12 @@ func (s *BeeRemoteServer) CreateRST(ctx context.Context, request *beeremote.Crea
 		return nil, status.Error(codes.InvalidArgument, "the request has no remote storage target")
 	}
 	opts := job.CreateRSTOptions{
-		Force:  request.GetForce(),
-		Adopt:  request.GetAdopt(),
-		Bucket: rst.BucketChangesFromProto(request.GetBucket()),
+		Force:            request.GetForce(),
+		Adopt:            request.GetAdopt(),
+		Bucket:           rst.BucketChangesFromProto(request.GetBucket()),
+		AllowUnavailable: request.GetAllowUnavailable(),
 	}
-	result, err := s.jobMgr.CreateRST(ctx, request.GetRst(), opts)
-	if err != nil {
-		return nil, err
-	}
-	return &beeremote.CreateRSTResponse{
-		Rst:                  result.Stored,
-		Effective:            result.Effective,
-		Apply:                result.Apply,
-		ReusedUnfinishedJobs: result.ReusedUnfinishedJobs,
-		Bucket:               result.Bucket,
-	}, nil
+	return s.jobMgr.CreateRST(ctx, request.GetRst(), opts)
 }
 
 func (s *BeeRemoteServer) AdoptRSTBuckets(ctx context.Context, request *beeremote.AdoptRSTBucketsRequest) (*beeremote.AdoptRSTBucketsResponse, error) {
@@ -279,11 +270,7 @@ func (s *BeeRemoteServer) UpdateRST(ctx context.Context, request *beeremote.Upda
 	if request.GetRst().GetId() != request.GetExpected().GetId() {
 		return nil, status.Error(codes.InvalidArgument, "the new and the expected remote storage target have different IDs")
 	}
-	effective, apply, err := s.jobMgr.UpdateRST(ctx, request.GetRst(), request.GetExpected(), request.GetForce())
-	if err != nil {
-		return nil, err
-	}
-	return &beeremote.UpdateRSTResponse{Apply: apply, Effective: effective}, nil
+	return s.jobMgr.UpdateRST(ctx, request.GetRst(), request.GetExpected(), request.GetForce(), request.GetAllowUnavailable())
 }
 
 func (s *BeeRemoteServer) DeleteRST(ctx context.Context, request *beeremote.DeleteRSTRequest) (*beeremote.DeleteRSTResponse, error) {
@@ -302,11 +289,7 @@ func (s *BeeRemoteServer) CreateRSTBackend(ctx context.Context, request *beeremo
 	if !request.HasBackend() {
 		return nil, status.Error(codes.InvalidArgument, "the request has no remote storage backend")
 	}
-	created, note, err := s.jobMgr.CreateRSTBackend(ctx, request.GetBackend(), request.GetVerify())
-	if err != nil {
-		return nil, err
-	}
-	return &beeremote.CreateRSTBackendResponse{Backend: created, VerifyNote: note}, nil
+	return s.jobMgr.CreateRSTBackend(ctx, request.GetBackend(), request.GetAllowUnavailable())
 }
 
 func (s *BeeRemoteServer) UpdateRSTBackend(ctx context.Context, request *beeremote.UpdateRSTBackendRequest) (*beeremote.UpdateRSTBackendResponse, error) {
@@ -315,11 +298,7 @@ func (s *BeeRemoteServer) UpdateRSTBackend(ctx context.Context, request *beeremo
 	if !request.HasBackend() || !request.HasExpected() {
 		return nil, status.Error(codes.InvalidArgument, "the request needs the new and the expected remote storage backend")
 	}
-	apply, affected, note, err := s.jobMgr.UpdateRSTBackend(ctx, request.GetName(), request.GetBackend(), request.GetExpected(), request.GetForce(), request.GetVerify())
-	if err != nil {
-		return nil, err
-	}
-	return &beeremote.UpdateRSTBackendResponse{Apply: apply, AffectedTargets: affected, VerifyNote: note}, nil
+	return s.jobMgr.UpdateRSTBackend(ctx, request.GetName(), request.GetBackend(), request.GetExpected(), request.GetForce(), request.GetAllowUnavailable())
 }
 
 func (s *BeeRemoteServer) DeleteRSTBackend(ctx context.Context, request *beeremote.DeleteRSTBackendRequest) (*beeremote.DeleteRSTBackendResponse, error) {

@@ -291,6 +291,17 @@ func (t *pendingSyncTracker) processOne(ctx context.Context, d drained) {
 			return
 		}
 
+		// The target is out of service, or cannot be set up. That clears when an admin makes it
+		// available, so retry after another cooldown rather than dropping the upload, as for an
+		// active job above.
+		if errors.Is(err, rst.ErrRSTUnavailable) {
+			t.log.Debug("automatic sync deferred — the remote target is unavailable",
+				zap.String("path", d.path), zap.Uint32("rstId", rstID), zap.Duration("retryIn", d.cooldown), zap.Error(err))
+			t.rearm(d)
+			t.recordResult(actionDeferred, reasonTargetUnavailable)
+			return
+		}
+
 		// The file was deleted before its deferred upload ran — nothing to sync.
 		if errors.Is(err, beegfs.OpsErr_PATHNOTEXISTS) {
 			t.log.Debug("automatic sync skipped — file no longer exists",

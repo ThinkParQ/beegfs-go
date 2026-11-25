@@ -31,13 +31,16 @@ func newTestS3Client(t *testing.T, mountPoint filesystem.Provider, opts ...s3Pro
 
 // newTestS3ClientWithConfig builds an S3Client through newS3WithOptions, so every field is set the
 // way production sets it. Tests build clients only through this helper, never as a struct literal.
+// A config without a region gets us-east-1, because a client is never built without one.
 func newTestS3ClientWithConfig(t *testing.T, mountPoint filesystem.Provider, s3Config *flex.RemoteStorageTarget_S3, opts ...s3ProviderOption) *S3Client {
 	t.Helper()
+	if s3Config.GetRegion() == "" {
+		s3Config.SetRegion("us-east-1")
+	}
 	client, err := newS3WithOptions(
 		context.Background(),
 		&flex.RemoteStorageTarget{Policies: &flex.RemoteStorageTarget_Policies{}},
 		s3Config,
-		s3DefaultRegion,
 		mountPoint,
 		opts...,
 	)
@@ -883,16 +886,11 @@ func TestS3AWSClientRegion(t *testing.T) {
 	ctx := context.Background()
 	s3Config := &flex.RemoteStorageTarget_S3{EndpointUrl: "https://s3.example.com", AccessKey: "k", SecretKey: "s"}
 
-	client, err := newS3AWSClient(ctx, s3Config, "default-1")
-	require.NoError(t, err)
-	assert.Equal(t, "default-1", client.Options().Region, "a config without a region uses the type's default")
+	_, err := newS3AWSClient(ctx, s3Config)
+	require.ErrorContains(t, err, "sets no region", "without a region the SDK would read the environment, so no client is built")
 
 	s3Config.SetRegion("eu-1")
-	client, err = newS3AWSClient(ctx, s3Config, "default-1")
+	client, err := newS3AWSClient(ctx, s3Config)
 	require.NoError(t, err)
-	assert.Equal(t, "eu-1", client.Options().Region, "a region the config sets wins")
-
-	s3Config.SetRegion("")
-	_, err = newS3AWSClient(ctx, s3Config, "")
-	require.ErrorContains(t, err, "no default region", "without any region the SDK would read the environment")
+	assert.Equal(t, "eu-1", client.Options().Region)
 }

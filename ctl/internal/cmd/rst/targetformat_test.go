@@ -2,6 +2,7 @@ package rst
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -57,8 +58,8 @@ func TestTargetViewJSON(t *testing.T) {
 	// field, because the type reports 0 and false for the ones not given.
 	assert.JSONEq(t, `{
 		"id": 3, "name": "tape", "type": "xtreemstore", "backend": "", "inherited": [],
-		"policies": {"fast-start-max-size": 1073741824},
-		"endpoint-url": "https://s3.example.com", "partition-id": "", "region": "us-east-1", "bucket": "b",
+		"policies": {"fast-start-max-size": 1073741824}, "state": "available", "unavailable": null,
+		"endpoint-url": "https://s3.example.com", "partition-id": "", "region": "", "bucket": "b",
 		"access-key": "", "secret-key": "*****",
 		"storage-classes": [
 			{"name": "GLACIER", "retrieval-tier": "Bulk", "retention-days": "7", "auto-restore": "false"},
@@ -91,9 +92,6 @@ func TestCommandResultsJSON(t *testing.T) {
 	assert.EqualValues(t, 2, created["reused-unfinished-jobs"])
 	assert.Error(t, applyError(apply), "a rejected node fails the command in every output mode")
 
-	modified := modifyResult(shown(target), &beeremote.UpdateRSTResponse{Apply: apply})
-	assert.Equal(t, "tape", modified["target"].(map[string]any)["name"])
-
 	assert.JSONEq(t, `{"id": 3, "deleted": false, "unfinished-jobs": 5, "apply": {"nodes": []}}`,
 		toJSON(t, deleteResult(3, &beeremote.DeleteRSTResponse{UnfinishedJobs: 5}, false)),
 		"a dry run has no apply result, and prints an empty node list")
@@ -107,19 +105,19 @@ func TestTargetRowStructured(t *testing.T) {
 	structured := columns.row(shown(target), false, true)
 	require.Len(t, structured, len(columns.all))
 
-	lists := 4 + len(columns.settings)
-	assert.Equal(t, "GLACIER, STANDARD", table[lists+indexOf(columns.lists, "storage-classes")])
+	column := func(name string) int { return slices.Index(columns.all, name) }
+	assert.Equal(t, "GLACIER, STANDARD", table[column("storage-classes")])
 	assert.JSONEq(t, `[{"name": "GLACIER", "retrieval-tier": "Bulk", "retention-days": "7", "auto-restore": "false"}, {"name": "STANDARD"}]`,
-		toJSON(t, structured[lists+indexOf(columns.lists, "storage-classes")]))
-	assert.Equal(t, "-", table[4+indexOf(columns.settings, "partition-id")], "an empty setting shows - in the table")
-	assert.Equal(t, "", structured[4+indexOf(columns.settings, "partition-id")], "an empty setting is empty in JSON")
-	assert.Equal(t, "us-east-1", table[4+indexOf(columns.settings, "region")], "an unset setting with a default shows the default in the table")
-	assert.Equal(t, "us-east-1", structured[4+indexOf(columns.settings, "region")], "and in JSON")
-	assert.JSONEq(t, `{"fast-start-max-size": 1073741824}`, toJSON(t, structured[len(structured)-2]))
+		toJSON(t, structured[column("storage-classes")]))
+	assert.Equal(t, "-", table[column("partition-id")], "an empty setting shows - in the table")
+	assert.Equal(t, "", structured[column("partition-id")], "an empty setting is empty in JSON")
+	assert.Equal(t, "available", table[column("state")])
+	assert.Equal(t, "-", table[column("message")], "an available target has no message")
+	assert.JSONEq(t, `{"fast-start-max-size": 1073741824}`, toJSON(t, structured[column("policies")]))
 
 	s3, err := rst.NewTarget("s3", 4)
 	require.NoError(t, err)
-	assert.Nil(t, columns.row(shown(s3), false, true)[lists+indexOf(columns.lists, "bulk-operations")], "a column the type lacks is null in JSON")
+	assert.Nil(t, columns.row(shown(s3), false, true)[column("bulk-operations")], "a column the type lacks is null in JSON")
 }
 
 // testBackends returns these backends and targets, with every value set where the comment says:

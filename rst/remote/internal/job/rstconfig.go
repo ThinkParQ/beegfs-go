@@ -21,16 +21,28 @@ import (
 
 // CreateRST, UpdateRST and DeleteRST change the RSTs this Remote serves. Each one runs the same
 // steps, under rstConfigMu so changes never interleave:
-//  1. Check the request against the stored set. Check the new definition and its effective config
-//     (checkNewDefinition). Validating the effective config builds a provider from it and contacts
-//     nothing.
-//  2. Run the bucket step in the target's store, when the change has one (see rstbucket.go).
+//  1. Check the structure of the request against the stored set: IDs, names, types, the backend a
+//     target names, and the compare-and-swap of a modify. A mistake here is refused, because the
+//     set cannot store it.
+//  2. Verify the change (see rstverify.go): check the target without contacting its store
+//     (rst.CheckStoredTarget), then contact the store. A failed verify refuses the change, unless
+//     the caller allows Remote to store it marked unavailable. Marking a target unavailable is not
+//     verified, so it works while the store is down.
+//  3. Run the bucket step in the target's store, when the change has one (see rstbucket.go).
 //     Today only create has one: it creates the target's bucket, or with adopt checks that it
 //     exists.
-//  3. Store the changed set in rstDB. The database is the source of truth, so a crash after this
+//  4. Store the changed set in rstDB. The database is the source of truth, so a crash after this
 //     step applies the change at the next start. When storing fails, the bucket step is undone.
-//  4. Apply the stored set to the live providers and push it to every worker node
-//     (workermgr.ApplyRSTs).
+//  5. Apply the stored set to the live providers and push it to every worker node
+//     (workermgr.ApplyRSTs). Remote checks every live target again here (rstdb.Set.CheckedLive).
+//     One that fails is applied unavailable, with the error as its reason, so a change that made a
+//     target invalid never stops Remote from serving the others.
+//
+// Steps 2 and 3 contact the store. They run under rstConfigMu, so the set cannot change in between,
+// but never inside the rstDB.Update callback, which holds the MapStore entry lock. The lock also
+// keeps two creates of one bucket from racing. Without it, both could see "created" in a store that
+// answers 200 for an existing bucket. One undo could then delete the bucket the other target was
+// just stored with.
 //
 // AdoptRSTBuckets creates many targets with the same steps. Its bucket step only lists the store,
 // so it has nothing to undo.
@@ -41,14 +53,11 @@ import (
 // read the path DB: a modify that moves the target, and a delete dry run, count the target's
 // unfinished jobs (countUnfinishedJobs).
 //
-// A target may name a backend (see common/rst/backend.go). rstDB stores each target's definition,
-// with only the values it sets itself. Every check about what the target does runs on its effective
-// configuration, with the inherited values filled in, because that is what its provider is built
-// from. CreateRSTBackend, UpdateRSTBackend and DeleteRSTBackend change backends with the same
-// steps. A backend modify can change the effective configuration of every target that names the
-// backend, so those targets are checked the way a modify checks one target (effectiveChanges).
-// Creating or deleting a backend changes no target. VerifyRSTBackend contacts the store, so it
-// takes none of these steps and no lock.
+// Every check about what a target does runs on its effective configuration (see rstdb), because
+// that is what its provider is built from. CreateRSTBackend, UpdateRSTBackend and DeleteRSTBackend
+// change backends with the same steps. Only a backend modify can change a target, so only its
+// verify also checks targets (checkTargets). VerifyRSTBackend takes none of these steps and no
+// lock.
 
 // CreateRSTOptions holds the choices of a create beyond the target itself.
 type CreateRSTOptions struct {
@@ -59,21 +68,9 @@ type CreateRSTOptions struct {
 	// Bucket sets up a bucket the create makes. It must be empty with Adopt, and may not remove
 	// tags, because a new bucket has none.
 	Bucket rst.BucketChanges
-}
-
-// CreateRSTResult is what CreateRST did.
-type CreateRSTResult struct {
-	// Stored is the target as stored: its definition, with the ID and name Remote assigned.
-	Stored *flex.RemoteStorageTarget
-	// Effective is the target's effective configuration, with what it inherits filled in.
-	Effective *flex.RemoteStorageTarget
-	// Bucket says what happened to the target's bucket. It is nil for a type without buckets.
-	Bucket *beeremote.BucketResult
-	// Apply is how the stored set was applied to worker nodes.
-	Apply *beeremote.ApplyResult
-	// ReusedUnfinishedJobs counts the unfinished jobs of a deleted target whose ID the new target
-	// took over with Force.
-	ReusedUnfinishedJobs int64
+	// AllowUnavailable stores the target marked unavailable when its verify fails (see unverified).
+	// A type with buckets cannot use it, because its bucket step needs the store.
+	AllowUnavailable bool
 }
 
 // CreateRST adds config as a new RST, and creates or adopts its bucket (createBucketStep). The
@@ -92,16 +89,16 @@ type CreateRSTResult struct {
 //     do after a forced modify that moves an RST.
 //
 // To revive a deleted RST in its old bucket, the caller gives its ID, Force and Adopt.
-func (m *Manager) CreateRST(ctx context.Context, config *flex.RemoteStorageTarget, opts CreateRSTOptions) (*CreateRSTResult, error) {
+func (m *Manager) CreateRST(ctx context.Context, config *flex.RemoteStorageTarget, opts CreateRSTOptions) (*beeremote.CreateRSTResponse, error) {
 	m.rstConfigMu.Lock()
 	defer m.rstConfigMu.Unlock()
 
 	// Step 1: check the request against the stored set. Every config writer holds rstConfigMu, so
-	// the set cannot change before step 3, which still checks that the ID is free.
+	// the set cannot change before step 4, which still checks that the ID is free.
 	config = rst.NormalizeConfig(config)
-	set, err := m.rstDB.Load()
+	set, err := m.loadRSTs()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, err
 	}
 	if err := m.checkCreateOptions(config, opts); err != nil {
 		return nil, err
@@ -135,18 +132,36 @@ func (m *Manager) CreateRST(ctx context.Context, config *flex.RemoteStorageTarge
 	if config.GetName() == "" {
 		config.SetName(rst.GenerateTargetName(id))
 	}
-	effective, err := m.checkNewDefinition(ctx, config, &set, opts.Adopt, "")
+	effective, err := resolveTarget(config, &set)
 	if err != nil {
 		return nil, err
 	}
 
-	// Step 2: the bucket step.
+	// Step 2: verify. The bucket is not checked here, because the bucket step makes it, or with
+	// adopt checks it.
+	label := rst.TargetLabel(id, config.GetName())
+	note, verifyErr := m.verifyTarget(ctx, config, set.Backends[config.GetBackend()], effective, false)
+	verifyError := ""
+	if verifyErr != nil {
+		if _, manages := m.bucketManagerOf(config); manages {
+			return nil, status.Errorf(verifyCode(verifyErr), "%s was not created, because Remote could not verify it, and its bucket cannot be created or checked without reaching its store: %s", label, verifyErr)
+		}
+		if config, err = unverified(config, label, verifyErr, opts.AllowUnavailable); err != nil {
+			return nil, err
+		}
+		verifyError = verifyErr.Error()
+		if effective, err = resolveTarget(config, &set); err != nil {
+			return nil, err
+		}
+	}
+
+	// Step 3: the bucket step.
 	bucket, undo, err := m.createBucketStep(ctx, effective, opts.Adopt, opts.Bucket)
 	if err != nil {
 		return nil, err
 	}
 
-	// Step 3: store the target, or undo the bucket step.
+	// Step 4: store the target, or undo the bucket step.
 	set, err = m.updateRSTs(func(set *rstdb.Set) error {
 		if _, ok := set.Live[id]; ok {
 			return status.Errorf(codes.AlreadyExists, "remote storage target ID %d is already in use", id)
@@ -167,9 +182,9 @@ func (m *Manager) CreateRST(ctx context.Context, config *flex.RemoteStorageTarge
 		m.log.Info("created remote storage target", zap.Uint32("rstID", id), zap.String("name", config.GetName()), zap.String("bucket", bucket.GetName()), zap.Stringer("bucketAction", bucket.GetAction()))
 	}
 
-	// Step 4: apply.
+	// Step 5: apply.
 	apply, err := m.applyRSTs(ctx, set)
-	return &CreateRSTResult{Stored: config, Effective: effective, Bucket: bucket, Apply: apply, ReusedUnfinishedJobs: reusedUnfinished}, err
+	return &beeremote.CreateRSTResponse{Rst: config, Effective: m.appliedEffective(id, effective), Bucket: bucket, Apply: apply, ReusedUnfinishedJobs: reusedUnfinished, VerifyNote: note, VerifyError: verifyError}, err
 }
 
 // checkCreateOptions returns InvalidArgument when opts do not fit config's type or each other. It
@@ -209,8 +224,7 @@ func (m *Manager) checkCreateOptions(config *flex.RemoteStorageTarget, opts Crea
 //
 // A bucket is unused when no live or deleted target uses it (unusedBuckets). Every new target is
 // validated before any is stored. One that fails validation fails the whole request, and nothing
-// is stored. Nothing changes in the store, so there is nothing to undo. With dryRun the targets are
-// returned but not stored.
+// is stored. With dryRun the targets are returned but not stored.
 //
 // No unused bucket fails with FailedPrecondition, unless dryRun is set. A dry run then returns an
 // empty list, so a preview of a store that has nothing to adopt is not an error.
@@ -245,9 +259,9 @@ func (m *Manager) AdoptRSTBuckets(ctx context.Context, template *flex.RemoteStor
 	defer m.rstConfigMu.Unlock()
 
 	// Resolve the template, and find the unused buckets of its store.
-	set, err := m.rstDB.Load()
+	set, err := m.loadRSTs()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, err
 	}
 	store, err := rst.Resolve(template, set.Backends)
 	if err != nil {
@@ -281,7 +295,7 @@ func (m *Manager) AdoptRSTBuckets(ctx context.Context, template *flex.RemoteStor
 		}
 		config.SetId(id)
 		config.SetName(rst.GenerateTargetName(id))
-		effective, err := m.checkNewDefinition(ctx, config, &working, false, "")
+		effective, err := m.checkAdoptedTarget(ctx, config, &working)
 		if err != nil {
 			return nil, err
 		}
@@ -317,86 +331,125 @@ func (m *Manager) AdoptRSTBuckets(ctx context.Context, template *flex.RemoteStor
 	return response, err
 }
 
-// UpdateRST replaces the definition of the RST config.Id names, and returns its new effective
-// configuration. config and expected are definitions: only the values the RST sets itself. expected
-// is the definition the caller read before it made its change. The update is refused when the
-// stored definition no longer matches it, because someone else changed the RST in between. The type
-// of an RST cannot change. config may name another backend of the same type, or none.
+// UpdateRST replaces the definition of the RST config.Id names. config and expected are
+// definitions: only the values the RST sets itself. expected is the definition the caller read
+// before it made its change. The update is refused when the stored definition no longer matches it,
+// because someone else changed the RST in between. The type of an RST cannot change. config may
+// name another backend of the same type, or none.
 //
 // A change to where the RST keeps its objects (see rst.IdentityChanged) is refused while unfinished
 // jobs use the RST, unless force is set. Those jobs may refer to remote paths the change moves. The
 // old and new effective configurations are compared, so a change of backend counts too.
-func (m *Manager) UpdateRST(ctx context.Context, config *flex.RemoteStorageTarget, expected *flex.RemoteStorageTarget, force bool) (*flex.RemoteStorageTarget, *beeremote.ApplyResult, error) {
+//
+// The change is verified with the bucket (see needsVerify and unverified).
+func (m *Manager) UpdateRST(ctx context.Context, config *flex.RemoteStorageTarget, expected *flex.RemoteStorageTarget, force bool, allowUnavailable bool) (*beeremote.UpdateRSTResponse, error) {
 	m.rstConfigMu.Lock()
 	defer m.rstConfigMu.Unlock()
 
+	// Step 1: check the structure of the change against the stored set. Every config writer holds
+	// rstConfigMu, so the set cannot change before step 4, which still checks it did not.
 	config = rst.NormalizeConfig(config)
 	id := config.GetId()
-	var effective *flex.RemoteStorageTarget
-	set, err := m.updateRSTs(func(set *rstdb.Set) error {
-		stored, ok := set.Live[id]
-		if !ok {
-			return rstNotFound(set, id)
-		}
-		stored = rst.NormalizeConfig(stored)
-		// Definitions are compared normalized. A definition imported from the TOML file may be
-		// stored without the empty policies NormalizeConfig fills in.
-		if !proto.Equal(stored, rst.NormalizeConfig(expected)) {
-			return status.Errorf(codes.Aborted, "remote storage target %d was changed by someone else, read it again and retry", id)
-		}
-		if stored.WhichType() != config.WhichType() {
-			return status.Errorf(codes.InvalidArgument, "the type of remote storage target %d cannot change (hint: delete it and create a new one)", id)
-		}
-		if err := checkNewTargetName(config, stored.GetName()); err != nil {
-			return err
-		}
-		before, err := set.Effective(id)
+	set, err := m.loadRSTs()
+	if err != nil {
+		return nil, err
+	}
+	stored, ok := set.Live[id]
+	if !ok {
+		return nil, rstNotFound(&set, id)
+	}
+	// Definitions are compared normalized. A definition imported from the TOML file may be stored
+	// without the empty policies NormalizeConfig fills in.
+	stored = rst.NormalizeConfig(stored)
+	if !proto.Equal(stored, rst.NormalizeConfig(expected)) {
+		return nil, status.Errorf(codes.Aborted, "remote storage target %d was changed by someone else, read it again and retry", id)
+	}
+	if stored.WhichType() != config.WhichType() {
+		return nil, status.Errorf(codes.InvalidArgument, "the type of remote storage target %d cannot change (hint: delete it and create a new one)", id)
+	}
+	if err := checkNewTargetName(config, stored.GetName()); err != nil {
+		return nil, err
+	}
+	before, err := set.Effective(id)
+	if err != nil {
+		// A target whose backend does not resolve may still be fixed, by a change that names
+		// another backend or none. So it is compared as its definition.
+		before = stored
+	}
+	// Removing the backend keeps what the RST inherited, as its own values. Remote fills them in
+	// here, from the old backend's definition it holds under its lock, rather than trusting values
+	// the caller read earlier. A backend changed in between would otherwise leave the RST with the
+	// backend's old values, and no compare-and-swap covers backends.
+	//
+	// The values come from the backend, not from before. before also holds the RST's own old
+	// values, so it would refill any value the same change clears. A cleared value falls back to the
+	// backend's, as it would have with the backend kept. The backend's unavailable is not kept,
+	// because it is the backend's state, not the RST's.
+	if stored.GetBackend() != "" && config.GetBackend() == "" {
+		withOldBackend := proto.Clone(config).(*flex.RemoteStorageTarget)
+		withOldBackend.SetBackend(stored.GetBackend())
+		resolved, err := rst.Resolve(withOldBackend, set.Backends)
 		if err != nil {
-			return status.Error(codes.Internal, err.Error())
+			return nil, status.Errorf(codes.InvalidArgument, "unable to keep the inherited values of remote storage target %d: %s", id, err)
 		}
-		// Removing the backend keeps what the RST inherited, as its own values. Remote fills them
-		// in here, from the old backend's definition it holds under its lock, rather than trusting
-		// values the caller read earlier. A backend changed in between would otherwise leave the
-		// RST with the backend's old values, and no compare-and-swap covers backends.
-		//
-		// The values come from the backend, not from before. before also holds the RST's own old
-		// values, so it would refill any value the same change clears. A cleared value falls back
-		// to the backend's, as it would have with the backend kept.
-		if stored.GetBackend() != "" && config.GetBackend() == "" {
-			withOldBackend := proto.Clone(config).(*flex.RemoteStorageTarget)
-			withOldBackend.SetBackend(stored.GetBackend())
-			if config, err = rst.Resolve(withOldBackend, set.Backends); err != nil {
-				return status.Errorf(codes.InvalidArgument, "unable to keep the inherited values of remote storage target %d: %s", id, err)
+		resolved = rst.NormalizeConfig(resolved)
+		if config.HasUnavailable() {
+			resolved.SetUnavailable(config.GetUnavailable())
+		} else {
+			resolved.ClearUnavailable()
+		}
+		config = resolved
+	}
+	if t, ok := rst.TargetTypeOf(config); ok && rst.BucketChanged(t, stored, config) {
+		setting, _ := rst.BucketSettingOf(t)
+		return nil, status.Errorf(codes.InvalidArgument, "the %s of remote storage target %d cannot change, because create made or checked it (hint: delete the target, then create it again with its ID, force, adopt and the new %s)", setting.Key, id, setting.Key)
+	}
+	effective, err := resolveTarget(config, &set)
+	if err != nil {
+		return nil, err
+	}
+	var moved []uint32
+	if rst.IdentityChanged(before, effective) {
+		moved = []uint32{id}
+	}
+	if err := m.refuseStrandingMove(ctx, moved, force); err != nil {
+		return nil, err
+	}
+
+	// Step 2: verify, unless the change only marks the target unavailable.
+	result := &beeremote.UpdateRSTResponse{}
+	if needsVerify(stored, config) {
+		note, verifyErr := m.verifyTarget(ctx, config, set.Backends[config.GetBackend()], effective, true)
+		result.VerifyNote = note
+		if verifyErr != nil {
+			if config.GetBackend() != "" && stored.GetBackend() != config.GetBackend() {
+				verifyErr = fmt.Errorf("%w (hint: a target that gets a backend must clear its own connection settings in the same change)", verifyErr)
 			}
-			config = rst.NormalizeConfig(config)
+			if config, err = unverified(config, rst.TargetLabel(id, config.GetName()), verifyErr, allowUnavailable); err != nil {
+				return nil, err
+			}
+			result.VerifyError = verifyErr.Error()
 		}
-		hint := ""
-		if config.GetBackend() != "" && stored.GetBackend() != config.GetBackend() {
-			hint = "a target that gets a backend must clear its own connection settings in the same change"
-		}
-		if t, ok := rst.TargetTypeOf(config); ok && rst.BucketChanged(t, stored, config) {
-			setting, _ := rst.BucketSettingOf(t)
-			return status.Errorf(codes.InvalidArgument, "the %s of remote storage target %d cannot change, because create made or checked it (hint: delete the target, then create it again with its ID, force, adopt and the new %s)", setting.Key, id, setting.Key)
-		}
-		if effective, err = m.checkNewDefinition(ctx, config, set, false, hint); err != nil {
-			return err
-		}
-		var moved []uint32
-		if rst.IdentityChanged(before, effective) {
-			moved = []uint32{id}
-		}
-		if err := m.refuseStrandingMove(ctx, moved, force); err != nil {
-			return err
+	}
+
+	// Step 4: store the change.
+	set, err = m.updateRSTs(func(set *rstdb.Set) error {
+		current, ok := set.Live[id]
+		if !ok || !proto.Equal(rst.NormalizeConfig(current), stored) {
+			return status.Errorf(codes.Aborted, "remote storage target %d was changed by someone else, read it again and retry", id)
 		}
 		set.Live[id] = config
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	m.log.Info("updated remote storage target", zap.Uint32("rstID", id), zap.String("name", config.GetName()))
-	apply, err := m.applyRSTs(ctx, set)
-	return effective, apply, err
+	m.log.Info("updated remote storage target", zap.Uint32("rstID", id), zap.String("name", config.GetName()), zap.String("verifyError", result.VerifyError))
+
+	// Step 5: apply.
+	result.Apply, err = m.applyRSTs(ctx, set)
+	result.Effective = m.appliedEffective(id, effective)
+	return result, err
 }
 
 // DeleteRST deletes the RST id and returns how many unfinished jobs use it. With dryRun it only
@@ -405,9 +458,6 @@ func (m *Manager) UpdateRST(ctx context.Context, config *flex.RemoteStorageTarge
 // The jobs are not cancelled here. Each one is cancelled the next time Remote looks the RST up
 // for it, and is undone through the RST's retired provider (see rstlookup.go). reason is recorded
 // with the RST, and every such job and every refused new request reports it.
-//
-// The delete record keeps the RST's effective configuration, which names no backend. The retired
-// provider is built from it, so a later change to a backend cannot change how a job is undone.
 func (m *Manager) DeleteRST(ctx context.Context, id uint32, reason string, dryRun bool) (int64, *beeremote.ApplyResult, error) {
 	if err := rst.CheckText("reason", reason, rst.MaxReasonLength); err != nil {
 		return 0, nil, status.Error(codes.InvalidArgument, err.Error())
@@ -415,9 +465,9 @@ func (m *Manager) DeleteRST(ctx context.Context, id uint32, reason string, dryRu
 	// The count reads every path entry, which can take seconds. It only informs the caller, and
 	// decides nothing, so it runs before rstConfigMu is taken, and other changes need not wait for
 	// it. A dry run never takes the lock. The count may miss a job that starts or ends meanwhile.
-	current, err := m.rstDB.Load()
+	current, err := m.loadRSTs()
 	if err != nil {
-		return 0, nil, status.Error(codes.Internal, err.Error())
+		return 0, nil, err
 	}
 	if _, ok := current.Live[id]; !ok {
 		return 0, nil, rstNotFound(&current, id)
@@ -452,29 +502,34 @@ func (m *Manager) DeleteRST(ctx context.Context, id uint32, reason string, dryRu
 	return unfinished, apply, err
 }
 
-// CreateRSTBackend adds backend as a new backend. It is refused when another backend has its name,
-// or when it is not a valid backend on its own (checkBackendConfig). Nothing is applied, because no
-// target names a new backend yet.
-//
-// A backend is checked against what its type requires and forbids of a backend, such as an S3
-// endpoint and keys, and no bucket. It is not checked for the settings every target needs, such as
-// the bucket. Each target is checked for those when it names the backend.
-//
-// With verify, the backend must also reach its store from this host before it is stored
-// (verifyOnRemote). It returns the note of that check, or "".
-func (m *Manager) CreateRSTBackend(ctx context.Context, backend *flex.RemoteStorageTarget, verify bool) (*flex.RemoteStorageTarget, string, error) {
+// CreateRSTBackend adds backend as a new backend, and returns it as stored. It is refused when
+// another backend has its name, or when its structure is not a backend's (checkBackendStructure).
+// The backend is verified first (verifyBackend). Nothing is applied, because no target names a new
+// backend yet.
+func (m *Manager) CreateRSTBackend(ctx context.Context, backend *flex.RemoteStorageTarget, allowUnavailable bool) (*beeremote.CreateRSTBackendResponse, error) {
 	backend = rst.NormalizeConfig(backend)
-	if err := checkBackendConfig(backend); err != nil {
-		return nil, "", err
+	if err := checkBackendStructure(backend); err != nil {
+		return nil, err
 	}
-	note, err := verifyOnRemote(ctx, backend, verify)
-	if err != nil {
-		return nil, "", err
-	}
+	name := backend.GetName()
 
 	m.rstConfigMu.Lock()
 	defer m.rstConfigMu.Unlock()
-	name := backend.GetName()
+	set, err := m.loadRSTs()
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := set.Backends[name]; ok {
+		return nil, status.Errorf(codes.AlreadyExists, "remote storage backend %q already exists", name)
+	}
+	note, verifyErr := m.verifyBackend(ctx, backend)
+	response := &beeremote.CreateRSTBackendResponse{VerifyNote: note}
+	if verifyErr != nil {
+		if backend, err = unverified(backend, fmt.Sprintf("remote storage backend %q", name), verifyErr, allowUnavailable); err != nil {
+			return nil, err
+		}
+		response.VerifyError = verifyErr.Error()
+	}
 	_, err = m.updateRSTs(func(set *rstdb.Set) error {
 		if _, ok := set.Backends[name]; ok {
 			return status.Errorf(codes.AlreadyExists, "remote storage backend %q already exists", name)
@@ -483,78 +538,126 @@ func (m *Manager) CreateRSTBackend(ctx context.Context, backend *flex.RemoteStor
 		return nil
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	m.log.Info("created remote storage backend", zap.String("name", name))
-	return backend, note, nil
+	m.log.Info("created remote storage backend", zap.String("name", name), zap.String("verifyError", response.VerifyError))
+	response.Backend = backend
+	return response, nil
 }
 
 // UpdateRSTBackend replaces the backend called name with backend. expected is the backend the
-// caller read. The update is refused when the stored backend no longer matches it. It returns the
-// IDs of the targets whose effective configuration changed.
+// caller read. The update is refused when the stored backend no longer matches it.
 //
 // Rules:
 //   - The type cannot change.
 //   - A new name renames the backend. Every target that names it is changed to name the new one, in
 //     the same update. The new name must be free.
-//   - It is a valid backend on its own (checkBackendConfig). So an update that clears a setting its
-//     type requires of a backend, such as the access key, is refused.
-//   - Every target that names the backend must stay valid (effectiveChanges).
+//   - Its structure is a backend's (checkBackendStructure).
 //   - A change that moves where a target that names the backend keeps its objects is refused while
 //     that target has unfinished jobs, unless force is set, as UpdateRST refuses it.
-//   - With verify, the new configuration must reach its store from this host (verifyOnRemote).
-//     The check runs on the configuration the caller sent, before the stored one is compared with
-//     expected. So a backend changed in between is still refused as stale.
-func (m *Manager) UpdateRSTBackend(ctx context.Context, name string, backend *flex.RemoteStorageTarget, expected *flex.RemoteStorageTarget, force bool, verify bool) (*beeremote.ApplyResult, []uint32, string, error) {
+//   - The change is verified (needsVerify): the backend itself (verifyBackend), then every target
+//     whose effective configuration the change alters (checkTargets). With allowUnavailable, a
+//     target that fails its check is stored as it is, and applied unavailable
+//     (rstdb.Set.CheckedLive).
+func (m *Manager) UpdateRSTBackend(ctx context.Context, name string, backend *flex.RemoteStorageTarget, expected *flex.RemoteStorageTarget, force bool, allowUnavailable bool) (*beeremote.UpdateRSTBackendResponse, error) {
 	backend = rst.NormalizeConfig(backend)
-	if err := checkBackendConfig(backend); err != nil {
-		return nil, nil, "", err
-	}
-	note, err := verifyOnRemote(ctx, backend, verify)
-	if err != nil {
-		return nil, nil, "", err
+	if err := checkBackendStructure(backend); err != nil {
+		return nil, err
 	}
 
 	m.rstConfigMu.Lock()
 	defer m.rstConfigMu.Unlock()
-	newName := backend.GetName()
-	var affected []uint32
-	set, err := m.updateRSTs(func(set *rstdb.Set) error {
-		stored, ok := set.Backends[name]
-		if !ok {
-			return status.Errorf(codes.NotFound, "remote storage backend %q does not exist", name)
+
+	// Step 1: check the structure, and make the change on a working copy of the set. Every config
+	// writer holds rstConfigMu, so the set cannot change before step 4, which still checks it did
+	// not.
+	set, err := m.loadRSTs()
+	if err != nil {
+		return nil, err
+	}
+	stored, ok := set.Backends[name]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "remote storage backend %q does not exist", name)
+	}
+	stored = rst.NormalizeConfig(stored)
+	if !proto.Equal(stored, rst.NormalizeConfig(expected)) {
+		return nil, status.Errorf(codes.Aborted, "remote storage backend %q was changed by someone else, read it again and retry", name)
+	}
+	if stored.WhichType() != backend.WhichType() {
+		return nil, status.Errorf(codes.InvalidArgument, "the type of remote storage backend %q cannot change (hint: create a new backend and point its targets at it)", name)
+	}
+	working := workingCopy(&set)
+	before, err := effectiveOf(working, working.TargetsUsing(name))
+	if err != nil {
+		return nil, err
+	}
+	if err := replaceBackend(working, name, backend); err != nil {
+		return nil, err
+	}
+	affected, moved, err := effectiveChanges(working, before)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.refuseStrandingMove(ctx, moved, force); err != nil {
+		return nil, err
+	}
+
+	// Step 2: verify, unless the change only marks the backend unavailable.
+	result := &beeremote.UpdateRSTBackendResponse{AffectedTargets: affected}
+	if needsVerify(stored, backend) {
+		label := fmt.Sprintf("remote storage backend %q", name)
+		note, backendErr := m.verifyBackend(ctx, backend)
+		result.VerifyNote = note
+		switch {
+		case backendErr != nil:
+			if backend, err = unverified(backend, label, backendErr, allowUnavailable); err != nil {
+				return nil, err
+			}
+			result.VerifyError = backendErr.Error()
+		default:
+			targetsErr := m.checkTargets(ctx, working, affected)
+			if targetsErr != nil && !allowUnavailable {
+				return nil, status.Errorf(verifyCode(targetsErr), "%s was not changed: %s (hint: fix them, or use --allow-unavailable to store the change, which leaves them unavailable)", label, targetsErr)
+			}
+			if targetsErr != nil {
+				result.VerifyError = targetsErr.Error()
+			}
 		}
-		if !proto.Equal(rst.NormalizeConfig(stored), rst.NormalizeConfig(expected)) {
+	}
+
+	// Step 4: store the change.
+	set, err = m.updateRSTs(func(set *rstdb.Set) error {
+		current, ok := set.Backends[name]
+		if !ok || !proto.Equal(rst.NormalizeConfig(current), stored) {
 			return status.Errorf(codes.Aborted, "remote storage backend %q was changed by someone else, read it again and retry", name)
 		}
-		if stored.WhichType() != backend.WhichType() {
-			return status.Errorf(codes.InvalidArgument, "the type of remote storage backend %q cannot change (hint: create a new backend and point its targets at it)", name)
-		}
-		before, err := effectiveOf(set, set.TargetsUsing(name))
-		if err != nil {
-			return err
-		}
-
-		delete(set.Backends, name)
-		if newName != name {
-			if _, taken := set.Backends[newName]; taken {
-				return status.Errorf(codes.AlreadyExists, "remote storage backend %q already exists", newName)
-			}
-			relinkTargets(set, name, newName)
-		}
-		set.Backends[newName] = backend
-		var moved []uint32
-		if affected, moved, err = m.effectiveChanges(ctx, set, before); err != nil {
-			return err
-		}
-		return m.refuseStrandingMove(ctx, moved, force)
+		return replaceBackend(set, name, backend)
 	})
 	if err != nil {
-		return nil, nil, "", err
+		return nil, err
 	}
-	m.log.Info("updated remote storage backend", zap.String("name", name), zap.String("newName", newName), zap.Uint32s("affectedRSTs", affected))
-	apply, err := m.applyRSTs(ctx, set)
-	return apply, affected, note, err
+	m.log.Info("updated remote storage backend", zap.String("name", name), zap.String("newName", backend.GetName()), zap.Uint32s("affectedRSTs", affected), zap.String("verifyError", result.VerifyError))
+
+	// Step 5: apply.
+	result.Apply, err = m.applyRSTs(ctx, set)
+	return result, err
+}
+
+// replaceBackend replaces the backend called name in set with backend. When backend has another
+// name, it renames the backend, and every target that names it is changed to name the new one
+// (relinkTargets). The new name must be free. UpdateRSTBackend runs it on a working copy to check
+// the change, then on the stored set to make it.
+func replaceBackend(set *rstdb.Set, name string, backend *flex.RemoteStorageTarget) error {
+	newName := backend.GetName()
+	delete(set.Backends, name)
+	if newName != name {
+		if _, taken := set.Backends[newName]; taken {
+			return status.Errorf(codes.AlreadyExists, "remote storage backend %q already exists", newName)
+		}
+		relinkTargets(set, name, newName)
+	}
+	set.Backends[newName] = backend
+	return nil
 }
 
 // DeleteRSTBackend removes the backend called name. It is refused while any target names the
@@ -585,10 +688,11 @@ func (m *Manager) DeleteRSTBackend(ctx context.Context, name string) error {
 }
 
 const (
-	// defaultVerifyTimeout is how long each host may take to verify a backend when the caller sets
-	// no timeout. A store that answers at all answers within seconds. The rest covers the SDK's
+	// DefaultVerifyTimeout bounds one verify: of a target or backend change, of a TOML target at
+	// the import, and of a backend on each host when the caller of VerifyRSTBackend sets no
+	// timeout. A store that answers at all answers within seconds. The rest covers the SDK's
 	// connect timeout to an endpoint that drops packets.
-	defaultVerifyTimeout = 30 * time.Second
+	DefaultVerifyTimeout = 30 * time.Second
 	// maxVerifyTimeout bounds what a caller may ask for, so a verify cannot hold a server
 	// goroutine and a connection to every node for an unbounded time.
 	maxVerifyTimeout = 5 * time.Minute
@@ -596,7 +700,7 @@ const (
 
 // VerifyRSTBackend checks that the stored backend called name reaches its store, from this
 // Remote and from every worker node (see workermgr.VerifyBackend). timeout bounds each host. 0
-// means defaultVerifyTimeout.
+// means DefaultVerifyTimeout.
 //
 // The backend is read without rstConfigMu. Verify contacts the store and every node, so it must not
 // hold up a change. A change made while it runs does not affect the result, which is for the
@@ -604,13 +708,13 @@ const (
 func (m *Manager) VerifyRSTBackend(ctx context.Context, name string, timeout time.Duration) ([]*beeremote.VerifyRSTBackendResponse_HostResult, error) {
 	switch {
 	case timeout == 0:
-		timeout = defaultVerifyTimeout
+		timeout = DefaultVerifyTimeout
 	case timeout > maxVerifyTimeout:
 		return nil, status.Errorf(codes.InvalidArgument, "the verify timeout can be at most %s", maxVerifyTimeout)
 	}
-	set, err := m.rstDB.Load()
+	set, err := m.loadRSTs()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, err
 	}
 	backend, ok := set.Backends[name]
 	if !ok {
@@ -619,38 +723,23 @@ func (m *Manager) VerifyRSTBackend(ctx context.Context, name string, timeout tim
 	return m.workerManager.VerifyBackend(ctx, backend, timeout), nil
 }
 
-// verifyOnRemote runs the verify a create or update of a backend asked for, on backend, which is
-// not stored yet. It checks from this host only. Worker nodes are checked with VerifyRSTBackend
-// once the backend is stored. It returns the check's note, or "", and does nothing without verify.
-//
-// The callers run it before they take rstConfigMu. It contacts the store, for up to
-// defaultVerifyTimeout, and must not hold up other changes meanwhile. A failure is
-// FailedPrecondition, and nothing is stored.
-func verifyOnRemote(ctx context.Context, backend *flex.RemoteStorageTarget, verify bool) (string, error) {
-	if !verify {
-		return "", nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, defaultVerifyTimeout)
-	defer cancel()
-	note, err := rst.VerifyBackend(ctx, backend)
-	if err != nil {
-		return "", status.Errorf(codes.FailedPrecondition, "remote storage backend %q does not reach its store from Remote, so nothing was stored: %s", backend.GetName(), err)
-	}
-	return note, nil
-}
-
-// checkBackendConfig checks what a backend must be on its own, before it is compared with the
-// stored set: it has a name and no ID, and passes rst.ValidateBackend. That covers its type, the
-// owner rules of a backend (rst.CheckDefinitionSettings), and its list entries.
-func checkBackendConfig(backend *flex.RemoteStorageTarget) error {
+// checkBackendStructure checks what a backend must be for the set to store it: it has a valid name,
+// no ID, a registered type, and names no backend. The name is the key targets refer to the backend
+// by, so it cannot be stored wrong. The rest of what a backend must be, such as the settings its
+// type requires, is checked by its verify (rst.VerifyBackend), and by rst.BackendUnavailable
+// whenever it is read.
+func checkBackendStructure(backend *flex.RemoteStorageTarget) error {
 	if err := rst.CheckName("remote storage backend", backend.GetName()); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	if backend.GetId() != 0 {
 		return status.Error(codes.InvalidArgument, "a remote storage backend has no ID")
 	}
-	if err := rst.ValidateBackend(backend); err != nil {
-		return status.Errorf(codes.InvalidArgument, "invalid remote storage backend %q: %s", backend.GetName(), err)
+	if _, ok := rst.TargetTypeOf(backend); !ok {
+		return status.Errorf(codes.InvalidArgument, "%s configurations cannot be backends", rst.TypeName(backend))
+	}
+	if backend.GetBackend() != "" {
+		return status.Errorf(codes.InvalidArgument, "a backend cannot name a backend (it names %q)", backend.GetBackend())
 	}
 	return nil
 }
@@ -684,9 +773,9 @@ func effectiveOf(set *rstdb.Set, ids []uint32) (map[uint32]*flex.RemoteStorageTa
 //   - affected: the targets whose effective configuration changed.
 //   - moved: the affected targets that now keep their objects somewhere else (rst.IdentityChanged).
 //
-// It returns an error when an affected target's new effective configuration does not resolve or is
-// not valid, as UpdateRST does for one target. The caller passes moved to refuseStrandingMove.
-func (m *Manager) effectiveChanges(ctx context.Context, set *rstdb.Set, before map[uint32]*flex.RemoteStorageTarget) (affected []uint32, moved []uint32, err error) {
+// It returns an error when an affected target's new effective configuration does not resolve. The
+// caller passes moved to refuseStrandingMove, and checks affected with checkTargets.
+func effectiveChanges(set *rstdb.Set, before map[uint32]*flex.RemoteStorageTarget) (affected []uint32, moved []uint32, err error) {
 	affected = []uint32{}
 	moved = []uint32{}
 	for _, id := range slices.Sorted(maps.Keys(before)) {
@@ -698,9 +787,6 @@ func (m *Manager) effectiveChanges(ctx context.Context, set *rstdb.Set, before m
 			continue
 		}
 		affected = append(affected, id)
-		if err := m.validateEffective(ctx, after); err != nil {
-			return nil, nil, err
-		}
 		if rst.IdentityChanged(before[id], after) {
 			moved = append(moved, id)
 		}
@@ -759,8 +845,17 @@ func (m *Manager) updateRSTs(change func(*rstdb.Set) error) (rstdb.Set, error) {
 	return set, err
 }
 
+// loadRSTs reads the stored set. A failed read is returned as Internal, as updateRSTs does.
+func (m *Manager) loadRSTs() (rstdb.Set, error) {
+	set, err := m.rstDB.Load()
+	if err != nil {
+		return rstdb.Set{}, status.Error(codes.Internal, err.Error())
+	}
+	return set, nil
+}
+
 // invalidTemplate returns the InvalidArgument error for a template AdoptRSTBuckets refuses. A
-// template has no ID and no name, so unlike the errors of checkTargetDefinition and resolveTarget it
+// template has no ID and no name, so unlike the errors of checkAdoptedTarget and resolveTarget it
 // names neither. hint, when not "", is added to the error.
 func invalidTemplate(err error, hint string) error {
 	if hint != "" {
@@ -769,22 +864,18 @@ func invalidTemplate(err error, hint string) error {
 	return status.Errorf(codes.InvalidArgument, "invalid adopt template: %s", err)
 }
 
-// checkNewDefinition runs the checks every target definition passes before create, adopt or
-// update stores it, and returns the effective configuration:
-//   - The owner rules, on the definition itself (checkTargetDefinition). adopt and hint are passed
-//     to it.
-//   - Resolving the definition with the backends in set (resolveTarget).
-//   - Validating the effective configuration (validateEffective).
-func (m *Manager) checkNewDefinition(ctx context.Context, config *flex.RemoteStorageTarget, set *rstdb.Set, adopt bool, hint string) (*flex.RemoteStorageTarget, error) {
-	if err := checkTargetDefinition(config, adopt, hint); err != nil {
-		return nil, err
-	}
+// checkAdoptedTarget checks a target AdoptRSTBuckets is about to store, and returns its effective
+// configuration. It resolves config with the backends in set (resolveTarget), then checks it
+// without contacting the store (rst.CheckStoredTarget). Adopt has no verify of its own, because
+// listing the buckets has already reached the store with the same connection. A failure refuses the
+// whole adopt, because adopt stores every target at once.
+func (m *Manager) checkAdoptedTarget(ctx context.Context, config *flex.RemoteStorageTarget, set *rstdb.Set) (*flex.RemoteStorageTarget, error) {
 	effective, err := resolveTarget(config, set)
 	if err != nil {
 		return nil, err
 	}
-	if err := m.validateEffective(ctx, effective); err != nil {
-		return nil, err
+	if err := m.workerManager.CheckRST(ctx, config, set.Backends[config.GetBackend()], effective); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%s: %s", rst.TargetLabel(config.GetId(), config.GetName()), err)
 	}
 	return effective, nil
 }
@@ -816,36 +907,12 @@ func checkNewTargetName(config *flex.RemoteStorageTarget, before string) error {
 	return nil
 }
 
-// checkTargetDefinition applies the owner rules (rst.CheckDefinitionSettings) to config, a target's
-// own definition, before it is stored. It checks the definition rather than the effective
-// configuration, because the rules are about who sets each value. adopt is whether the request
-// adopts existing buckets. hint, when not "", is added to the error, which is InvalidArgument.
-func checkTargetDefinition(config *flex.RemoteStorageTarget, adopt bool, hint string) error {
-	err := rst.CheckTargetDefinition(config, adopt)
-	if err == nil {
-		return nil
-	}
-	if hint != "" {
-		return status.Errorf(codes.InvalidArgument, "invalid remote storage target %d (%s): %s (hint: %s)", config.GetId(), config.GetName(), err, hint)
-	}
-	return status.Errorf(codes.InvalidArgument, "invalid remote storage target %d (%s): %s", config.GetId(), config.GetName(), err)
-}
-
-// validateEffective checks the effective configuration of a target before it is stored, with
-// rst.ValidateTarget. The TOML import uses the same function, so every target meets the same rules.
-func (m *Manager) validateEffective(ctx context.Context, effective *flex.RemoteStorageTarget) error {
-	if err := m.workerManager.ValidateRST(ctx, effective); err != nil {
-		return status.Errorf(codes.InvalidArgument, "remote storage target %d (%s): %s", effective.GetId(), effective.GetName(), err)
-	}
-	return nil
-}
-
 // GetRSTDefinitions returns every backend, sorted by name, and every live target as stored, sorted
 // by ID. A stored target has only the values it sets itself.
 func (m *Manager) GetRSTDefinitions() ([]*flex.RemoteStorageTarget, []*flex.RemoteStorageTarget, error) {
-	set, err := m.rstDB.Load()
+	set, err := m.loadRSTs()
 	if err != nil {
-		return nil, nil, status.Error(codes.Internal, err.Error())
+		return nil, nil, err
 	}
 	backends := make([]*flex.RemoteStorageTarget, 0, len(set.Backends))
 	for _, name := range slices.Sorted(maps.Keys(set.Backends)) {
@@ -861,10 +928,15 @@ func (m *Manager) GetRSTDefinitions() ([]*flex.RemoteStorageTarget, []*flex.Remo
 // applyRSTs applies a set just stored in rstDB. The set is already the source of truth, so a
 // failure here is reported to the caller and logged, and the next start applies the set. Worker
 // nodes and providers only ever get effective configurations.
+//
+// Every live target is checked again (rstdb.Set.CheckedLive). One that fails is applied
+// unavailable, with the error as its reason, and logged. Remote serves the rest.
 func (m *Manager) applyRSTs(ctx context.Context, set rstdb.Set) (*beeremote.ApplyResult, error) {
-	live, err := set.EffectiveLive()
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+	live, failures := set.CheckedLive(func(definition, backend, effective *flex.RemoteStorageTarget) error {
+		return m.workerManager.CheckRST(ctx, definition, backend, effective)
+	})
+	for _, id := range slices.Sorted(maps.Keys(failures)) {
+		m.log.Error("remote storage target cannot be set up, it is unavailable until it is fixed", zap.Uint32("rstID", id), zap.Error(failures[id]))
 	}
 	apply, err := m.workerManager.ApplyRSTs(ctx, live, set.Deleted)
 	if err != nil {

@@ -97,10 +97,12 @@ type TargetType interface {
 	// such a change while unfinished jobs use the RST, because they may refer to objects the change
 	// moves. Both configs have this type.
 	IdentityChanged(old, new *flex.RemoteStorageTarget) bool
-	// VerifyBackend contacts the store of backend, a valid backend of this type, and returns an
-	// error when the store cannot be reached or rejects the backend's credentials. It makes no
-	// change in the store. note is a detail about a check that passed, or "". It is the only method
-	// that contacts the store, so only an explicit verify calls it.
+	// VerifyBackend contacts the store of backend and returns an error when the store cannot be
+	// reached or rejects the credentials. backend is a valid backend of this type, or the effective
+	// configuration of a target of this type (see ContactTarget). The second holds the same connection
+	// settings plus a bucket, which VerifyBackend must ignore. It makes no change in the store. note
+	// is a detail about a check that passed, or "". It is the only method that contacts the store,
+	// so only a verify calls it.
 	VerifyBackend(ctx context.Context, backend *flex.RemoteStorageTarget) (note string, err error)
 	// Buckets returns how this type manages the bucket of a target in its store (see bucket.go),
 	// or nil when it cannot. A type that returns one has exactly one setting of kind BucketSetting.
@@ -113,21 +115,16 @@ type TargetType interface {
 type SettingKind int
 
 const (
-	// SettingKindUnset is the zero value, so a setting that declares no kind has it. registerTargetType
-	// refuses it.
+	// SettingKindUnset is the zero value, so a setting that declares no kind has it.
+	// registerTargetType refuses it.
 	SettingKindUnset SettingKind = iota
-	// RequiredConnectionSetting is how a target reaches its store, when no store can be reached without
-	// it. Every backend sets it, and so does every target without a backend. A target that names a
-	// backend must not.
+	// RequiredConnectionSetting is a connection setting every store needs (see file header).
 	RequiredConnectionSetting
-	// OptionalConnectionSetting is how a target reaches its store, when a store may not need it. A backend
-	// or a target without a backend may set it. A target that names a backend must not.
+	// OptionalConnectionSetting is a connection setting a store may not need (see file header).
 	OptionalConnectionSetting
-	// BucketSetting names the target's bucket in its store. Every target sets it, and no backend may. It
-	// is always required, and a type has one exactly when it has a BucketManager.
+	// BucketSetting names the target's bucket in its store (see file header).
 	BucketSetting
-	// SharedSetting is any other setting. A backend may set it as a default, and a target's own value
-	// wins. It is never required.
+	// SharedSetting is any other setting, such as a policy default (see file header).
 	SharedSetting
 )
 

@@ -53,9 +53,9 @@ func newBackendTestManager(t *testing.T) *Manager {
 	t.Helper()
 	ctx := context.Background()
 	m := newRSTConfigTestManager(t)
-	_, _, err := m.CreateRSTBackend(ctx, s3Backend("site", "", s3Connection("https://site", "key-1", "")), false)
+	_, err := m.CreateRSTBackend(ctx, s3Backend("site", "", s3Connection("https://site", "key-1", "")), false)
 	require.NoError(t, err)
-	_, _, err = m.CreateRSTBackend(ctx, s3Backend("team", "", s3Connection("https://team", "key-1", "team-r")), false)
+	_, err = m.CreateRSTBackend(ctx, s3Backend("team", "", s3Connection("https://team", "key-1", "team-r")), false)
 	require.NoError(t, err)
 	for _, child := range []*flex.RemoteStorageTarget{s3Child(1, "team", "b1"), s3Child(2, "team", "b2"), s3Child(3, "site", "b3")} {
 		_, err := m.CreateRST(ctx, child, CreateRSTOptions{})
@@ -122,7 +122,7 @@ func TestCreateRSTWithBackend(t *testing.T) {
 	t.Run("create returns the effective configuration", func(t *testing.T) {
 		result, err := m.CreateRST(ctx, s3Child(4, "team", "b4"), CreateRSTOptions{})
 		require.NoError(t, err)
-		stored, effective := result.Stored, result.Effective
+		stored, effective := result.GetRst(), result.GetEffective()
 		assert.Empty(t, stored.GetS3().GetEndpointUrl())
 		assert.Equal(t, "https://team", effective.GetS3().GetEndpointUrl())
 	})
@@ -135,7 +135,7 @@ func TestCreateRSTWithBackend(t *testing.T) {
 
 		_, err = m.CreateRST(ctx, s3Child(10, "", "b10"), CreateRSTOptions{})
 		requireCode(t, err, codes.InvalidArgument)
-		assert.ErrorContains(t, err, "it must set endpoint-url, access-key, secret-key", "without a backend, the target sets its whole connection")
+		assert.ErrorContains(t, err, "it must set endpoint-url, region, access-key, secret-key", "without a backend, the target sets its whole connection")
 
 		overrides := s3Child(10, "team", "b10")
 		overrides.GetS3().SetRegion("own-r")
@@ -164,35 +164,35 @@ func TestCreateRSTBackend(t *testing.T) {
 	ctx := context.Background()
 	m := newBackendTestManager(t)
 
-	_, _, err := m.CreateRSTBackend(ctx, s3Backend("site", "", s3Connection("https://other", "k", "")), false)
+	_, err := m.CreateRSTBackend(ctx, s3Backend("site", "", s3Connection("https://other", "k", "")), false)
 	requireCode(t, err, codes.AlreadyExists)
 
-	_, _, err = m.CreateRSTBackend(ctx, s3Backend("", "", &flex.RemoteStorageTarget_S3{}), false)
+	_, err = m.CreateRSTBackend(ctx, s3Backend("", "", &flex.RemoteStorageTarget_S3{}), false)
 	requireCode(t, err, codes.InvalidArgument)
 
 	// A backend's name is a positional argument of the CLI, so the naming rule matters most here:
 	// "--name --force" would name a backend the CLI reads as a flag. The rule holds on a rename too.
-	_, _, err = m.CreateRSTBackend(ctx, s3Backend("--force", "", s3Connection("https://dash", "k", "")), false)
+	_, err = m.CreateRSTBackend(ctx, s3Backend("--force", "", s3Connection("https://dash", "k", "")), false)
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, "was the value of --name left out?")
 	_, before := definitionsByID(t, m)
 	renamed := proto.Clone(before["site"]).(*flex.RemoteStorageTarget)
 	renamed.SetName("-site")
-	_, _, _, err = m.UpdateRSTBackend(ctx, "site", renamed, before["site"], false, false)
+	_, err = m.UpdateRSTBackend(ctx, "site", renamed, before["site"], false, false)
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, "must start with a letter")
 
 	withID := s3Backend("pb", "", &flex.RemoteStorageTarget_S3{})
 	withID.SetId(5)
-	_, _, err = m.CreateRSTBackend(ctx, withID, false)
+	_, err = m.CreateRSTBackend(ctx, withID, false)
 	requireCode(t, err, codes.InvalidArgument)
 
-	_, _, err = m.CreateRSTBackend(ctx, mockTarget(0, "mock-backend"), false)
+	_, err = m.CreateRSTBackend(ctx, mockTarget(0, "mock-backend"), false)
 	requireCode(t, err, codes.InvalidArgument)
 
 	// A backend names no backend, whether the one it names exists or not.
 	for _, named := range []string{"site", "missing", "pb"} {
-		_, _, err = m.CreateRSTBackend(ctx, s3Backend("pb", named, s3Connection("https://p", "k", "")), false)
+		_, err = m.CreateRSTBackend(ctx, s3Backend("pb", named, s3Connection("https://p", "k", "")), false)
 		requireCode(t, err, codes.InvalidArgument)
 		assert.ErrorContains(t, err, "a backend cannot name a backend")
 	}
@@ -202,7 +202,7 @@ func TestCreateRSTBackend(t *testing.T) {
 	incomplete.SetStorageClass([]*flex.RemoteStorageTarget_S3_StorageClass{
 		&flex.RemoteStorageTarget_S3_StorageClass{Name: "GLACIER", Archival: &flex.RemoteStorageTarget_S3_StorageClass_Archival{RetrievalTier: "Bulk"}},
 	})
-	_, _, err = m.CreateRSTBackend(ctx, s3Backend("glacier", "", incomplete), false)
+	_, err = m.CreateRSTBackend(ctx, s3Backend("glacier", "", incomplete), false)
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, "must specify check-time")
 
@@ -210,7 +210,7 @@ func TestCreateRSTBackend(t *testing.T) {
 	site := backends["site"]
 	changed := proto.Clone(site).(*flex.RemoteStorageTarget)
 	changed.GetS3().SetStorageClass(incomplete.GetStorageClass())
-	_, _, _, err = m.UpdateRSTBackend(ctx, "site", changed, site, false, false)
+	_, err = m.UpdateRSTBackend(ctx, "site", changed, site, false, false)
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, "must specify check-time", "modify checks entries too")
 }
@@ -222,13 +222,13 @@ func TestRSTBackendRoles(t *testing.T) {
 	m := newBackendTestManager(t)
 
 	noEndpoint := s3Connection("", "k", "")
-	_, _, err := m.CreateRSTBackend(ctx, s3Backend("new", "", noEndpoint), false)
+	_, err := m.CreateRSTBackend(ctx, s3Backend("new", "", noEndpoint), false)
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, "must set endpoint-url")
 
 	withBucket := s3Connection("https://new", "k", "")
 	withBucket.SetBucket("b")
-	_, _, err = m.CreateRSTBackend(ctx, s3Backend("new", "", withBucket), false)
+	_, err = m.CreateRSTBackend(ctx, s3Backend("new", "", withBucket), false)
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, "cannot set bucket")
 
@@ -236,7 +236,7 @@ func TestRSTBackendRoles(t *testing.T) {
 	site := backends["site"]
 	cleared := proto.Clone(site).(*flex.RemoteStorageTarget)
 	cleared.GetS3().SetAccessKey("")
-	_, _, _, err = m.UpdateRSTBackend(ctx, "site", cleared, site, false, false)
+	_, err = m.UpdateRSTBackend(ctx, "site", cleared, site, false, false)
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, "must set access-key")
 	_, backends = definitionsByID(t, m)
@@ -256,8 +256,8 @@ func TestRSTWithABackendSetsNoConnection(t *testing.T) {
 		}}})
 		result, err := m.CreateRST(ctx, withClass, CreateRSTOptions{})
 		require.NoError(t, err)
-		assert.Equal(t, "team-r", result.Effective.GetS3().GetRegion(), "the connection comes from the backend")
-		assert.Equal(t, "OWN", result.Effective.GetS3().GetStorageClass()[0].GetName())
+		assert.Equal(t, "team-r", result.GetEffective().GetS3().GetRegion(), "the connection comes from the backend")
+		assert.Equal(t, "OWN", result.GetEffective().GetS3().GetStorageClass()[0].GetName())
 	})
 
 	t.Run("a target that gets a backend must clear its own connection in the same change", func(t *testing.T) {
@@ -268,13 +268,13 @@ func TestRSTWithABackendSetsNoConnection(t *testing.T) {
 
 		attached := proto.Clone(read).(*flex.RemoteStorageTarget)
 		attached.SetBackend("team")
-		_, _, err = m.UpdateRST(ctx, attached, read, true)
+		_, err = m.UpdateRST(ctx, attached, read, true, false)
 		requireCode(t, err, codes.InvalidArgument)
 		assert.ErrorContains(t, err, "it cannot set endpoint-url, region, access-key, secret-key, because its backend provides them")
 		assert.ErrorContains(t, err, "must clear its own connection settings in the same change")
 
 		attached.SetS3(&flex.RemoteStorageTarget_S3{Bucket: "b20"})
-		_, _, err = m.UpdateRST(ctx, attached, read, true)
+		_, err = m.UpdateRST(ctx, attached, read, true, false)
 		require.NoError(t, err)
 		assert.Equal(t, "https://team", liveByID(t, m)[20].GetS3().GetEndpointUrl())
 	})
@@ -284,7 +284,7 @@ func TestRSTWithABackendSetsNoConnection(t *testing.T) {
 		read := definitions[1]
 		changed := proto.Clone(read).(*flex.RemoteStorageTarget)
 		changed.GetS3().SetEndpointUrl("https://own")
-		_, _, err := m.UpdateRST(ctx, changed, read, true)
+		_, err := m.UpdateRST(ctx, changed, read, true, false)
 		requireCode(t, err, codes.InvalidArgument)
 		assert.ErrorContains(t, err, "it cannot set endpoint-url")
 	})
@@ -302,7 +302,8 @@ func TestUpdateRSTBackend(t *testing.T) {
 		team := read("team")
 		changed := proto.Clone(team).(*flex.RemoteStorageTarget)
 		changed.GetS3().SetAccessKey("key-2")
-		_, affected, _, err := m.UpdateRSTBackend(ctx, "team", changed, team, false, false)
+		res, err := m.UpdateRSTBackend(ctx, "team", changed, team, false, false)
+		affected := res.GetAffectedTargets()
 		require.NoError(t, err)
 		assert.Equal(t, []uint32{1, 2}, affected)
 		live := liveByID(t, m)
@@ -313,7 +314,7 @@ func TestUpdateRSTBackend(t *testing.T) {
 
 	t.Run("a stale read is refused", func(t *testing.T) {
 		stale := s3Backend("team", "", s3Connection("https://team", "key-1", "team-r"))
-		_, _, _, err := m.UpdateRSTBackend(ctx, "team", stale, stale, false, false)
+		_, err := m.UpdateRSTBackend(ctx, "team", stale, stale, false, false)
 		requireCode(t, err, codes.Aborted)
 	})
 
@@ -321,7 +322,8 @@ func TestUpdateRSTBackend(t *testing.T) {
 		team := read("team")
 		renamed := proto.Clone(team).(*flex.RemoteStorageTarget)
 		renamed.SetName("group")
-		_, affected, _, err := m.UpdateRSTBackend(ctx, "team", renamed, team, false, false)
+		res, err := m.UpdateRSTBackend(ctx, "team", renamed, team, false, false)
+		affected := res.GetAffectedTargets()
 		require.NoError(t, err)
 		assert.Empty(t, affected, "effective configurations name no backend, so a rename changes none")
 		definitions, backends := definitionsByID(t, m)
@@ -329,7 +331,7 @@ func TestUpdateRSTBackend(t *testing.T) {
 		assert.Equal(t, "group", definitions[2].GetBackend())
 		assert.NotContains(t, backends, "team")
 
-		_, _, _, err = m.UpdateRSTBackend(ctx, "group", read("site"), read("group"), false, false)
+		_, err = m.UpdateRSTBackend(ctx, "group", read("site"), read("group"), false, false)
 		requireCode(t, err, codes.AlreadyExists)
 	})
 
@@ -337,7 +339,7 @@ func TestUpdateRSTBackend(t *testing.T) {
 		site := read("site")
 		nested := proto.Clone(site).(*flex.RemoteStorageTarget)
 		nested.SetBackend("group")
-		_, _, _, err := m.UpdateRSTBackend(ctx, "site", nested, site, false, false)
+		_, err := m.UpdateRSTBackend(ctx, "site", nested, site, false, false)
 		requireCode(t, err, codes.InvalidArgument)
 		assert.ErrorContains(t, err, "a backend cannot name a backend")
 	})
@@ -345,7 +347,7 @@ func TestUpdateRSTBackend(t *testing.T) {
 	t.Run("the type cannot change", func(t *testing.T) {
 		group := read("group")
 		xts := &flex.RemoteStorageTarget{Name: "group", Type: &flex.RemoteStorageTarget_Xtreemstore{Xtreemstore: &flex.RemoteStorageTarget_XtreemStore{}}}
-		_, _, _, err := m.UpdateRSTBackend(ctx, "group", xts, group, false, false)
+		_, err := m.UpdateRSTBackend(ctx, "group", xts, group, false, false)
 		requireCode(t, err, codes.InvalidArgument)
 	})
 
@@ -354,12 +356,13 @@ func TestUpdateRSTBackend(t *testing.T) {
 		group := read("group")
 		moved := proto.Clone(group).(*flex.RemoteStorageTarget)
 		moved.GetS3().SetEndpointUrl("https://elsewhere")
-		_, _, _, err := m.UpdateRSTBackend(ctx, "group", moved, group, false, false)
+		_, err := m.UpdateRSTBackend(ctx, "group", moved, group, false, false)
 		requireCode(t, err, codes.FailedPrecondition)
 		assert.ErrorContains(t, err, "target 1 has 1")
 		assert.Equal(t, "https://team", liveByID(t, m)[1].GetS3().GetEndpointUrl(), "a refused update changes nothing")
 
-		_, affected, _, err := m.UpdateRSTBackend(ctx, "group", moved, group, true, false)
+		res, err := m.UpdateRSTBackend(ctx, "group", moved, group, true, false)
+		affected := res.GetAffectedTargets()
 		require.NoError(t, err)
 		assert.Equal(t, []uint32{1, 2}, affected)
 		assert.Equal(t, "https://elsewhere", liveByID(t, m)[1].GetS3().GetEndpointUrl())
@@ -373,21 +376,21 @@ func TestUpdateRSTChangesBackend(t *testing.T) {
 
 	moved := proto.Clone(definitions[3]).(*flex.RemoteStorageTarget)
 	moved.SetBackend("team")
-	effective, _, err := m.UpdateRST(ctx, moved, definitions[3], false)
+	result, err := m.UpdateRST(ctx, moved, definitions[3], false, false)
 	require.NoError(t, err)
-	assert.Equal(t, "team-r", effective.GetS3().GetRegion(), "the target now inherits from the new backend")
+	assert.Equal(t, "team-r", result.GetEffective().GetS3().GetRegion(), "the target now inherits from the new backend")
 
 	missing := proto.Clone(moved).(*flex.RemoteStorageTarget)
 	missing.SetBackend("missing")
-	_, _, err = m.UpdateRST(ctx, missing, moved, false)
+	_, err = m.UpdateRST(ctx, missing, moved, false, false)
 	requireCode(t, err, codes.InvalidArgument)
 
 	xts := xtsBackend("tape")
-	_, _, err = m.CreateRSTBackend(ctx, xts, false)
+	_, err = m.CreateRSTBackend(ctx, xts, false)
 	require.NoError(t, err)
 	otherType := proto.Clone(moved).(*flex.RemoteStorageTarget)
 	otherType.SetBackend("tape")
-	_, _, err = m.UpdateRST(ctx, otherType, moved, false)
+	_, err = m.UpdateRST(ctx, otherType, moved, false, false)
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, `backend "tape" is of type xtreemstore, but the target is of type s3`)
 }
@@ -411,7 +414,7 @@ func TestDeleteRSTBackend(t *testing.T) {
 		definitions, _ := definitionsByID(t, m)
 		detached := proto.Clone(definitions[3]).(*flex.RemoteStorageTarget)
 		detached.SetBackend("")
-		_, _, err := m.UpdateRST(ctx, detached, definitions[3], false)
+		_, err := m.UpdateRST(ctx, detached, definitions[3], false, false)
 		require.NoError(t, err)
 		before := liveByID(t, m)
 
@@ -445,7 +448,8 @@ func TestDeleteRSTWithBackendKeepsEffectiveConfig(t *testing.T) {
 	site := backends["site"]
 	changed := proto.Clone(site).(*flex.RemoteStorageTarget)
 	changed.GetS3().SetEndpointUrl("https://elsewhere")
-	_, affected, _, err := m.UpdateRSTBackend(ctx, "site", changed, site, false, false)
+	res, err := m.UpdateRSTBackend(ctx, "site", changed, site, false, false)
+	affected := res.GetAffectedTargets()
 	require.NoError(t, err)
 	assert.Empty(t, affected, "target 3 was the only target that named site")
 	assert.Equal(t, "https://site", m.workerManager.DeletedRSTs()[3].Config.GetS3().GetEndpointUrl())
@@ -463,14 +467,14 @@ func TestDetachKeepsTheBackendsCurrentValues(t *testing.T) {
 	team := backends["team"]
 	rotated := proto.Clone(team).(*flex.RemoteStorageTarget)
 	rotated.GetS3().SetAccessKey("key-2")
-	_, _, _, err := m.UpdateRSTBackend(ctx, "team", rotated, team, false, false)
+	_, err := m.UpdateRSTBackend(ctx, "team", rotated, team, false, false)
 	require.NoError(t, err)
 
 	detached := proto.Clone(read).(*flex.RemoteStorageTarget)
 	detached.SetBackend("")
-	effective, _, err := m.UpdateRST(ctx, detached, read, false)
+	result, err := m.UpdateRST(ctx, detached, read, false, false)
 	require.NoError(t, err)
-	assert.Equal(t, "key-2", effective.GetS3().GetAccessKey(), "the backend's current value, not the one read earlier")
+	assert.Equal(t, "key-2", result.GetEffective().GetS3().GetAccessKey(), "the backend's current value, not the one read earlier")
 
 	definitions, _ = definitionsByID(t, m)
 	stored := definitions[1]
@@ -500,7 +504,7 @@ func TestDetachKeepsValuesClearedInTheSameChange(t *testing.T) {
 	detached := proto.Clone(read).(*flex.RemoteStorageTarget)
 	detached.SetBackend("")
 	detached.GetS3().SetStorageClass(nil)
-	_, _, err = m.UpdateRST(ctx, detached, read, false)
+	_, err = m.UpdateRST(ctx, detached, read, false, false)
 	require.NoError(t, err)
 
 	definitions, _ = definitionsByID(t, m)
@@ -534,7 +538,7 @@ func TestVerifyRSTBackend(t *testing.T) {
 	local := proto.Clone(site).(*flex.RemoteStorageTarget)
 	local.GetS3().SetEndpointUrl(store.URL)
 	local.GetS3().SetRegion("us-east-1")
-	_, _, _, err := m.UpdateRSTBackend(ctx, "site", local, site, false, false)
+	_, err := m.UpdateRSTBackend(ctx, "site", local, site, false, false)
 	require.NoError(t, err)
 
 	t.Run("a stored backend is verified on Remote and every node, without holding up a change", func(t *testing.T) {
@@ -549,7 +553,7 @@ func TestVerifyRSTBackend(t *testing.T) {
 		team := backends["team"]
 		changed := proto.Clone(team).(*flex.RemoteStorageTarget)
 		changed.GetS3().SetAccessKey("key-3")
-		_, _, _, err := m.UpdateRSTBackend(ctx, "team", changed, team, false, false)
+		_, err := m.UpdateRSTBackend(ctx, "team", changed, team, false, false)
 		require.NoError(t, err, "a change goes ahead while a verify waits for the store")
 		close(release)
 
@@ -568,12 +572,14 @@ func TestVerifyRSTBackend(t *testing.T) {
 	})
 }
 
-// With verify, a create or update checks the new definition from Remote first, and stores nothing
-// when the store cannot be reached. Remote's check runs against a local HTTP server that answers
-// like an S3 store, and against a port where nothing listens.
+// A create or update of a backend is verified from Remote first. A failed verify stores nothing,
+// unless allowUnavailable asks Remote to store the change marked unavailable. Remote's check runs
+// against a local HTTP server that answers like an S3 store, and against a port where nothing
+// listens.
 func TestRSTBackendChangeWithVerify(t *testing.T) {
 	ctx := context.Background()
 	m := newBackendTestManager(t)
+	m.contactBackend = nil
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult><Buckets></Buckets></ListAllMyBucketsResult>`)
 	}))
@@ -583,26 +589,53 @@ func TestRSTBackendChangeWithVerify(t *testing.T) {
 	unreachable := "http://" + listener.Addr().String()
 	listener.Close()
 
-	_, _, err = m.CreateRSTBackend(ctx, s3Backend("down", "", s3Connection(unreachable, "k", "")), true)
+	_, err = m.CreateRSTBackend(ctx, s3Backend("down", "", s3Connection(unreachable, "k", "")), false)
 	requireCode(t, err, codes.FailedPrecondition)
-	assert.ErrorContains(t, err, "does not reach its store from Remote, so nothing was stored")
+	assert.ErrorContains(t, err, "was not stored, because Remote could not verify it")
 	_, backends := definitionsByID(t, m)
 	assert.NotContains(t, backends, "down")
 
-	created, note, err := m.CreateRSTBackend(ctx, s3Backend("up", "", s3Connection(store.URL, "k", "")), true)
+	created, err := m.CreateRSTBackend(ctx, s3Backend("down", "", s3Connection(unreachable, "k", "")), true)
+	require.NoError(t, err, "allowUnavailable stores a backend whose verify failed")
+	assert.Contains(t, created.GetVerifyError(), "is unreachable")
+	assert.Contains(t, created.GetBackend().GetUnavailable().GetMessage(), "not verified: ")
+	_, backends = definitionsByID(t, m)
+	assert.True(t, backends["down"].HasUnavailable(), "the mark is stored")
+
+	created, err = m.CreateRSTBackend(ctx, s3Backend("up", "", s3Connection(store.URL, "k", "")), false)
 	require.NoError(t, err)
-	assert.Equal(t, "up", created.GetName())
-	assert.Empty(t, note)
+	assert.Equal(t, "up", created.GetBackend().GetName())
+	assert.Empty(t, created.GetVerifyNote())
+	assert.Empty(t, created.GetVerifyError())
+	assert.False(t, created.GetBackend().HasUnavailable())
 
 	_, backends = definitionsByID(t, m)
 	up := backends["up"]
 	moved := proto.Clone(up).(*flex.RemoteStorageTarget)
 	moved.GetS3().SetEndpointUrl(unreachable)
-	_, _, _, err = m.UpdateRSTBackend(ctx, "up", moved, up, false, true)
+	_, err = m.UpdateRSTBackend(ctx, "up", moved, up, false, false)
 	requireCode(t, err, codes.FailedPrecondition)
 	_, backends = definitionsByID(t, m)
 	assert.Equal(t, store.URL, backends["up"].GetS3().GetEndpointUrl(), "a refused update changes nothing")
 
-	_, _, _, err = m.UpdateRSTBackend(ctx, "up", moved, up, false, false)
-	require.NoError(t, err, "without verify, Remote stores a backend it has not contacted")
+	res, err := m.UpdateRSTBackend(ctx, "up", moved, up, false, true)
+	require.NoError(t, err, "allowUnavailable stores a change whose verify failed")
+	assert.Contains(t, res.GetVerifyError(), "is unreachable")
+	_, backends = definitionsByID(t, m)
+	assert.Contains(t, backends["up"].GetUnavailable().GetMessage(), "not verified: ")
+
+	// Marking the backend unavailable is never verified, so it works while the store is down.
+	marked := proto.Clone(backends["up"]).(*flex.RemoteStorageTarget)
+	marked.SetUnavailable(&flex.RSTUnavailable{Message: "maintenance"})
+	_, err = m.UpdateRSTBackend(ctx, "up", marked, backends["up"], false, false)
+	require.NoError(t, err)
+
+	// Clearing it is verified, and refused while the store is down.
+	_, backends = definitionsByID(t, m)
+	cleared := proto.Clone(backends["up"]).(*flex.RemoteStorageTarget)
+	cleared.ClearUnavailable()
+	_, err = m.UpdateRSTBackend(ctx, "up", cleared, backends["up"], false, false)
+	requireCode(t, err, codes.FailedPrecondition)
+	_, backends = definitionsByID(t, m)
+	assert.Equal(t, "maintenance", backends["up"].GetUnavailable().GetMessage(), "the mark stays")
 }

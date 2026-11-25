@@ -111,14 +111,12 @@ func TestTargetFlagsBackend(t *testing.T) {
 }
 
 func TestBucketSettingFlags(t *testing.T) {
-	f := bucketSettingFlags{versioning: "Enabled", tags: []string{"owner=hpc", "note=a=b", "empty="}, removeTags: []string{"old"}, clearTags: true}
+	f := bucketSettingFlags{versioning: "Enabled", tags: []string{"owner=hpc", "note=a=b", "empty="}}
 	changes, err := f.changes()
 	require.NoError(t, err)
 	assert.Equal(t, cRst.BucketChanges{
 		Versioning: beeremote.BucketChanges_ENABLED,
 		SetTags:    map[string]string{"owner": "hpc", "note": "a=b", "empty": ""},
-		RemoveTags: []string{"old"},
-		ClearTags:  true,
 	}, changes)
 
 	for _, bad := range []bucketSettingFlags{
@@ -149,7 +147,7 @@ func TestTargetCreateArguments(t *testing.T) {
 		return err
 	}
 	err := run("s3", "--access-key=k")
-	require.ErrorContains(t, err, `required flag(s) "endpoint-url", "bucket", "secret-key" not set (hint: or give a --backend that provides the connection)`)
+	require.ErrorContains(t, err, `required flag(s) "endpoint-url", "region", "bucket", "secret-key" not set (hint: or give a --backend that provides the connection)`)
 	err = run("s3", "--backend=site", "--bucket=b", "--endpoint-url=https://s3", "--secret-key-file=/dev/null")
 	require.ErrorContains(t, err, `--endpoint-url, --secret-key cannot be given with --backend, because backend "site" provides the connection`)
 	err = run("s3", "--backend=site", "--adopt", "--region=r")
@@ -169,6 +167,5 @@ func TestTargetCreateArguments(t *testing.T) {
 	for _, name := range []string{"adopt", "dry-run", "bucket-versioning", "bucket-tag"} {
 		assert.NotNil(t, create.Flags().Lookup(name), name)
 	}
-	assert.Nil(t, create.Flags().Lookup("bucket-remove-tag"), "a new bucket has no tags to remove")
 	assert.Contains(t, create.Example, "--backend=site --adopt --dry-run")
 }

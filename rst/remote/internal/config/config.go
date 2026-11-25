@@ -78,8 +78,7 @@ func (c *AppConfig) NewEmptyInstance() configmgr.Configurable {
 }
 
 func (c *AppConfig) UpdateAllowed(newConfig configmgr.Configurable) error {
-	// TODO: https://github.com/ThinkParQ/bee-remote/issues/29.
-	// At least allow RST configuration to be dynamically updated.
+	// Remote keeps its targets in job.rst-db, so a reload of this file never changes them.
 	return nil
 }
 
@@ -95,13 +94,11 @@ func (c *AppConfig) ValidateConfig() error {
 	if c.Job.PathDBPath == "" {
 		multiErr.Errors = append(multiErr.Errors, fmt.Errorf("job.path-db must be set to a valid path (provided path: '%s')", c.Job.PathDBPath))
 	}
-	// rst-db defaults to rst.badger next to path-db, not to a fixed path. A site that keeps path-db
-	// on storage that survives a restart, while the default directory does not, then keeps its
-	// targets too. Losing them would re-import the TOML file into an empty database: every change
-	// and delete record made with the CLI would be gone, and a deleted target's ID could be handed
-	// out again while stubs still name it.
-	// The path is cleaned first, because filepath.Dir of "/x/path.badger/" is "/x/path.badger".
-	// rst.badger would then land inside path-db, and wiping path-db would wipe it too.
+	// rst-db defaults to rst.badger next to path-db, so a site that keeps path-db on lasting storage
+	// keeps its targets too. An empty database would import the TOML file again, and lose every
+	// delete record, so a deleted target's ID could be handed out again while stubs still name it.
+	// The path is cleaned first: filepath.Dir of "/x/path.badger/" is "/x/path.badger", which would
+	// put rst.badger inside path-db.
 	if c.Job.RSTDBPath == "" && c.Job.PathDBPath != "" {
 		c.Job.RSTDBPath = filepath.Join(filepath.Dir(filepath.Clean(c.Job.PathDBPath)), "rst.badger")
 	}
@@ -122,9 +119,6 @@ func (c *AppConfig) ValidateConfig() error {
 	if c.Job.MaxJobEntriesPerRST < c.Job.MinJobEntriesPerRST {
 		return fmt.Errorf("the job.max-job-entries-per-rst (%d) cannot be less than the job.min-job-entries-per-rst (%d)", c.Job.MaxJobEntriesPerRST, c.Job.MinJobEntriesPerRST)
 	}
-
-	// TODO: https://github.com/ThinkParQ/bee-remote/issues/29
-	// At least add checks for RST configuration before allowing it to be updated dynamically.
 
 	if len(multiErr.Errors) > 0 {
 		return &multiErr

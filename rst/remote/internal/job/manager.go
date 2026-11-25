@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -82,6 +84,7 @@ const (
 	reasonAlreadyHandled     dispatchReason = "already_handled"
 	reasonBlockedByFailedJob dispatchReason = "blocked_by_failed_job"
 	reasonBlockedByActiveJob dispatchReason = "blocked_by_active_job"
+	reasonTargetUnavailable  dispatchReason = "target_unavailable"
 	// Shared / generic reasons. path_not_exists is recorded both when the file is already gone at
 	// dispatch time (LAST_WRITER_CLOSED) and when it is deleted before the deferred upload runs.
 	reasonPathNotExists dispatchReason = "path_not_exists"
@@ -158,6 +161,11 @@ type Manager struct {
 	// bucketsOf returns the bucket manager of a target's type. It is rst.BucketsOf when nil. Tests
 	// replace it, because the real one contacts the store.
 	bucketsOf func(config *flex.RemoteStorageTarget) (rst.BucketManager, bool)
+	// contactTarget and contactBackend contact the store in a verify (see verifyTarget). They are
+	// rst.ContactTarget and rst.ContactBackend when nil. Tests replace them, because the real ones
+	// contact the store.
+	contactTarget  func(ctx context.Context, effective *flex.RemoteStorageTarget, bucketExists bool) (string, error)
+	contactBackend func(ctx context.Context, backend *flex.RemoteStorageTarget) (string, error)
 }
 
 type managerOptConfig struct {
@@ -853,7 +861,7 @@ func (m *Manager) SubmitJobRequest(jr *beeremote.JobRequest, originNodeID string
 		status := jr.GetGenerationStatus()
 		var deleted *rstdb.Deleted
 		var lookupErr error
-		if rstClient, deleted, lookupErr = m.rstForNewWork(job.Request.GetRemoteStorageTarget()); lookupErr != nil {
+		if rstClient, deleted, lookupErr = m.rstForNewWork(job.Request); lookupErr != nil {
 			// A FAILED_PRECONDITION with an unknown rstId means the builder encountered a file
 			// whose RST config references an rstId that no longer exists (or never did). Treat it
 			// as ErrJobFailedPrecondition so the job gets the error rather than rejected. For a
@@ -890,7 +898,7 @@ func (m *Manager) SubmitJobRequest(jr *beeremote.JobRequest, originNodeID string
 			}
 		}
 	} else {
-		if rstClient, _, err = m.rstForNewWork(job.Request.GetRemoteStorageTarget()); err != nil {
+		if rstClient, _, err = m.rstForNewWork(job.Request); err != nil {
 			if isClaimedReservation {
 				m.cancelClaimedReservation(job, err)
 				return &beeremote.JobResult{Job: job.Get()}, err
@@ -1594,7 +1602,11 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 	if !allSameState {
 		if err := m.completeJob(job, rst, false); err != nil {
 			status.SetState(beeremote.Job_UNKNOWN)
-			status.SetMessage("all work requests have reached a terminal state, but not all work requests are in the same state (inspect individual work requests to determine possible next steps)")
+			message := "all work requests have reached a terminal state, but not all work requests are in the same state (inspect individual work requests to determine possible next steps)"
+			if reason := failedWorkReason(job); reason != "" {
+				message = "all work requests have reached a terminal state, but not all work requests are in the same state: " + reason + " (inspect individual work requests to determine possible next steps)"
+			}
+			status.SetMessage(message)
 		} else {
 			status.SetState(beeremote.Job_CANCELLED)
 			status.SetMessage("job failed but has been cancelled by client (see work results for details)")
@@ -1638,8 +1650,13 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 		if err := m.completeJob(job, rst, false); err != nil {
 			// Something that went wrong that requires user intervention. We don't know what so don't
 			// try to complete or abort the request as it may make it more difficult to recover.
+			// That also keeps the job's finished parts, and its upload, for a later resume.
 			status.SetState(beeremote.Job_FAILED)
-			status.SetMessage("job cannot continue without user intervention (see work results for details): " + err.Error())
+			if reason := failedWorkReason(job); reason != "" {
+				status.SetMessage("job cannot continue without user intervention: " + reason)
+			} else {
+				status.SetMessage("job cannot continue without user intervention (see work results for details): " + err.Error())
+			}
 		} else {
 			status.SetState(beeremote.Job_CANCELLED)
 			status.SetMessage("job failed but has been cancelled by client (see work results for details)")
@@ -1661,6 +1678,20 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 	}
 	m.log.Debug("job result", zap.Any("job", job))
 	return nil
+}
+
+// failedWorkReason returns the message of the first failed work request of job, in request ID
+// order, or "" when none failed. A failed job's message carries it, so job list shows why a
+// transfer failed, such as an unavailable target, without reading every work result. A provider
+// that cannot finish a failed job says only that it cannot, which tells the admin nothing.
+func failedWorkReason(job *Job) string {
+	for _, id := range slices.Sorted(maps.Keys(job.WorkResults)) {
+		status := job.WorkResults[id].WorkResult.GetStatus()
+		if status.GetState() == flex.Work_FAILED && status.GetMessage() != "" {
+			return status.GetMessage()
+		}
+	}
+	return ""
 }
 
 func (m *Manager) completeJob(job *Job, client rst.Provider, abort bool) error {

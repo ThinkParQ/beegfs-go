@@ -16,10 +16,9 @@
 //     database names it. What a backend must and must not set is checked by the job manager
 //     (rst.ValidateBackend), not here. This package checks only the structure of the set.
 //   - Deleted targets. Stubs and file metadata may still name a deleted target's ID, so Remote
-//     keeps its configuration to undo jobs that were still running (see the retired providers in
-//     workermgr), and never gives its ID to another target. A deleted target is stored with its
-//     effective configuration and no backend, so its retired provider does not change when a
-//     backend changes or is deleted later.
+//     keeps its configuration for its retired provider (see workermgr), and never gives its ID to
+//     another target. A deleted target is stored with its effective configuration and no backend,
+//     so its retired provider does not change when a backend changes or is deleted later.
 package rstdb
 
 import (
@@ -28,6 +27,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -39,8 +39,12 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// setKey is the key of the one entry that holds the whole set.
-const setKey = "rsts"
+const (
+	// setKey is the key of the one entry that holds the whole set.
+	setKey = "rsts"
+	// notVerifiedAtImport starts the unavailable message of a TOML target whose verify failed.
+	notVerifiedAtImport = "not verified at import: "
+)
 
 // Set is the decoded set of targets.
 type Set struct {
@@ -51,8 +55,8 @@ type Set struct {
 
 // Deleted is the record of a deleted target.
 type Deleted struct {
-	// Config is the target's configuration when it was deleted. Remote builds a retired provider
-	// from it, which it uses only to undo jobs that were still running.
+	// Config is the target's effective configuration when it was deleted. Remote builds its retired
+	// provider from it.
 	Config    *flex.RemoteStorageTarget
 	Reason    string
 	DeletedAt time.Time
@@ -85,18 +89,43 @@ func (s Set) Effective(id uint32) (*flex.RemoteStorageTarget, error) {
 	return effective, nil
 }
 
-// EffectiveLive returns the effective configuration of every live target, sorted by ID. Remote
-// builds its providers from these and sends them to worker nodes.
-func (s Set) EffectiveLive() ([]*flex.RemoteStorageTarget, error) {
-	effective := make([]*flex.RemoteStorageTarget, 0, len(s.Live))
+// TargetCheck checks one live target without contacting its store (see rst.CheckStoredTarget). Its
+// inputs are the target's definition, the definition of the backend it names, or nil when it names
+// none, and its effective configuration.
+type TargetCheck func(definition, backend, effective *flex.RemoteStorageTarget) error
+
+// CheckedLive returns the effective configuration of every live target, sorted by ID. Remote builds
+// its providers from these and sends them to worker nodes. It never fails, because one target that
+// cannot be set up must not stop Remote from serving the others. A target is still returned, with
+// unavailable set to the reason, when either holds:
+//   - Its backend does not resolve. It is then returned as its definition, without the backend, so
+//     no provider inherits from a backend that is not there.
+//   - check returns an error. check may be nil, and then only the resolve is checked.
+//
+// The reason replaces any unavailable the target has, admin's note or stored mark, because the
+// target cannot run either way. It carries no since: the same set must give the same configurations
+// on every call, or every apply would rebuild every such provider. Nothing it adds is stored.
+// failures holds each such target's error, by ID.
+func (s Set) CheckedLive(check TargetCheck) (live []*flex.RemoteStorageTarget, failures map[uint32]error) {
+	live = make([]*flex.RemoteStorageTarget, 0, len(s.Live))
+	failures = make(map[uint32]error)
 	for _, id := range slices.Sorted(maps.Keys(s.Live)) {
-		config, err := s.Effective(id)
+		definition := s.Live[id]
+		effective, err := s.Effective(id)
 		if err != nil {
-			return nil, err
+			effective = proto.Clone(definition).(*flex.RemoteStorageTarget)
+			effective.SetBackend("")
+		} else if check != nil {
+			err = check(definition, s.Backends[definition.GetBackend()], effective)
 		}
-		effective = append(effective, config)
+		if err != nil {
+			failures[id] = err
+			effective = rst.NormalizeConfig(effective)
+			effective.SetUnavailable(&flex.RSTUnavailable{Message: rst.SetUpReason(err)})
+		}
+		live = append(live, effective)
 	}
-	return effective, nil
+	return live, failures
 }
 
 // TargetsUsing returns the live targets that name the backend called name, sorted. A backend names
@@ -142,9 +171,6 @@ func (s Set) NextID() (uint32, bool) {
 // storedSet is the form the set takes on disk. MapStore encodes values with gob, and gob cannot
 // encode a protobuf message that has a oneof, so each configuration is kept as its proto.Marshal
 // bytes.
-//
-// Backends was added after the first release of this format. gob decodes an entry written without
-// it as a nil map, which decode treats as no backends.
 type storedSet struct {
 	Live     map[uint32][]byte
 	Backends map[string][]byte
@@ -312,22 +338,24 @@ func encode(set Set) (storedSet, error) {
 
 // LoadOrImport returns the stored set. Remote calls it once at startup with the targets from its
 // TOML file:
-//   - When the database has never held a target, the TOML targets are checked, stored and returned.
-//     This is the one time they are read.
+//   - When the database has never held a target, the TOML targets are verified, stored and
+//     returned. This is the one time they are read.
 //   - Otherwise the database wins. TOML targets are ignored with a warning, because an admin may
 //     have changed or deleted them since the import, and the file must not undo that.
 //
-// validate is the check Remote runs on every target it stores, rst.ValidateTarget with Remote's
-// mount point and state root. The import runs it on each target's effective configuration, so a
-// TOML target meets the same rules as one created with the CLI. The check runs before anything is
-// stored. So an invalid file stores nothing, and the next start, with the file fixed, imports again.
-// Storing first would leave the invalid set in the database, and Remote could never start again.
+// verify is the verify Remote runs before it stores any target change (rst.VerifyTarget). It
+// checks the target, then contacts its store. A TOML target has no backend, so its definition is
+// also its effective configuration. The import stores every target, whatever verify says, because
+// a target that cannot be verified must not stop Remote from starting. A target whose verify fails
+// is stored with unavailable set to the error, and logged. An admin fixes it, then clears the mark
+// with set-state, which verifies it again. The targets are verified in parallel, so a store that
+// does not answer delays the start once, by verify's timeout, not once per target.
 //
-// Two rules apply only to the import. A TOML target must give its ID, because files may already
-// name it, and two targets cannot share one.
-func (s *Store) LoadOrImport(fromConfig []*flex.RemoteStorageTarget, validate func(effective *flex.RemoteStorageTarget) error, log *zap.Logger) (Set, error) {
-	if validate == nil {
-		return Set{}, fmt.Errorf("no validation was given for the import (this is likely a bug)")
+// Two rules refuse the whole import, because the set cannot store them. A TOML target must give
+// its ID, because files may already name it, and two targets cannot share one.
+func (s *Store) LoadOrImport(fromConfig []*flex.RemoteStorageTarget, verify func(target *flex.RemoteStorageTarget) error, log *zap.Logger) (Set, error) {
+	if verify == nil {
+		return Set{}, fmt.Errorf("no verify was given for the import (this is likely a bug)")
 	}
 	set, err := s.Load()
 	if err != nil {
@@ -342,25 +370,49 @@ func (s *Store) LoadOrImport(fromConfig []*flex.RemoteStorageTarget, validate fu
 	if len(fromConfig) == 0 {
 		return set, nil
 	}
-	imported, err := s.Update(func(set *Set) error {
-		for _, config := range fromConfig {
-			id := config.GetId()
-			if id == rst.JobBuilderRstId {
-				return fmt.Errorf("remote storage target ID %d is reserved for the job builder", id)
-			}
-			if _, ok := set.Live[id]; ok {
-				return fmt.Errorf("found multiple remote storage targets with the same ID: %d", id)
-			}
-			set.Live[id] = rst.NormalizeConfig(config)
+	targets := make(map[uint32]*flex.RemoteStorageTarget, len(fromConfig))
+	verifyErrs := make(map[uint32]error, len(fromConfig))
+	for _, config := range fromConfig {
+		id := config.GetId()
+		if id == rst.JobBuilderRstId {
+			return Set{}, fmt.Errorf("remote storage target ID %d is reserved for the job builder", id)
 		}
-		for _, id := range slices.Sorted(maps.Keys(set.Live)) {
-			effective, err := set.Effective(id)
-			if err == nil {
-				err = validate(effective)
+		if _, ok := targets[id]; ok {
+			return Set{}, fmt.Errorf("found multiple remote storage targets with the same ID: %d", id)
+		}
+		config = rst.NormalizeConfig(config)
+		// The file defines no backends, so a target that names one cannot be stored with it: the
+		// set refuses a target whose backend does not resolve. It is imported without the backend,
+		// and marked unavailable, so it does not stop Remote and the admin sees why.
+		if name := config.GetBackend(); name != "" {
+			config.SetBackend("")
+			verifyErrs[id] = fmt.Errorf("it names backend %q, but a target in the configuration file cannot name a backend (hint: create the backend, then give the target to it with 'beegfs remote target modify %d --backend=%s')", name, id, name)
+		}
+		targets[id] = config
+	}
+
+	// Verify contacts the store, so it runs before Update, which must not wait on a store.
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for id, config := range targets {
+		if verifyErrs[id] != nil {
+			continue
+		}
+		wg.Go(func() {
+			err := verify(config)
+			mu.Lock()
+			verifyErrs[id] = err
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+
+	imported, err := s.Update(func(set *Set) error {
+		for id, config := range targets {
+			if err := verifyErrs[id]; err != nil {
+				config = rst.MarkUnavailable(config, notVerifiedAtImport+err.Error())
 			}
-			if err != nil {
-				return fmt.Errorf("remote storage target %d (%s) in the configuration file is not valid, so no target was imported (hint: fix its [[remote-storage-target]] section and restart): %w", id, set.Live[id].GetName(), err)
-			}
+			set.Live[id] = config
 		}
 		return nil
 	})
@@ -368,7 +420,12 @@ func (s *Store) LoadOrImport(fromConfig []*flex.RemoteStorageTarget, validate fu
 		return Set{}, err
 	}
 	for _, id := range slices.Sorted(maps.Keys(imported.Live)) {
-		log.Info("imported remote storage target from the configuration file", zap.Uint32("rstID", id), zap.String("name", imported.Live[id].GetName()))
+		name := imported.Live[id].GetName()
+		if err := verifyErrs[id]; err != nil {
+			log.Error("imported remote storage target from the configuration file, but it is unavailable because it could not be verified (hint: fix it with 'beegfs remote target modify', then run 'beegfs remote target set-state <id> available')", zap.Uint32("rstID", id), zap.String("name", name), zap.Error(err))
+			continue
+		}
+		log.Info("imported remote storage target from the configuration file", zap.Uint32("rstID", id), zap.String("name", name))
 	}
 	return imported, nil
 }

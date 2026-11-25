@@ -40,6 +40,9 @@ type Worker interface {
 	UpdateWork(*flex.UpdateWorkRequest) (*flex.Work, error)
 	// UpdateConfig pushes a new configuration to a connected node. Remote calls it after every
 	// change to its remote storage targets. It returns:
+	//   - The node's note and nil when the node applied the configuration. The note is not empty
+	//     when the node applied it partially: it could not set up some targets, and lists them
+	//     (see acceptedConfig). The node works with the rest.
 	//   - ErrNodeNotConnected when the node is not connected. The node gets the current
 	//     configuration from its ConfigFn when it connects.
 	//   - An error wrapping ErrConfigRejected when the node refused the configuration.
@@ -47,7 +50,7 @@ type Worker interface {
 	// After a rejection or a failed RPC the node is placed offline and reconnects, which sends the
 	// current configuration again. So a node never keeps working with a configuration Remote no
 	// longer serves.
-	UpdateConfig(*flex.UpdateConfigRequest) error
+	UpdateConfig(*flex.UpdateConfigRequest) (note string, err error)
 	// VerifyBackend asks a connected node whether it reaches the store of backend, and whether the
 	// store accepts the backend's credentials (see rst.VerifyBackend). It returns:
 	//   - The node's note and nil when the check passed.

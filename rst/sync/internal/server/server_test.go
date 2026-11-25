@@ -21,5 +21,5 @@ func TestVerifyBackendAnswersFailures(t *testing.T) {
 	resp, err := s.VerifyBackend(context.Background(), &flex.VerifyBackendRequest{Backend: noKeys})
 	require.NoError(t, err)
 	assert.False(t, resp.GetOk())
-	assert.Contains(t, resp.GetMessage(), "must set access-key, secret-key")
+	assert.Contains(t, resp.GetMessage(), "must set region, access-key, secret-key")
 }

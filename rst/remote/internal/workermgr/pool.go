@@ -30,9 +30,7 @@ type Pool struct {
 	mu *sync.Mutex
 }
 
-// HandleAll starts every node in the pool. All nodes share config, which builds a node's
-// configuration on every connect attempt, so a node always receives the RSTs Remote serves at that
-// moment.
+// HandleAll starts every node in the pool. All nodes share config (see worker.ConfigFn).
 func (p *Pool) HandleAll(wg *sync.WaitGroup, config worker.ConfigFn, requiredFeatures map[string]*flex.Feature) {
 
 	// TODO: https://github.com/ThinkParQ/bee-remote/issues/12

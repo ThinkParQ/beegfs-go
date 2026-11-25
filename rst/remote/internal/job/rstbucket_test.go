@@ -133,22 +133,6 @@ func (f *fakeBuckets) UpdateBucket(_ context.Context, store *flex.RemoteStorageT
 	return nil
 }
 
-func (f *fakeBuckets) IsBucketEmpty(_ context.Context, store *flex.RemoteStorageTarget) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.record("is-empty", store)
-	return f.objects[bucketKey(store)] == 0, nil
-}
-
-func (f *fakeBuckets) EmptyBucket(_ context.Context, store *flex.RemoteStorageTarget) (int64, int64, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.record("empty", store)
-	n := f.objects[bucketKey(store)]
-	f.objects[bucketKey(store)] = 0
-	return n, 0, nil
-}
-
 // DeleteBucket fails on a context that is done, as a real client does.
 func (f *fakeBuckets) DeleteBucket(ctx context.Context, store *flex.RemoteStorageTarget) error {
 	f.mu.Lock()
@@ -180,11 +164,11 @@ func TestCreateRSTCreatesTheBucket(t *testing.T) {
 		buckets := fakeBucketsOf(t, m)
 		result, err := m.CreateRST(ctx, teamTarget(0, "", "new"), CreateRSTOptions{})
 		require.NoError(t, err)
-		assert.Equal(t, beeremote.BucketResult_CREATED, result.Bucket.GetAction())
-		assert.Equal(t, "new", result.Bucket.GetName())
+		assert.Equal(t, beeremote.BucketResult_CREATED, result.GetBucket().GetAction())
+		assert.Equal(t, "new", result.GetBucket().GetName())
 		assert.Contains(t, buckets.objects, "https://team/new", "the bucket is in the backend's store")
-		assert.Regexp(t, `^rst-4-[0-9A-Z]{26}$`, result.Stored.GetName())
-		assert.Equal(t, result.Stored.GetName(), liveByID(t, m)[4].GetName())
+		assert.Regexp(t, `^rst-4-[0-9A-Z]{26}$`, result.GetRst().GetName())
+		assert.Equal(t, result.GetRst().GetName(), liveByID(t, m)[4].GetName())
 		assert.Empty(t, buckets.updates, "a create without bucket settings changes nothing after it")
 	})
 
@@ -194,7 +178,7 @@ func TestCreateRSTCreatesTheBucket(t *testing.T) {
 		changes := rst.BucketChanges{Versioning: beeremote.BucketChanges_ENABLED, SetTags: map[string]string{"a": "1"}}
 		result, err := m.CreateRST(ctx, teamTarget(0, "archive", "new"), CreateRSTOptions{Bucket: changes})
 		require.NoError(t, err)
-		assert.Equal(t, "archive", result.Stored.GetName())
+		assert.Equal(t, "archive", result.GetRst().GetName())
 		assert.Equal(t, []rst.BucketChanges{changes}, buckets.updates)
 	})
 
@@ -228,7 +212,7 @@ func TestCreateRSTAdoptsTheBucket(t *testing.T) {
 		buckets.calls = nil
 		result, err := m.CreateRST(ctx, teamTarget(0, "", "spare"), CreateRSTOptions{Adopt: true})
 		require.NoError(t, err)
-		assert.Equal(t, beeremote.BucketResult_ADOPTED, result.Bucket.GetAction())
+		assert.Equal(t, beeremote.BucketResult_ADOPTED, result.GetBucket().GetAction())
 		assert.Equal(t, []string{"check https://team/spare"}, buckets.calls)
 		assert.Equal(t, int64(3), buckets.objects["https://team/spare"])
 	})
@@ -280,7 +264,7 @@ func TestCreateRSTAdoptsTheBucket(t *testing.T) {
 		buckets.calls = nil
 		result, err := m.CreateRST(ctx, mockTarget(0, "mock"), CreateRSTOptions{})
 		require.NoError(t, err)
-		assert.Equal(t, beeremote.BucketResult_NONE, result.Bucket.GetAction())
+		assert.Equal(t, beeremote.BucketResult_NONE, result.GetBucket().GetAction())
 		assert.Empty(t, buckets.calls)
 	})
 }

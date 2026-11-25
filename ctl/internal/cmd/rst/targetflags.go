@@ -64,7 +64,7 @@ func (f *targetFlags) registerCommon(flags *pflag.FlagSet, noun string) {
 
 // registerBackend registers --backend. Only target commands call it.
 func (f *targetFlags) registerBackend(flags *pflag.FlagSet) {
-	flags.StringVar(&f.backend, "backend", "", "The backend to inherit every unset setting from. It must have the same type. On modify, --backend= removes the backend and keeps the inherited values as the target's own.")
+	flags.StringVar(&f.backend, "backend", "", "The backend to inherit every unset setting from. It must have the same type.")
 }
 
 // registerTypes registers the settings and lists of every type in types. With removals, it also
@@ -75,8 +75,6 @@ func (f *targetFlags) registerBackend(flags *pflag.FlagSet) {
 // Without withBucket, it registers no flag for the setting that names a target's bucket (see
 // rst.BucketSetting), so such a flag fails as unknown. Only target create sets withBucket. A
 // backend never holds a bucket, and a target's bucket cannot change once create made or checked it.
-// Each type that declares a setting with the same key gives it the same kind (see the registry
-// tests in common/rst).
 func (f *targetFlags) registerTypes(flags *pflag.FlagSet, types []cRst.TargetType, removals bool, withBucket bool) {
 	onlyFor := func(name string) string {
 		with := rst.TargetTypesWith(name)
@@ -251,25 +249,17 @@ func parsePolicies(input string) (rst.PolicyChanges, error) {
 type bucketSettingFlags struct {
 	versioning string
 	tags       []string
-	removeTags []string
-	clearTags  bool
 }
 
-// register adds the flags to flags. With removals, it also adds --bucket-remove-tag and
-// --bucket-clear-tags, which only a change to an existing bucket can use. A new bucket has no tags
-// to remove.
-func (f *bucketSettingFlags) register(flags *pflag.FlagSet, removals bool) {
+// register adds the flags to flags.
+func (f *bucketSettingFlags) register(flags *pflag.FlagSet) {
 	flags.StringVar(&f.versioning, "bucket-versioning", "", "Keep old versions of the objects in the bucket: enabled or suspended. A store cannot turn versioning off once it was enabled.")
 	flags.StringArrayVar(&f.tags, "bucket-tag", nil, "Set a tag on the bucket. Format: <key>=<value>. Repeat the flag for more tags.")
-	if removals {
-		flags.StringArrayVar(&f.removeTags, "bucket-remove-tag", nil, "Remove the bucket tag with this key. Repeat the flag to remove more.")
-		flags.BoolVar(&f.clearTags, "bucket-clear-tags", false, "Remove every bucket tag before any --bucket-tag is applied.")
-	}
 }
 
 // given reports whether any of the flags was set on cmd.
 func (f *bucketSettingFlags) given(cmd *cobra.Command) bool {
-	for _, name := range []string{"bucket-versioning", "bucket-tag", "bucket-remove-tag", "bucket-clear-tags"} {
+	for _, name := range []string{"bucket-versioning", "bucket-tag"} {
 		if cmd.Flags().Changed(name) {
 			return true
 		}
@@ -279,7 +269,7 @@ func (f *bucketSettingFlags) given(cmd *cobra.Command) bool {
 
 // changes returns the changes the flags describe.
 func (f *bucketSettingFlags) changes() (cRst.BucketChanges, error) {
-	changes := cRst.BucketChanges{RemoveTags: f.removeTags, ClearTags: f.clearTags}
+	changes := cRst.BucketChanges{}
 	switch strings.ToLower(f.versioning) {
 	case "":
 	case "enabled":

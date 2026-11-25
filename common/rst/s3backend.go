@@ -29,24 +29,23 @@ import (
 //   - The SDK reports a request it sent but got no answer to as a smithyhttp.RequestSendError, such
 //     as on a DNS, connection or TLS error. Any other error without an answer from the store comes
 //     from the client's own settings, before anything was sent.
-//   - The SDK needs a region to sign a request, even for a store that ignores regions. A backend
-//     that sets none uses its type's default region (see s3Region). So verify never depends on the
-//     host's AWS environment for it.
+//   - The SDK needs a region to sign a request, even for a store that ignores regions. Every backend
+//     sets one, because region is a required setting. So verify never depends on the host's AWS
+//     environment for it.
 
 // s3VerifyCredentialErrors are the error codes with which a store rejects a backend's keys.
 var s3VerifyCredentialErrors = []string{"InvalidAccessKeyId", "SignatureDoesNotMatch"}
 
 // verifyS3Backend sends one ListBuckets request with the endpoint, region and keys of s3Config,
-// and reads the answer. defaultRegion is the region when s3Config sets none (see s3Region). The
-// answers:
+// and reads the answer. The answers:
 //   - A list, even an empty one, passes.
 //   - AccessDenied passes, with a note that the keys may not list buckets.
 //   - InvalidAccessKeyId or SignatureDoesNotMatch fails as rejected credentials.
 //   - Any other answer of the store fails with the store's error.
 //   - No answer, such as a DNS, connection or TLS error, fails as an unreachable endpoint.
 //   - A request the client could not build fails with the SDK's error.
-func verifyS3Backend(ctx context.Context, s3Config *flex.RemoteStorageTarget_S3, defaultRegion string) (string, error) {
-	client, err := newS3AWSClient(ctx, s3Config, defaultRegion, func(o *s3.Options) { o.RetryMaxAttempts = 1 })
+func verifyS3Backend(ctx context.Context, s3Config *flex.RemoteStorageTarget_S3) (string, error) {
+	client, err := newS3AWSClient(ctx, s3Config, func(o *s3.Options) { o.RetryMaxAttempts = 1 })
 	if err != nil {
 		return "", err
 	}

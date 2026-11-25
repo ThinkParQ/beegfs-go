@@ -107,8 +107,7 @@ func parseBulkOperation(operation string) flex.RemoteStorageTarget_XtreemStore_B
 }
 
 // newXtreemstore initializes an xtreemstore provider by reusing the S3 client implementation.
-// defaultRegion is the region the client uses when rstConfig sets none (see s3Region).
-func newXtreemstore(ctx context.Context, rstConfig *flex.RemoteStorageTarget, defaultRegion string, mountPoint filesystem.Provider, stateRoot string) (Provider, error) {
+func newXtreemstore(ctx context.Context, rstConfig *flex.RemoteStorageTarget, mountPoint filesystem.Provider, stateRoot string) (Provider, error) {
 	if !rstConfig.HasXtreemstore() {
 		return nil, ErrConfigRSTTypeIsUnknown
 	}
@@ -118,7 +117,7 @@ func newXtreemstore(ctx context.Context, rstConfig *flex.RemoteStorageTarget, de
 		mountPoint: mountPoint,
 		stateRoot:  stateRoot,
 	}
-	s3Client, err := newS3WithOptions(ctx, rstConfig, xtreemstore.GetS3(), defaultRegion, mountPoint,
+	s3Client, err := newS3WithOptions(ctx, rstConfig, xtreemstore.GetS3(), mountPoint,
 		withS3ApiClient(func(base s3ApiClient) s3ApiClient {
 			wrapper.s3ApiClient = base
 			return wrapper
@@ -145,8 +144,7 @@ func newXtreemstore(ctx context.Context, rstConfig *flex.RemoteStorageTarget, de
 
 // parseBulkOperationConfig checks one bulk operation entry on its own and returns its settings. The
 // provider calls it for every operation it is built with. xtreemstoreBulkOperations.ValidateEntries
-// calls it for a backend's operations, because a backend never builds a provider, and every target
-// that names it inherits each operation whole. Rules:
+// calls it for a backend's operations (see KeyedList.ValidateEntries). Rules:
 //   - The operation must be named. An unnamed one decodes to UNKNOWN, and would silently enable
 //     nothing.
 //   - retry-delay and poll-delay are optional, and default to DefaultRetryDelay and

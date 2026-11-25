@@ -17,7 +17,7 @@ import (
 //
 // MaxNameLength is longer than the 32 bytes the management service allows for an alias. That
 // limit exists because the BeeGFS client keeps aliases in fixed-size buffers, and RST names never
-// reach the client. The names GenerateTargetName makes are up to 41 bytes long.
+// reach the client.
 const (
 	MaxNameLength   = 256
 	MaxReasonLength = 1024

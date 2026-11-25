@@ -29,13 +29,16 @@ type ClientStore struct {
 	// NormalizeConfig. The store compares against these rather than asking a provider for its
 	// config, because a provider may hold its config in another form, and the mock provider answers
 	// GetConfig only when a test set an expectation for it. The job builder has no entry.
-	configs    map[uint32]*flex.RemoteStorageTarget
+	configs map[uint32]*flex.RemoteStorageTarget
+	// unbuilt holds the build error of every RST in clients that holds an unbuiltProvider. Each
+	// UpdateConfig tries to build these again (see UpdateConfig).
+	unbuilt    map[uint32]error
 	mu         sync.RWMutex
 	mountPoint filesystem.Provider
 	// configured is set by the first successful UpdateConfig. From then on the state root is fixed.
 	configured bool
-	// stateRoot is the value the first UpdateConfig was given. It is kept so a later config can be
-	// checked against it, not because anything here reads it back.
+	// stateRoot is the value the first UpdateConfig was given. UpdateConfig refuses any other, and
+	// Holds compares against it.
 	stateRoot string
 }
 
@@ -45,6 +48,7 @@ func NewClientStore(mountPoint filesystem.Provider) *ClientStore {
 	return &ClientStore{
 		clients:    make(map[uint32]Provider),
 		configs:    make(map[uint32]*flex.RemoteStorageTarget),
+		unbuilt:    make(map[uint32]error),
 		mountPoint: mountPoint,
 	}
 }
@@ -61,6 +65,39 @@ func (s *ClientStore) Get(id uint32) (Provider, bool) {
 	defer s.mu.RUnlock()
 	c, ok := s.clients[id]
 	return c, ok
+}
+
+// CheckAvailable returns an UnavailableError when the RST id may not take work, or nil. It is the
+// one rule both Remote and Sync apply before they start work (see availability.go):
+//   - An RST the store could not build is unavailable. The reason is the build error.
+//   - Otherwise an RST whose configuration has unavailable set is unavailable, with its message.
+//
+// It reads the configuration the store holds, never the provider's. A provider may not answer
+// GetConfig, as the mock provider does not without an expectation. An ID the store does not hold,
+// and the job builder, are not unavailable. The caller handles an unknown ID on its own.
+func (s *ClientStore) CheckAvailable(id uint32) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	config := s.configs[id]
+	if err, ok := s.unbuilt[id]; ok {
+		return &UnavailableError{ID: id, Name: config.GetName(), Reason: SetUpReason(err)}
+	}
+	if config.HasUnavailable() {
+		return &UnavailableError{ID: id, Name: config.GetName(), Reason: config.GetUnavailable().GetMessage()}
+	}
+	return nil
+}
+
+// Unbuilt returns the build error of every RST whose provider the last UpdateConfig could not
+// build, by ID. It is empty when every provider was built.
+func (s *ClientStore) Unbuilt() map[uint32]error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	unbuilt := make(map[uint32]error, len(s.unbuilt))
+	for id, err := range s.unbuilt {
+		unbuilt[id] = err
+	}
+	return unbuilt
 }
 
 // All returns the configuration of every RST the store holds, sorted by ID. It leaves out the job
@@ -86,12 +123,19 @@ func (s *ClientStore) All() []*flex.RemoteStorageTarget {
 //   - A provider whose configuration is unchanged is kept, so work running on it is not disturbed.
 //   - A provider whose configuration changed is rebuilt. Work already running keeps the old
 //     provider until it finishes, as the Get() contract allows.
+//   - An RST whose provider could not be built is built again, even when its configuration is
+//     unchanged. Its build may have failed on the host's environment, which may since be fixed.
 //   - An RST missing from rstConfigs is dropped.
 //   - The job builder (ID 0) is created on the first call and kept after that. It looks providers
 //     up through the store, so it always sees the current set.
 //
-// Every new provider is built before anything is swapped. If one fails to build, or the set is
-// invalid, the store keeps what it held and returns an error.
+// One RST that fails to build does not fail the call. The store holds an unbuiltProvider for it,
+// which reports the error, and CheckAvailable reports the RST as unavailable. Unbuilt returns the
+// errors, so the caller can log or report them. Only an invalid set fails the call, and then the
+// store keeps what it held:
+//   - an RST with the job builder's ID,
+//   - two RSTs with the same ID,
+//   - a state root other than the one the store was first configured with.
 //
 // The state root cannot change after the first call, because open bulk operations keep their state
 // under it. A different one returns ErrConfigUpdateNotAllowed.
@@ -105,6 +149,7 @@ func (s *ClientStore) UpdateConfig(ctx context.Context, rstConfigs []*flex.Remot
 
 	next := make(map[uint32]Provider, len(rstConfigs)+1)
 	nextConfigs := make(map[uint32]*flex.RemoteStorageTarget, len(rstConfigs))
+	nextUnbuilt := make(map[uint32]error)
 	for _, config := range rstConfigs {
 		config = NormalizeConfig(config)
 		id := config.GetId()
@@ -115,7 +160,8 @@ func (s *ClientStore) UpdateConfig(ctx context.Context, rstConfigs []*flex.Remot
 			return fmt.Errorf("found multiple remote storage targets with the same ID: %d", id)
 		}
 		nextConfigs[id] = config
-		if existing, ok := s.clients[id]; ok && proto.Equal(s.configs[id], config) {
+		_, wasUnbuilt := s.unbuilt[id]
+		if existing, ok := s.clients[id]; ok && !wasUnbuilt && proto.Equal(s.configs[id], config) {
 			next[id] = existing
 			nextConfigs[id] = s.configs[id]
 			continue
@@ -124,7 +170,8 @@ func (s *ClientStore) UpdateConfig(ctx context.Context, rstConfigs []*flex.Remot
 		// copy cannot be changed through it.
 		provider, err := New(ctx, proto.Clone(config).(*flex.RemoteStorageTarget), s.mountPoint, stateRoot)
 		if err != nil {
-			return fmt.Errorf("unable to set up remote storage target %d: %w", id, err)
+			nextUnbuilt[id] = err
+			provider = &unbuiltProvider{config: config, err: err}
 		}
 		next[id] = provider
 	}
@@ -137,6 +184,7 @@ func (s *ClientStore) UpdateConfig(ctx context.Context, rstConfigs []*flex.Remot
 
 	s.clients = next
 	s.configs = nextConfigs
+	s.unbuilt = nextUnbuilt
 	s.stateRoot = stateRoot
 	s.configured = true
 	return nil
@@ -160,12 +208,9 @@ func (s *ClientStore) Holds(rstConfigs []*flex.RemoteStorageTarget, stateRoot st
 	return true
 }
 
-// NormalizeConfig returns a copy of config with the defaults New would apply. Two configs that
-// differ only in what New fills in compare equal once both are normalized.
-// New sets an empty
-// Policies message when none is given and keeps the config it was given. Comparing an incoming
-// config with a provider's config therefore needs the same default, or every config without
-// policies would look changed. The copy also keeps the provider from sharing the caller's message.
+// NormalizeConfig returns a copy of config with the defaults New would apply, so two configs that
+// differ only in what New fills in compare equal. Today that is an empty Policies message when
+// config has none. The copy also keeps a provider from sharing the caller's message.
 func NormalizeConfig(config *flex.RemoteStorageTarget) *flex.RemoteStorageTarget {
 	config = proto.Clone(config).(*flex.RemoteStorageTarget)
 	if config.Policies == nil {
@@ -174,20 +219,17 @@ func NormalizeConfig(config *flex.RemoteStorageTarget) *flex.RemoteStorageTarget
 	return config
 }
 
-// ValidateTarget checks the effective configuration of a target before Remote stores it. Every way
-// a target enters Remote's database calls it: create, modify, a backend change that reaches the
-// target, and the import from the TOML file. So a target meets the same rules however it arrives.
-// effective has every inherited value filled in (see Resolve), because the provider is built from
-// it. It does not check who sets each value (CheckDefinitionSettings), because the effective
-// configuration no longer says which values the target set and which it inherited. Remote checks
-// that on the target's definition. Rules:
+// ValidateTarget checks the effective configuration of a target. It is the effective half of
+// CheckStoredTarget, which Remote runs on every stored target on every load and apply, and before
+// every change it verifies. effective has every inherited value filled in (see Resolve), because
+// the provider is built from it. It does not check who sets each value (CheckDefinitionSettings),
+// because the effective configuration no longer says which values the target set and which it
+// inherited. Remote checks that on the target's definition. Rules:
 //   - Its type is a registered TargetType. Mock is refused: its provider panics on any call it was
 //     not told to expect, so a Mock target would crash the first sync node that ran work for it.
 //     Tests opt in with AllowMockTargetsForTesting.
-//   - Its name passes CheckText. The name is optional, because nothing looks a target up by it:
-//     jobs, stubs and every command name a target by its ID. A backend's name is required, because
-//     it is the key its targets refer to it by. The naming rule (CheckName) applies only when a
-//     name is set, because this also runs on names earlier versions stored without it.
+//   - Its name passes CheckText, not CheckName (see CheckName). The name is optional, because
+//     nothing looks a target up by it: jobs, stubs and every command name a target by its ID.
 //   - Its ID is not the job builder's.
 //   - A provider builds from it. New builds one, and it is discarded. No constructor contacts the
 //     RST, so this is safe before the configuration is stored. effective is not modified.
@@ -197,8 +239,6 @@ func ValidateTarget(ctx context.Context, effective *flex.RemoteStorageTarget, mo
 	if !registered && !allowedMock {
 		return fmt.Errorf("the %s target type cannot be configured, because no client supports it", TypeName(effective))
 	}
-	// Only CheckText, not CheckName: this also runs on stored and imported targets, whose names
-	// earlier versions did not check (see CheckName).
 	if err := CheckText("name", effective.GetName(), MaxNameLength); err != nil {
 		return fmt.Errorf("invalid remote storage target name: %w", err)
 	}
@@ -209,13 +249,73 @@ func ValidateTarget(ctx context.Context, effective *flex.RemoteStorageTarget, mo
 	return err
 }
 
-// mockTargetsAllowed lets ValidateTarget accept Mock targets. Only AllowMockTargetsForTesting sets
-// it.
+// CheckStoredTarget checks a stored target without contacting its store. Remote runs it on every
+// live target each time it loads or applies the set, and a failure makes the target unavailable
+// with the error as its reason (see availability.go). Verify runs it first (see VerifyTarget). Its
+// inputs:
+//   - definition: the target as stored, with only the values it sets itself.
+//   - backend: the definition of the backend the target names, or nil when it names none.
+//   - effective: the definition resolved with backend (see Resolve).
+//
+// The checks, in order:
+//   - The backend passes ValidateBackend. The error then names the backend, because fixing the
+//     backend fixes every target that names it.
+//   - The definition follows the owner rules (CheckTargetDefinition), such as every required
+//     connection setting being set by the target or by its backend.
+//   - The effective configuration passes ValidateTarget, which builds a provider and discards it.
+func CheckStoredTarget(ctx context.Context, definition, backend, effective *flex.RemoteStorageTarget, mountPoint filesystem.Provider, stateRoot string) error {
+	if backend != nil {
+		if err := ValidateBackend(backend); err != nil {
+			return fmt.Errorf("backend %s: %w", backend.GetName(), err)
+		}
+	}
+	if err := CheckTargetDefinition(definition, false); err != nil {
+		return err
+	}
+	return ValidateTarget(ctx, effective, mountPoint, stateRoot)
+}
+
+// VerifyTarget runs CheckStoredTarget, then ContactTarget. Remote runs it before it stores a target
+// change, and during the TOML import. Its inputs are those of the two functions.
+func VerifyTarget(ctx context.Context, definition, backend, effective *flex.RemoteStorageTarget, mountPoint filesystem.Provider, stateRoot string, bucketExists bool) (note string, err error) {
+	if err := CheckStoredTarget(ctx, definition, backend, effective, mountPoint, stateRoot); err != nil {
+		return "", err
+	}
+	return ContactTarget(ctx, effective, bucketExists)
+}
+
+// ContactTarget contacts the store of a target and runs no other check. A caller that has not run
+// CheckStoredTarget calls VerifyTarget instead. Its inputs:
+//   - effective: the target's effective configuration (see Resolve). The store is contacted
+//     through the type's VerifyBackend, given effective.
+//   - bucketExists: with it, the target's bucket must exist and accept the target's credentials
+//     (BucketManager.CheckBucket). A modify and set-state available pass it. Without it, the
+//     bucket is not checked. A create passes this, because the bucket step that follows creates
+//     the bucket, or checks it with adopt.
+//
+// A type no client registered passes without any contact. Only a test can store one (see
+// ValidateTarget). note is a detail about a check that passed, or "".
+func ContactTarget(ctx context.Context, effective *flex.RemoteStorageTarget, bucketExists bool) (note string, err error) {
+	t, ok := TargetTypeOf(effective)
+	if !ok {
+		return "", nil
+	}
+	if note, err = t.VerifyBackend(ctx, effective); err != nil {
+		return "", err
+	}
+	if buckets := t.Buckets(); bucketExists && buckets != nil {
+		if err := buckets.CheckBucket(ctx, effective); err != nil {
+			return "", err
+		}
+	}
+	return note, nil
+}
+
+// mockTargetsAllowed is set by AllowMockTargetsForTesting.
 var mockTargetsAllowed atomic.Bool
 
 // AllowMockTargetsForTesting lets ValidateTarget accept Mock targets until the returned function is
-// called. Only tests call it, to drive Remote's target management with providers whose calls they
-// set up.
+// called. Only tests call it.
 func AllowMockTargetsForTesting() (restore func()) {
 	mockTargetsAllowed.Store(true)
 	return func() { mockTargetsAllowed.Store(false) }
@@ -236,4 +336,5 @@ func (s *ClientStore) RemoveForTesting(id uint32) {
 	defer s.mu.Unlock()
 	delete(s.clients, id)
 	delete(s.configs, id)
+	delete(s.unbuilt, id)
 }

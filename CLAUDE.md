@@ -136,21 +136,13 @@ outside an app's core business logic, it probably belongs here.
 - `rst/remote/` (`beegfs-remote`) — coordinator. `internal/`: `config`, `job` (manager +
   `pendingsync`, and RST create/update/delete in `rstconfig.go`), `rstdb` (BadgerDB of RST
   definitions), `server` (gRPC), `worker`, `workermgr`.
-- RST definitions are managed with `beegfs remote target create|modify|delete|list` and stored in
-  `rstdb` (`job.rst-db`). Remote applies each change live, to itself and to every sync node.
-  `beegfs remote backend` manages backends: the connection to one remote store, which targets of
-  the same type inherit from (`common/rst/backend.go`). Each setting of a `TargetType` declares an
-  `rst.SettingKind`, which decides who sets it and whether it is required: a required or optional
-  connection setting (set by the backend, or by a target without one), the bucket (set by each
-  target, fixed after create), or shared. `rst.CheckDefinitionSettings` holds these rules.
-  `--verify` on `backend create|modify` checks the new definition from Remote before storing it.
-  `backend verify` checks a stored backend from Remote and every sync node. `rstdb` stores only
-  what each target sets.
+- RST definitions are managed with `beegfs remote target create|modify|delete|list|set-state` and
+  stored in `rstdb` (`job.rst-db`). Remote applies each change live, to itself and to every sync
+  node. `beegfs remote backend` manages backends, the connection to one remote store that targets
+  inherit from (`common/rst/backend.go`). Remote verifies every change before it stores it, and
+  `--allow-unavailable` stores one that fails, marked unavailable (`job/rstverify.go`,
+  `common/rst/availability.go`). Bucket create and adopt are in `job/rstbucket.go`.
   `[[remote-storage-target]]` sections in the TOML file are imported once, into an empty database.
-  For a type with buckets, `target create` also creates the target's bucket through Remote, or
-  with `--adopt` uses an existing one. `--backend --adopt` without `--bucket` makes one target per
-  unused bucket of the backend's store (`rst/remote/internal/job/rstbucket.go`, each type's
-  `rst.BucketManager`). `target delete` keeps the bucket.
 - `rst/sync/` (`beegfs-sync`) — worker processes that perform the actual transfers to/from
   S3-compatible object storage (stubbing, offloading, rehydration).
 - Service definitions live in `protobuf/proto/beeremote.proto` and `flex.proto`.

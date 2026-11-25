@@ -352,34 +352,30 @@ Using environment variables:
 			logger.Error("unable to close the remote storage target database", zap.Error(err))
 		}
 	}()
-	// The import checks each TOML target the way Remote checks every target it stores, with the
-	// mount point and state root the providers will use. ValidateConfig already cleaned the state
-	// root, so it is used as it is, as the worker manager below uses it.
-	// No backend exists during the import, so effective is also the target's definition, and the
-	// owner rules (rst.CheckDefinitionSettings) apply to it as Remote applies them to every target it
-	// stores.
-	validateImport := func(effective *flex.RemoteStorageTarget) error {
-		if err := rst.CheckTargetDefinition(effective, false); err != nil {
-			return err
-		}
+	// verifyImport is the verify of the TOML import (see rstdb.Store.LoadOrImport).
+	verifyImport := func(target *flex.RemoteStorageTarget) error {
 		// Earlier versions accepted any name, so a name that breaks the naming rule is imported
-		// with a warning rather than refused, which would stop Remote from starting.
-		if name := effective.GetName(); name != "" {
+		// with a warning rather than marked, because the name does not stop the target working.
+		if name := target.GetName(); name != "" {
 			if err := rst.CheckName("remote storage target", name); err != nil {
-				logger.Warn("imported a remote storage target whose name breaks the naming rule (hint: rename it with 'beegfs remote target modify <id> --name')", zap.Uint32("rstID", effective.GetId()), zap.Error(err))
+				logger.Warn("imported a remote storage target whose name breaks the naming rule (hint: rename it with 'beegfs remote target modify <id> --name')", zap.Uint32("rstID", target.GetId()), zap.Error(err))
 			}
 		}
-		return rst.ValidateTarget(ctx, effective, mountPoint, initialCfg.Job.StateRoot)
+		verifyCtx, cancel := context.WithTimeout(ctx, job.DefaultVerifyTimeout)
+		defer cancel()
+		_, err := rst.VerifyTarget(verifyCtx, target, nil, target, mountPoint, initialCfg.Job.StateRoot, true)
+		return err
 	}
-	rsts, err := rstDB.LoadOrImport(initialCfg.RemoteStorageTargets, validateImport, logger.Logger)
+	rsts, err := rstDB.LoadOrImport(initialCfg.RemoteStorageTargets, verifyImport, logger.Logger)
 	if err != nil {
 		logger.Fatal("unable to load the remote storage targets", zap.Error(err))
 	}
-	// Providers and worker nodes get each target's effective configuration, with the values it
-	// inherits from its backend filled in.
-	effectiveRSTs, err := rsts.EffectiveLive()
-	if err != nil {
-		logger.Fatal("unable to resolve the backends of the remote storage targets", zap.Error(err))
+	// Providers and worker nodes get each target's effective configuration (see CheckedLive).
+	effectiveRSTs, failures := rsts.CheckedLive(func(definition, backend, effective *flex.RemoteStorageTarget) error {
+		return rst.CheckStoredTarget(ctx, definition, backend, effective, mountPoint, initialCfg.Job.StateRoot)
+	})
+	for id, err := range failures {
+		logger.Error("remote storage target cannot be set up, it is unavailable until it is fixed (hint: fix it with 'beegfs remote target modify', or its backend with 'beegfs remote backend modify')", zap.Uint32("rstID", id), zap.Error(err))
 	}
 
 	workerManager, err := workermgr.NewManager(ctx, logger, initialCfg.WorkerMgr, initialCfg.Workers, effectiveRSTs, rsts.Deleted, beeRemoteNode, mountPoint, features, initialCfg.Job.StateRoot)

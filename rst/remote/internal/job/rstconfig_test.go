@@ -38,10 +38,10 @@ func newRSTConfigTestManager(t *testing.T, stored ...*flex.RemoteStorageTarget) 
 	t.Cleanup(func() { _ = closeDB() })
 	mountPoint := filesystem.NewMockFS()
 	mountPoint.CreateWriteClose("/test/myfile", make([]byte, 0), 0644, false)
-	validate := func(effective *flex.RemoteStorageTarget) error {
-		return rst.ValidateTarget(context.Background(), effective, mountPoint, rst.DefaultStateRoot)
+	verify := func(target *flex.RemoteStorageTarget) error {
+		return rst.CheckStoredTarget(context.Background(), target, nil, target, mountPoint, rst.DefaultStateRoot)
 	}
-	set, err := db.LoadOrImport(stored, validate, zap.NewNop())
+	set, err := db.LoadOrImport(stored, verify, zap.NewNop())
 	require.NoError(t, err)
 
 	log, err := logger.New(logger.Config{Type: "stdout", Level: 5}, nil)
@@ -57,8 +57,7 @@ func newRSTConfigTestManager(t *testing.T, stored ...*flex.RemoteStorageTarget) 
 			{MethodName: "disconnect", ReturnArgs: []any{nil}},
 		}},
 	}}
-	live, err := set.EffectiveLive()
-	require.NoError(t, err)
+	live, _ := set.CheckedLive(nil)
 	workerManager, err := workermgr.NewManager(context.Background(), log, workermgr.Config{}, workerConfigs, live, set.Deleted, &flex.BeeRemoteNode{}, mountPoint, map[string]*flex.Feature{}, rst.DefaultStateRoot)
 	require.NoError(t, err)
 	require.NoError(t, workerManager.Start())
@@ -66,11 +65,25 @@ func newRSTConfigTestManager(t *testing.T, stored ...*flex.RemoteStorageTarget) 
 
 	m := NewManager(log, Config{PathDBPath: pathDBPath}, workerManager, db, withIgnoreReleaseUnusedFileLockFn())
 	// Creating a target of a type with buckets creates its bucket. Tests use buckets in memory,
-	// because the real manager contacts the store (see fakeBucketsOf).
+	// because the real manager contacts the store (see fakeBucketsOf). For the same reason, verify
+	// runs only the checks that contact nothing.
 	installFakeBuckets(m)
+	installCheckOnlyVerify(m)
 	require.NoError(t, m.Start())
 	t.Cleanup(m.Stop)
 	return m
+}
+
+// installCheckOnlyVerify makes the verify of m pass once its check passed, without contacting the
+// store, because the tests have no store. A test of the verify itself resets m.contactTarget or
+// m.contactBackend.
+func installCheckOnlyVerify(m *Manager) {
+	m.contactTarget = func(context.Context, *flex.RemoteStorageTarget, bool) (string, error) {
+		return "", nil
+	}
+	m.contactBackend = func(context.Context, *flex.RemoteStorageTarget) (string, error) {
+		return "", nil
+	}
 }
 
 func mockTarget(id uint32, name string) *flex.RemoteStorageTarget {
@@ -113,7 +126,7 @@ func TestCreateRST(t *testing.T) {
 	m := newRSTConfigTestManager(t, mockTarget(1, "one"))
 
 	result, err := m.CreateRST(ctx, mockTarget(0, "auto"), CreateRSTOptions{})
-	created, apply := result.Stored, result.Apply
+	created, apply := result.GetRst(), result.GetApply()
 	require.NoError(t, err)
 	assert.Equal(t, uint32(2), created.GetId(), "an ID is assigned when none is given")
 	require.Len(t, apply.GetNodes(), 1)
@@ -130,7 +143,8 @@ func TestCreateRST(t *testing.T) {
 
 // TestRSTNamingRule checks where the naming rule (rst.CheckName) applies to a target. It applies to
 // a name given on create or changed by an update. A stored name that predates the rule is kept, and
-// an update that leaves it alone still works, so such a name never blocks a change or a start.
+// an update that leaves it alone still works, so such a name never blocks a change or a start. An
+// update may clear the name.
 func TestRSTNamingRule(t *testing.T) {
 	ctx := context.Background()
 	m := newRSTConfigTestManager(t, mockTarget(1, "legacy name"))
@@ -145,21 +159,27 @@ func TestRSTNamingRule(t *testing.T) {
 
 	result, err := m.CreateRST(ctx, mockTarget(0, ""), CreateRSTOptions{})
 	require.NoError(t, err)
-	assert.NoError(t, rst.CheckName("remote storage target", result.Stored.GetName()), "a generated name follows the rule")
+	assert.NoError(t, rst.CheckName("remote storage target", result.GetRst().GetName()), "a generated name follows the rule")
 
 	legacy := liveByID(t, m)[1]
-	_, _, err = m.UpdateRST(ctx, proto.Clone(legacy).(*flex.RemoteStorageTarget), legacy, false)
+	_, err = m.UpdateRST(ctx, proto.Clone(legacy).(*flex.RemoteStorageTarget), legacy, false, false)
 	require.NoError(t, err, "an update that keeps the old name works")
 
 	renamed := proto.Clone(legacy).(*flex.RemoteStorageTarget)
 	renamed.SetName("new name")
-	_, _, err = m.UpdateRST(ctx, renamed, legacy, false)
+	_, err = m.UpdateRST(ctx, renamed, legacy, false, false)
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, "must start with a letter")
 	renamed.SetName("new-name")
-	_, _, err = m.UpdateRST(ctx, renamed, legacy, false)
+	_, err = m.UpdateRST(ctx, renamed, legacy, false, false)
 	require.NoError(t, err)
 	assert.Equal(t, "new-name", liveByID(t, m)[1].GetName())
+
+	named := liveByID(t, m)[1]
+	unnamed := proto.Clone(named).(*flex.RemoteStorageTarget)
+	unnamed.SetName("")
+	_, err = m.UpdateRST(ctx, unnamed, named, false, false)
+	require.NoError(t, err, "an update may clear the name")
 }
 
 func TestUpdateRST(t *testing.T) {
@@ -174,19 +194,19 @@ func TestUpdateRST(t *testing.T) {
 		changed.SetName("renamed")
 		stale := proto.Clone(read).(*flex.RemoteStorageTarget)
 		stale.SetName("someone else's")
-		_, _, err := m.UpdateRST(ctx, changed, stale, false)
+		_, err := m.UpdateRST(ctx, changed, stale, false, false)
 		requireCode(t, err, codes.Aborted)
 	})
 
 	t.Run("the type cannot change", func(t *testing.T) {
-		_, _, err := m.UpdateRST(ctx, mockTarget(1, "one"), read, false)
+		_, err := m.UpdateRST(ctx, mockTarget(1, "one"), read, false, false)
 		requireCode(t, err, codes.InvalidArgument)
 	})
 
 	t.Run("a config read through GetRSTConfig matches the stored one", func(t *testing.T) {
 		changed := proto.Clone(read).(*flex.RemoteStorageTarget)
 		changed.SetName("renamed")
-		_, _, err := m.UpdateRST(ctx, changed, read, false)
+		_, err := m.UpdateRST(ctx, changed, read, false, false)
 		require.NoError(t, err)
 		live, _ := m.GetRSTConfig(false)
 		assert.Equal(t, "renamed", live[0].GetName())
@@ -206,11 +226,11 @@ func TestUpdateRST(t *testing.T) {
 
 		moved := proto.Clone(read).(*flex.RemoteStorageTarget)
 		moved.GetS3().SetEndpointUrl("https://other.example.com")
-		_, _, err = m.UpdateRST(ctx, moved, read, false)
+		_, err = m.UpdateRST(ctx, moved, read, false, false)
 		requireCode(t, err, codes.FailedPrecondition)
 		assert.ErrorContains(t, err, "target 1 has 1", "a modify names the target and its jobs the way a backend modify does")
 
-		_, _, err = m.UpdateRST(ctx, moved, read, true)
+		_, err = m.UpdateRST(ctx, moved, read, true, false)
 		require.NoError(t, err)
 		live, _ := m.GetRSTConfig(false)
 		assert.Equal(t, "https://other.example.com", live[0].GetS3().GetEndpointUrl())
@@ -220,7 +240,7 @@ func TestUpdateRST(t *testing.T) {
 	t.Run("the bucket cannot change, even with force", func(t *testing.T) {
 		moved := proto.Clone(read).(*flex.RemoteStorageTarget)
 		moved.GetS3().SetBucket("other-bucket")
-		_, _, err := m.UpdateRST(ctx, moved, read, true)
+		_, err := m.UpdateRST(ctx, moved, read, true, false)
 		requireCode(t, err, codes.InvalidArgument)
 		assert.ErrorContains(t, err, "the bucket of remote storage target 1 cannot change")
 		live, _ := m.GetRSTConfig(false)
@@ -230,7 +250,7 @@ func TestUpdateRST(t *testing.T) {
 	t.Run("a required connection setting cannot be cleared", func(t *testing.T) {
 		cleared := proto.Clone(read).(*flex.RemoteStorageTarget)
 		cleared.GetS3().SetAccessKey("")
-		_, _, err := m.UpdateRST(ctx, cleared, read, false)
+		_, err := m.UpdateRST(ctx, cleared, read, false, false)
 		requireCode(t, err, codes.InvalidArgument)
 		assert.ErrorContains(t, err, "it must set access-key")
 	})
@@ -285,7 +305,7 @@ func TestDeleteRST(t *testing.T) {
 		assert.Contains(t, err.Error(), "hint: use force")
 		result, err := m.CreateRST(ctx, mockTarget(0, "three"), CreateRSTOptions{})
 		require.NoError(t, err)
-		assert.Equal(t, uint32(3), result.Stored.GetId())
+		assert.Equal(t, uint32(3), result.GetRst().GetId())
 	})
 
 	t.Run("deleting it again is NotFound", func(t *testing.T) {
@@ -296,7 +316,7 @@ func TestDeleteRST(t *testing.T) {
 	t.Run("force reuses the ID and its unfinished jobs continue", func(t *testing.T) {
 		result, err := m.CreateRST(ctx, mockTarget(1, "again"), CreateRSTOptions{Force: true})
 		require.NoError(t, err)
-		created, apply, reused := result.Stored, result.Apply, result.ReusedUnfinishedJobs
+		created, apply, reused := result.GetRst(), result.GetApply(), result.GetReusedUnfinishedJobs()
 		assert.Equal(t, uint32(1), created.GetId())
 		assert.Equal(t, int64(1), reused, "the job submitted before the delete is taken over")
 		require.Len(t, apply.GetNodes(), 1)
@@ -350,30 +370,6 @@ func TestDeletedRSTCancelsJobWhenResultsArrive(t *testing.T) {
 	assert.Contains(t, got.GetStatus().GetMessage(), "remote target 1 (one) was deleted: decommissioned")
 }
 
-// TestEveryChangeChecksTheName checks that create and modify share one validation, so a modify
-// cannot store what a create refuses. A create without a name gets a generated one. A modify may
-// clear the name.
-func TestEveryChangeChecksTheName(t *testing.T) {
-	ctx := context.Background()
-	m := newRSTConfigTestManager(t, s3Target(1, "one", "bucket"))
-
-	_, err := m.CreateRST(ctx, s3Target(2, "two\nlines", "bucket"), CreateRSTOptions{})
-	requireCode(t, err, codes.InvalidArgument)
-	assert.ErrorContains(t, err, "invalid remote storage target name")
-
-	read := s3Target(1, "one", "bucket")
-	_, _, err = m.UpdateRST(ctx, s3Target(1, "two\nlines", "bucket"), read, false)
-	requireCode(t, err, codes.InvalidArgument)
-	assert.ErrorContains(t, err, "invalid remote storage target name")
-
-	result, err := m.CreateRST(ctx, s3Target(3, "", "bucket"), CreateRSTOptions{})
-	require.NoError(t, err)
-	assert.Regexp(t, `^rst-3-[0-9A-Z]{26}$`, result.Stored.GetName(), "a target created without a name gets one")
-	unnamed := s3Target(1, "", "bucket")
-	_, _, err = m.UpdateRST(ctx, unnamed, read, false)
-	require.NoError(t, err, "a modify may clear the name")
-}
-
 // TestMockTargetsAreRefused checks that a client cannot create a Mock target. Its provider panics on
 // any call it was not told to expect, so it would crash the first sync node that ran work for it.
 func TestMockTargetsAreRefused(t *testing.T) {
@@ -394,7 +390,7 @@ func TestTextIsChecked(t *testing.T) {
 
 	_, err := m.CreateRST(ctx, s3Target(2, "two\nlines", "bucket"), CreateRSTOptions{})
 	requireCode(t, err, codes.InvalidArgument)
-	_, _, err = m.CreateRSTBackend(ctx, &flex.RemoteStorageTarget{Name: "p\x1b", Type: &flex.RemoteStorageTarget_S3_{S3: &flex.RemoteStorageTarget_S3{}}}, false)
+	_, err = m.CreateRSTBackend(ctx, &flex.RemoteStorageTarget{Name: "p\x1b", Type: &flex.RemoteStorageTarget_S3_{S3: &flex.RemoteStorageTarget_S3{}}}, false)
 	requireCode(t, err, codes.InvalidArgument)
 	_, _, err = m.DeleteRST(ctx, 1, "gone\x1b[2J", false)
 	requireCode(t, err, codes.InvalidArgument)

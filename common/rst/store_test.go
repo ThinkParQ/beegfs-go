@@ -26,6 +26,7 @@ func s3Config(id uint32, bucket string) *flex.RemoteStorageTarget {
 			S3: &flex.RemoteStorageTarget_S3{
 				Bucket:      bucket,
 				EndpointUrl: "https://url",
+				Region:      "us-east-1",
 			},
 		},
 	}
@@ -43,12 +44,16 @@ func TestUpdateConfig(t *testing.T) {
 	builder, ok := store.Get(JobBuilderRstId)
 	require.True(t, ok)
 
+	// s3Config sets no Policies, and New adds an empty one. So this also checks that the store
+	// compares with the same default (NormalizeConfig), or every push would rebuild the provider.
 	t.Run("an unchanged set keeps every provider", func(t *testing.T) {
-		require.NoError(t, store.UpdateConfig(ctx, []*flex.RemoteStorageTarget{s3Config(1, "a"), s3Config(2, "b")}, DefaultStateRoot))
+		set := []*flex.RemoteStorageTarget{s3Config(1, "a"), s3Config(2, "b")}
+		require.NoError(t, store.UpdateConfig(ctx, set, DefaultStateRoot))
 		got, _ := store.Get(1)
 		assert.Same(t, one, got)
 		got, _ = store.Get(2)
 		assert.Same(t, two, got)
+		assert.Nil(t, set[0].Policies, "the caller's config must not be modified")
 	})
 
 	t.Run("a changed target is rebuilt, the others are kept", func(t *testing.T) {
@@ -89,8 +94,6 @@ func TestUpdateConfig(t *testing.T) {
 
 	t.Run("an invalid set leaves the store unchanged", func(t *testing.T) {
 		before := store.All()
-		invalid := []*flex.RemoteStorageTarget{s3Config(2, "b-changed"), {Id: 4}}
-		assert.ErrorIs(t, store.UpdateConfig(ctx, invalid, DefaultStateRoot), ErrConfigRSTTypeNotSet)
 		assert.Error(t, store.UpdateConfig(ctx, []*flex.RemoteStorageTarget{s3Config(2, "x"), s3Config(2, "y")}, DefaultStateRoot))
 		assert.Error(t, store.UpdateConfig(ctx, []*flex.RemoteStorageTarget{s3Config(JobBuilderRstId, "x")}, DefaultStateRoot))
 		assert.Equal(t, before, store.All())
@@ -98,25 +101,62 @@ func TestUpdateConfig(t *testing.T) {
 		assert.Same(t, two, got)
 	})
 
+	t.Run("a target that cannot be built is held unavailable, and the others are kept", func(t *testing.T) {
+		noRegion := s3Config(4, "d")
+		noRegion.GetS3().SetRegion("")
+		set := []*flex.RemoteStorageTarget{s3Config(2, "b-changed"), s3Config(3, "c"), noRegion}
+		require.NoError(t, store.UpdateConfig(ctx, set, DefaultStateRoot))
+		got, _ := store.Get(2)
+		assert.Same(t, two, got, "a working target is not disturbed")
+
+		unbuilt, ok := store.Get(4)
+		require.True(t, ok, "the target stays in the store, so a lookup says why it cannot be used")
+		assert.Contains(t, store.Unbuilt(), uint32(4))
+		err := store.CheckAvailable(4)
+		assert.ErrorIs(t, err, ErrRSTUnavailable)
+		var unavailableErr *UnavailableError
+		require.ErrorAs(t, err, &unavailableErr)
+		assert.Contains(t, unavailableErr.Reason, "cannot be set up: ")
+		assert.Contains(t, unavailableErr.Reason, "sets no region")
+		assert.ErrorContains(t, unbuilt.CompleteWorkRequests(ctx, nil, nil, false), "sets no region")
+		assert.NoError(t, store.CheckAvailable(2))
+
+		require.NoError(t, store.UpdateConfig(ctx, set, DefaultStateRoot))
+		retried, _ := store.Get(4)
+		assert.NotSame(t, unbuilt, retried, "a target that could not be built is built again, even unchanged")
+
+		fixed := s3Config(4, "d")
+		require.NoError(t, store.UpdateConfig(ctx, []*flex.RemoteStorageTarget{s3Config(2, "b-changed"), s3Config(3, "c"), fixed}, DefaultStateRoot))
+		assert.Empty(t, store.Unbuilt())
+		assert.NoError(t, store.CheckAvailable(4))
+	})
+
+	t.Run("a target marked unavailable is reported with its message", func(t *testing.T) {
+		marked := MarkUnavailable(s3Config(4, "d"), "maintenance")
+		require.NoError(t, store.UpdateConfig(ctx, []*flex.RemoteStorageTarget{s3Config(2, "b-changed"), s3Config(3, "c"), marked}, DefaultStateRoot))
+		var unavailableErr *UnavailableError
+		require.ErrorAs(t, store.CheckAvailable(4), &unavailableErr)
+		assert.Equal(t, "maintenance", unavailableErr.Reason)
+		assert.Equal(t, "remote target 4 is unavailable: maintenance", unavailableErr.Error())
+		assert.NoError(t, store.CheckAvailable(JobBuilderRstId), "the job builder is never unavailable")
+		assert.NoError(t, store.CheckAvailable(99), "an unknown ID is the caller's to handle")
+	})
+
 	t.Run("the state root cannot change", func(t *testing.T) {
 		assert.ErrorIs(t, store.UpdateConfig(ctx, store.All(), "other-root"), ErrConfigUpdateNotAllowed)
 	})
 }
 
-// New sets an empty Policies message when a config has none. The store must compare with the same
-// default, or a config without policies would be rebuilt on every push.
-func TestUpdateConfigWithoutPoliciesKeepsProvider(t *testing.T) {
-	ctx := context.Background()
+func TestClientStoreHolds(t *testing.T) {
 	store := NewClientStore(filesystem.NewMockFS())
-	config := s3Config(1, "a")
-	require.Nil(t, config.Policies)
+	set := []*flex.RemoteStorageTarget{s3Config(1, "a")}
 
-	require.NoError(t, store.UpdateConfig(ctx, []*flex.RemoteStorageTarget{config}, DefaultStateRoot))
-	before, _ := store.Get(1)
-	require.NoError(t, store.UpdateConfig(ctx, []*flex.RemoteStorageTarget{s3Config(1, "a")}, DefaultStateRoot))
-	after, _ := store.Get(1)
-	assert.Same(t, before, after)
-	assert.Nil(t, config.Policies, "the caller's config must not be modified")
+	assert.False(t, store.Holds(set, DefaultStateRoot), "a store that was never configured holds nothing")
+	require.NoError(t, store.UpdateConfig(context.Background(), set, DefaultStateRoot))
+	assert.True(t, store.Holds(set, DefaultStateRoot), "the set it was given, compared normalized")
+	assert.False(t, store.Holds([]*flex.RemoteStorageTarget{s3Config(1, "b")}, DefaultStateRoot), "a changed target")
+	assert.False(t, store.Holds(nil, DefaultStateRoot), "a removed target")
+	assert.False(t, store.Holds(set, "other-root"), "another state root")
 }
 
 func TestValidateTarget(t *testing.T) {
@@ -129,6 +169,5 @@ func TestValidateTarget(t *testing.T) {
 	config := named(s3Config(1, "a"))
 	assert.NoError(t, ValidateTarget(ctx, config, mp, DefaultStateRoot))
 	assert.Nil(t, config.Policies, "the caller's config must not be modified")
-	assert.ErrorContains(t, ValidateTarget(ctx, named(&flex.RemoteStorageTarget{Id: 1}), mp, DefaultStateRoot), "cannot be configured")
 	assert.ErrorContains(t, ValidateTarget(ctx, named(s3Config(JobBuilderRstId, "a")), mp, DefaultStateRoot), "reserved for the job builder")
 }

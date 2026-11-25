@@ -222,11 +222,11 @@ func TestValidateBackendRoles(t *testing.T) {
 			require.ErrorContains(t, ValidateBackend(newBackend(s3)), "backend must set", "a backend needs every setting to reach its store")
 		}
 		err := ValidateBackend(newBackend(&flex.RemoteStorageTarget_S3{}))
-		require.ErrorContains(t, err, "must set endpoint-url, access-key, secret-key", "the error names every missing setting at once")
+		require.ErrorContains(t, err, "must set endpoint-url, region, access-key, secret-key", "the error names every missing setting at once")
 
 		noRegion := s3Connection()
 		noRegion.SetRegion("")
-		require.NoError(t, ValidateBackend(newBackend(noRegion)), "a backend without a region uses its type's default")
+		require.ErrorContains(t, ValidateBackend(newBackend(noRegion)), "backend must set region", "every request is signed for the region, and no type has a default")
 
 		withBucket := s3Connection()
 		withBucket.SetBucket("b")

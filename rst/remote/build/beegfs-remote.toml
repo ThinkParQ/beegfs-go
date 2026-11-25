@@ -3,17 +3,9 @@
 #
 # Upgrading: stop Remote, upgrade every Sync node and Watch, then upgrade and start Remote.
 # Remote refuses Sync nodes too old to take target changes while running. A newer Sync node must
-# not run under an older Remote either: it would sign requests for a target without a region with
-# us-east-1 (see Section 1.3). When connection authentication is on, older versions also cannot
-# reach newer ones in either direction (see mount-point in Section 3).
-#
-# Before the upgraded Remote first starts, check every [[remote-storage-target]] in this file:
-#   - It must set endpoint-url, access-key, secret-key and bucket. Remote checks every target at
-#     that start. If one fails, Remote logs the target and the missing settings, imports nothing
-#     and exits. It reports only the first failing target, so check them all beforehand.
-#   - Without region it uses us-east-1, not the region in the host's environment. Set region if
-#     the store is in another one.
-# Section 1.3 explains both.
+# not run under an older Remote either. When connection authentication is on, older versions also
+# cannot reach newer ones in either direction (see mount-point in Section 3). Before the first
+# start, check every [[remote-storage-target]] in this file (see Section 1.3).
 
 
 # --- [Table of Contents] ---
@@ -97,22 +89,16 @@ state-root = ".beegfs-rst"
 # defined here are only imported the first time Remote starts with an empty job.rst-db. After that
 # this section is ignored, and Remote logs a warning while it is still present.
 #
-# Upgrading to a version with job.rst-db: every S3 target must set endpoint-url. Earlier versions
-# accepted an empty endpoint-url. The S3 library then chose the endpoint on each node on its own,
-# from that node's environment variables or shared config file, or from the region. So Remote and
-# every sync node had to be set up to agree by hand. A target without endpoint-url now stops Remote
-# at the first start, with an error that names the target, and nothing is imported. Set endpoint-url
-# to the endpoint the target used, then restart.
+# Upgrading to a version with job.rst-db: at its first start, Remote imports every target in this
+# file and verifies it. It checks the target, then contacts its store. A target that fails is still
+# imported, but marked unavailable with the reason, and takes no work. Fix it with 'beegfs remote
+# target modify <id>', then run 'beegfs remote target set-state <id> available', which verifies it
+# again.
 #
-# The same holds for access-key and secret-key. A target in this file has no backend, so it sets its
-# whole connection to the store itself, and the S3 library cannot sign a request without keys. Set
-# the values the target used, then restart.
-#
-# A target without region is imported, and uses us-east-1. Earlier versions took a missing region
-# from each node's environment, such as AWS_REGION. Remote does not read the environment, so it
-# cannot warn about this. If a target relied on the environment for another region, set region to
-# that value before the first start. Otherwise its requests are signed for us-east-1, and a store
-# in another region refuses them.
+# Every S3 target must set endpoint-url, region, access-key and secret-key. Earlier versions let the
+# S3 library take a missing endpoint or region from each node's environment, so every node had to
+# be set up to agree by hand. Set the values the target used before the first start. A store that
+# ignores regions accepts any valid name, such as us-east-1.
 #
 # Rolling back to a version of Remote without job.rst-db: that version reads targets only from this
 # file. Before downgrading:
@@ -122,9 +108,8 @@ state-root = ".beegfs-rst"
 #   2. Remove any job.rst-db setting. Older versions refuse settings they do not know, and do not
 #      start.
 # A target missing from this file is unknown to the older version. Files and stubs that name it
-# cannot be pushed or pulled until the target is added back. After upgrading again, Remote uses
-# job.rst-db and ignores this file. Changes made here while rolled back are not imported unless
-# job.rst-db is removed first.
+# cannot be pushed or pulled until the target is added back. Changes made here while rolled back are
+# not imported after upgrading again, unless job.rst-db is removed first.
 
 # [[remote-storage-target]]
 # id = "1"
@@ -643,9 +628,9 @@ rate-limit-event-types = ["*"]
 # * Amazon Web Services: https://<BUCKET_NAME>.s3.<REGION>.amazonaws.com
 # * Oracle Cloud (OCI): https://<ENDPOINT>.compat.objectstorage.<REGION>.oraclecloud.com
 
-# s3.region: The region where the S3 bucket is located. It is optional. Without it, the target uses
-# us-east-1, and creating a bucket sends no location, so the store picks its own default. Valid
-# options depend on the particular S3 provider. For example:
+# s3.region: The region of the S3 bucket. It is required, because every request is signed for it.
+# A store that ignores regions accepts any valid name, such as us-east-1. Valid options depend on
+# the particular S3 provider. For example:
 #
 # * Minio: minio
 # * Amazon Web Services: us-east-1  

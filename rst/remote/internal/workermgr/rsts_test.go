@@ -99,8 +99,9 @@ func TestApplyRSTs(t *testing.T) {
 	assert.NotSame(t, before, reused, "the reused ID gets a new provider")
 	assert.Empty(t, mgr.DeletedRSTs())
 
-	// An invalid set changes nothing, including the retired providers.
-	_, err = mgr.ApplyRSTs(ctx, []*flex.RemoteStorageTarget{{Id: 3}}, map[uint32]rstdb.Deleted{1: {Config: mockRST(1)}, 2: {Config: mockRST(2)}})
+	// An invalid set, here two targets with one ID, changes nothing, including the retired
+	// providers. One target that cannot be built is not an invalid set (see ClientStore).
+	_, err = mgr.ApplyRSTs(ctx, []*flex.RemoteStorageTarget{mockRST(3), mockRST(3)}, map[uint32]rstdb.Deleted{1: {Config: mockRST(1)}, 2: {Config: mockRST(2)}})
 	require.Error(t, err)
 	_, d, ok = mgr.GetRST(2)
 	require.True(t, ok)

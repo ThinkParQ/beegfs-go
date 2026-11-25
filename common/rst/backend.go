@@ -21,11 +21,8 @@ import (
 //   - The effective configuration of a target is its definition with every value it leaves unset
 //     taken from its backend. Providers are built from it.
 //
-// What a backend holds is decided by its type, through the kind of each setting (see targettype.go
-// and CheckDefinitionSettings). A backend holds the connection to the store, and a target that
-// names it must not set a connection setting of its own. So a connection value is only ever
-// inherited, never overridden. A backend never holds a bucket. Shared settings and list entries are
-// defaults, and a target may override them.
+// What a backend holds is decided by the kind of each setting of its type (see the owner rules at
+// the top of targettype.go).
 //
 // Rules for what a configuration inherits. "Unset" is the zero value, because the generated proto3
 // fields cannot tell an unset value from a zero one:
@@ -34,6 +31,9 @@ import (
 //   - A keyed list is inherited per entry. Every entry whose key the configuration lacks is copied
 //     whole from the backend. An entry with the same key replaces the backend's entry whole: its
 //     fields are never merged with the backend's.
+//   - unavailable is inherited when the configuration has none. The inherited message starts with
+//     "backend <name>: ", so a target's state says where it came from. A target's own state wins,
+//     so an admin's note on one target is not hidden by a note on its backend.
 //   - id, name and backend are never inherited.
 //
 // So a configuration cannot clear a value its backend sets, or remove an entry its backend has.
@@ -51,6 +51,12 @@ func Overlay(base, over *flex.RemoteStorageTarget) (*flex.RemoteStorageTarget, e
 	}
 	result := proto.Clone(over).(*flex.RemoteStorageTarget)
 
+	if !result.HasUnavailable() && base.HasUnavailable() {
+		result.SetUnavailable(&flex.RSTUnavailable{
+			Message: fmt.Sprintf("backend %s: %s", base.GetName(), base.GetUnavailable().GetMessage()),
+			Since:   base.GetUnavailable().GetSince(),
+		})
+	}
 	if result.GetPolicies().GetFastStartMaxSize() == 0 && base.GetPolicies().GetFastStartMaxSize() != 0 {
 		if !result.HasPolicies() {
 			result.SetPolicies(&flex.RemoteStorageTarget_Policies{})
@@ -192,9 +198,8 @@ func listEntryKeys(list KeyedList, config *flex.RemoteStorageTarget) []string {
 //   - It names no backend. Backends have one level (see the top of this file).
 //   - It follows the owner rules of a backend (CheckDefinitionSettings): it sets every required
 //     connection setting, and no bucket. The error names every such setting at once.
-//   - Each list entry is complete, such as a storage class with a check-time. Nothing else would
-//     check a backend's entries until a target inherited them. Entries are inherited whole, so an
-//     incomplete entry in a backend would make every target that names it invalid.
+//   - Each list entry is complete, such as a storage class with a check-time (see
+//     KeyedList.ValidateEntries).
 //
 // It does not check that a value is well formed, such as the endpoint URL. A type may reach its
 // store over another protocol, and only contacting the store proves a value works. VerifyBackend
@@ -219,15 +224,44 @@ func ValidateBackend(backend *flex.RemoteStorageTarget) error {
 	return nil
 }
 
-// VerifyBackend checks that backend reaches its store, and that the store accepts its credentials.
-// Unlike every other function here, it contacts the store, through the type's VerifyBackend. It
-// runs ValidateBackend first, so the type's VerifyBackend only ever sees a valid backend. note is
-// a detail about a check that passed, or "".
+// BackendUnavailable reports whether backend may not take work, and why. The CLI calls it to show a
+// backend's state. The rules:
+//   - A backend that fails ValidateBackend is unavailable, with the error as its reason. That wins
+//     over an admin's note, because the backend cannot be used either way. Remote reaches the same
+//     answer, because CheckStoredTarget runs ValidateBackend on the backend of every target.
+//   - Otherwise its own unavailable field decides.
+//
+// It reads only the definition and contacts nothing. A backend's environment, such as its CA
+// bundle, is not checked here. Such a failure shows on each target that names the backend, when its
+// provider fails to build.
+func BackendUnavailable(backend *flex.RemoteStorageTarget) (reason string, unavailable bool) {
+	if err := ValidateBackend(backend); err != nil {
+		return SetUpReason(err), true
+	}
+	if backend.HasUnavailable() {
+		return backend.GetUnavailable().GetMessage(), true
+	}
+	return "", false
+}
+
+// VerifyBackend runs ValidateBackend, then ContactBackend. So the type's VerifyBackend only ever
+// sees a valid backend.
 func VerifyBackend(ctx context.Context, backend *flex.RemoteStorageTarget) (note string, err error) {
 	if err := ValidateBackend(backend); err != nil {
 		return "", err
 	}
-	t, _ := TargetTypeOf(backend)
+	return ContactBackend(ctx, backend)
+}
+
+// ContactBackend checks that backend reaches its store, and that the store accepts its
+// credentials, through the type's VerifyBackend. It is the one function in this file that contacts
+// the store. It runs no other check, so a caller that has not run ValidateBackend calls
+// VerifyBackend instead. note is a detail about a check that passed, or "".
+func ContactBackend(ctx context.Context, backend *flex.RemoteStorageTarget) (note string, err error) {
+	t, ok := TargetTypeOf(backend)
+	if !ok {
+		return "", fmt.Errorf("%s configurations cannot be backends", TypeName(backend))
+	}
 	return t.VerifyBackend(ctx, backend)
 }
 

@@ -115,10 +115,9 @@ func (n *BeeSyncNode) connect(ctx context.Context, config *flex.UpdateConfigRequ
 		return err
 	}
 
-	// The node received the config but rejected it. This usually needs an operator to fix the
-	// configuration, but the caller still retries with backoff in case the node recovers.
-	if configureResp.GetResult() != flex.UpdateConfigResponse_SUCCESS {
-		return fmt.Errorf("%w: %s: %s", ErrConfigRejected, configureResp.GetResult(), configureResp.GetMessage())
+	// A rejected config fails the attempt, and the caller retries with backoff.
+	if _, err := acceptedConfig(configureResp); err != nil {
+		return err
 	}
 
 	updateWRResp, err := n.client.BulkUpdateWork(ctx, bulkUpdate)
@@ -136,9 +135,9 @@ func (n *BeeSyncNode) connect(ctx context.Context, config *flex.UpdateConfigRequ
 	return nil
 }
 
-func (n *BeeSyncNode) UpdateConfig(request *flex.UpdateConfigRequest) error {
+func (n *BeeSyncNode) UpdateConfig(request *flex.UpdateConfigRequest) (string, error) {
 	if _, ok := n.beginRPC(); !ok {
-		return ErrNodeNotConnected
+		return "", ErrNodeNotConnected
 	}
 	defer n.rpcWG.Done()
 
@@ -153,16 +152,32 @@ func (n *BeeSyncNode) UpdateConfig(request *flex.UpdateConfigRequest) error {
 	ctx, cancel := context.WithTimeout(n.rpcCtx, connectTimeout)
 	defer cancel()
 	resp, err := n.client.UpdateConfig(ctx, request)
-	if err == nil && resp.GetResult() != flex.UpdateConfigResponse_SUCCESS {
-		err = fmt.Errorf("%w: %s: %s", ErrConfigRejected, resp.GetResult(), resp.GetMessage())
+	var note string
+	if err == nil {
+		note, err = acceptedConfig(resp)
 	}
 	if err != nil {
-		// The node may now hold a configuration Remote no longer serves. Placing it offline
-		// stops new work from reaching it, and the reconnect sends the current configuration.
+		// Place the node offline (see Worker.UpdateConfig).
 		n.reportError(err)
-		return err
+		return "", err
 	}
-	return nil
+	return note, nil
+}
+
+// acceptedConfig reads a node's answer to a configuration push. It returns:
+//   - "" for SUCCESS: the node applied every target.
+//   - The node's message for PARTIAL: the node applied the configuration, but could not set up the
+//     targets the message lists. The node fails work on those and runs the rest. Remote treats it
+//     as applied, and shows the message to the admin.
+//   - An error wrapping ErrConfigRejected for any other answer: the node kept what it held.
+func acceptedConfig(resp *flex.UpdateConfigResponse) (note string, err error) {
+	switch resp.GetResult() {
+	case flex.UpdateConfigResponse_SUCCESS:
+		return "", nil
+	case flex.UpdateConfigResponse_PARTIAL:
+		return resp.GetMessage(), nil
+	}
+	return "", fmt.Errorf("%w: %s: %s", ErrConfigRejected, resp.GetResult(), resp.GetMessage())
 }
 
 // VerifyBackend sends backend to the node, which contacts the backend's store. The deadline comes

@@ -74,12 +74,35 @@ func newShownBackend(targets rst.Targets, name string) (shownTarget, error) {
 	}, nil
 }
 
-// title returns how a heading names the target, such as "Remote target 1 (archive)".
-func (s shownTarget) title() string {
+// noun returns "target" or "backend", as the command names under "beegfs remote" spell it.
+func (s shownTarget) noun() string {
 	if s.isBackend {
-		return fmt.Sprintf("Remote backend %s", s.effective.GetName())
+		return "backend"
 	}
-	return fmt.Sprintf("Remote target %d (%s)", s.effective.GetId(), s.effective.GetName())
+	return "target"
+}
+
+// ref returns what a command takes as the argument that names shown: a target's ID, or a backend's
+// name.
+func (s shownTarget) ref() string {
+	if s.isBackend {
+		return s.effective.GetName()
+	}
+	return strconv.FormatUint(uint64(s.effective.GetId()), 10)
+}
+
+// label returns how a sentence names shown, such as "remote target 1 (archive)" or "remote backend
+// site".
+func (s shownTarget) label() string {
+	if s.isBackend {
+		return "remote backend " + s.ref()
+	}
+	return fmt.Sprintf("remote target %s (%s)", s.ref(), s.effective.GetName())
+}
+
+// title returns how a heading names shown: its label, capitalized.
+func (s shownTarget) title() string {
+	return "R" + s.label()[1:]
 }
 
 // from returns " (from <backend>)" when key is inherited, and "" otherwise.
@@ -137,7 +160,7 @@ func policiesView(policies *flex.RemoteStorageTarget_Policies) map[string]any {
 }
 
 // settingValue returns the value of setting s that target uses, masking a secret unless showSecrets
-// is set. A setting target leaves unset shows its default, such as the S3 region (see
+// is set. A setting target leaves unset shows its default, when the type declares one (see
 // Setting.Effective). target is an effective configuration, so a value its backend provides shows
 // too.
 func settingValue(s cRst.Setting, target *flex.RemoteStorageTarget, showSecrets bool) string {
@@ -174,7 +197,7 @@ func listView(list cRst.KeyedList, target *flex.RemoteStorageTarget) []map[strin
 	return view
 }
 
-// targetView returns shown for JSON output: name, type and policies, then every effective setting
+// targetView returns shown for JSON output: name, type, policies and state, then every effective setting
 // and keyed list its type declares. A target also has its id, its backend, and the sorted keys of
 // what it inherits from that backend. A backend has the IDs of the targets that name it instead,
 // and leaves out the bucket setting. A secret is masked unless showSecrets is set.
@@ -182,9 +205,11 @@ func listView(list cRst.KeyedList, target *flex.RemoteStorageTarget) []map[strin
 func targetView(shown shownTarget, showSecrets bool) map[string]any {
 	target := shown.effective
 	view := map[string]any{
-		"name":     target.GetName(),
-		"type":     cRst.TypeName(target),
-		"policies": policiesView(target.GetPolicies()),
+		"name":        target.GetName(),
+		"type":        cRst.TypeName(target),
+		"policies":    policiesView(target.GetPolicies()),
+		"state":       shown.stateText(),
+		"unavailable": shown.stateView(),
 	}
 	if shown.isBackend {
 		view["targets"] = shown.usedBy
@@ -220,6 +245,7 @@ func printTargetDetail(shown shownTarget, showSecrets bool) {
 	fmt.Println(shown.title())
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(w, "  type:\t%s\n", cRst.TypeName(target))
+	fmt.Fprintf(w, "  state:\t%s\n", shown.stateDetail())
 	if shown.isBackend {
 		fmt.Fprintf(w, "  targets:\t%s\n", shown.usedByText())
 	} else {
@@ -294,17 +320,22 @@ func applyError(apply *beeremote.ApplyResult) error {
 }
 
 // printApplyResult prints how a change reached each sync node. It prints a table of the nodes only
-// when some did not apply the change. It returns applyError.
+// when some did not apply the change, or applied it with a message. A node gives a message when it
+// applied the change but cannot set up some targets. It returns applyError.
 func printApplyResult(apply *beeremote.ApplyResult) error {
 	nodes := apply.GetNodes()
 	applied := 0
+	noted := 0
 	for _, n := range nodes {
 		if n.GetOutcome() == beeremote.ApplyResult_APPLIED {
 			applied++
 		}
+		if n.GetMessage() != "" {
+			noted++
+		}
 	}
 	fmt.Printf("Applied on %d of %d sync nodes.\n", applied, len(nodes))
-	if applied < len(nodes) {
+	if applied < len(nodes) || noted > 0 {
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(w, "  NODE\tOUTCOME\tMESSAGE")
 		for _, n := range nodes {
@@ -327,15 +358,16 @@ func bucketResultView(bucket *beeremote.BucketResult) map[string]any {
 	}
 }
 
-// printBucketResult prints one line that says what a target change did to the target's bucket. It
-// prints nothing when the change did nothing to a bucket.
-func printBucketResult(bucket *beeremote.BucketResult) {
+// bucketResultLine returns one line that says what a target change did to the target's bucket. It
+// returns "" when the change did nothing to a bucket.
+func bucketResultLine(bucket *beeremote.BucketResult) string {
 	switch bucket.GetAction() {
 	case beeremote.BucketResult_CREATED:
-		fmt.Printf("Created bucket %s.\n", bucket.GetName())
+		return fmt.Sprintf("Created bucket %s.", bucket.GetName())
 	case beeremote.BucketResult_ADOPTED:
-		fmt.Printf("Adopted existing bucket %s.\n", bucket.GetName())
+		return fmt.Sprintf("Adopted existing bucket %s.", bucket.GetName())
 	}
+	return ""
 }
 
 // adoptResult returns the JSON output of an adopt of every unused bucket: the targets created, or

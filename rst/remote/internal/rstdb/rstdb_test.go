@@ -1,9 +1,7 @@
 package rstdb
 
 import (
-	"bytes"
 	"context"
-	"encoding/gob"
 	"errors"
 	"math"
 	"testing"
@@ -149,13 +147,10 @@ func TestInvalidSetIsRefused(t *testing.T) {
 	assert.True(t, set.IsEmpty())
 }
 
-// validTarget is the check Remote passes to LoadOrImport: the one it runs on every target it stores.
-// validTarget checks an imported target as beegfs-remote's validateImport does.
-func validTarget(effective *flex.RemoteStorageTarget) error {
-	if err := rst.CheckTargetDefinition(effective, false); err != nil {
-		return err
-	}
-	return rst.ValidateTarget(context.Background(), effective, filesystem.NewMockFS(), rst.DefaultStateRoot)
+// validTarget stands in for the verify Remote passes to LoadOrImport (rst.VerifyTarget). It runs
+// the checks of that verify, and contacts no store.
+func validTarget(target *flex.RemoteStorageTarget) error {
+	return rst.CheckStoredTarget(context.Background(), target, nil, target, filesystem.NewMockFS(), rst.DefaultStateRoot)
 }
 
 func TestLoadOrImport(t *testing.T) {
@@ -200,56 +195,57 @@ func TestLoadOrImportRefusesAnInvalidFile(t *testing.T) {
 	assert.True(t, set.IsEmpty())
 }
 
-// TestLoadOrImportChecksEveryTarget checks that a TOML target meets the rules of a CLI-created
-// one, and that a file that fails them stores nothing. Storing first would keep the invalid set in
-// the database, and Remote would fail on every start, with the fixed file ignored.
-func TestLoadOrImportChecksEveryTarget(t *testing.T) {
+// TestLoadOrImportMarksTargetsThatFailVerify checks that a TOML target that fails its verify is
+// still imported, marked unavailable with the reason, so one bad target never stops Remote. The
+// other targets are imported as they are.
+func TestLoadOrImportMarksTargetsThatFailVerify(t *testing.T) {
 	noBucket := s3Target(2, "")
 	badName := s3Target(3, "c")
 	badName.SetName("two\nlines")
 	withBackend := s3Target(4, "d")
 	withBackend.SetBackend("site")
 	badClass := s3Target(5, "e")
-	// Earlier versions accepted an S3 target with no endpoint-url. The S3 library then took the
-	// endpoint from each node's environment or derived it from the region. Every node had to agree
-	// on that by hand, so the endpoint is required now, and such a file stops the upgrade.
-	regionOnly := s3Target(6, "f")
-	regionOnly.GetS3().SetEndpointUrl("")
-	// Earlier versions also accepted an S3 target without keys. The S3 library cannot sign a
-	// request without them, so such a target never worked, and it stops the upgrade too. A target
-	// without a region is valid, because the S3 type has a default region.
-	noKeys := s3Target(7, "g")
-	noKeys.GetS3().SetRegion("")
-	noKeys.GetS3().SetAccessKey("")
 	badClass.GetS3().SetStorageClass([]*flex.RemoteStorageTarget_S3_StorageClass{{Name: "GLACIER", Archival: &flex.RemoteStorageTarget_S3_StorageClass_Archival{RetrievalTier: "Bulk"}}})
+	noEndpoint := s3Target(6, "f")
+	noEndpoint.GetS3().SetEndpointUrl("")
+	noKeys := s3Target(7, "g")
+	noKeys.GetS3().SetAccessKey("")
+	noRegion := s3Target(8, "h")
+	noRegion.GetS3().SetRegion("")
 
 	for name, tc := range map[string]struct {
 		target *flex.RemoteStorageTarget
 		want   string
 	}{
-		"a required setting is missing":       {noBucket, "it must set bucket"},
-		"the endpoint is left to the library": {regionOnly, "it must set endpoint-url"},
-		"the keys are missing":                {noKeys, "it must set access-key"},
-		"the name holds a control character":  {badName, "invalid remote storage target name"},
-		"a backend is named":                  {withBackend, `backend "site" does not exist`},
-		"the provider refuses an entry":       {badClass, "must specify check-time"},
+		"a required setting is missing":      {noBucket, "it must set bucket"},
+		"the endpoint is missing":            {noEndpoint, "it must set endpoint-url"},
+		"the keys are missing":               {noKeys, "it must set access-key"},
+		"the region is missing":              {noRegion, "it must set region"},
+		"the name holds a control character": {badName, "invalid remote storage target name"},
+		"a backend is named":                 {withBackend, `it names backend "site"`},
+		"the provider refuses an entry":      {badClass, "must specify check-time"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store, closeDB, err := Open(t.TempDir(), zap.NewNop())
 			require.NoError(t, err)
 			defer closeDB()
 
-			_, err = store.LoadOrImport([]*flex.RemoteStorageTarget{s3Target(1, "a"), tc.target}, validTarget, zap.NewNop())
-			require.ErrorContains(t, err, tc.want)
-			require.ErrorContains(t, err, "no target was imported")
-			set, err := store.Load()
-			require.NoError(t, err)
-			assert.True(t, set.IsEmpty(), "an invalid file stores nothing, not even its valid targets")
+			set, err := store.LoadOrImport([]*flex.RemoteStorageTarget{s3Target(1, "a"), tc.target}, validTarget, zap.NewNop())
+			require.NoError(t, err, "one bad target never stops the import")
+			require.Len(t, set.Live, 2)
+			assert.False(t, set.Live[1].HasUnavailable(), "a target that passes is imported as it is")
+			marked := set.Live[tc.target.GetId()].GetUnavailable()
+			require.NotNil(t, marked)
+			assert.Contains(t, marked.GetMessage(), notVerifiedAtImport)
+			assert.Contains(t, marked.GetMessage(), tc.want)
+			assert.True(t, marked.HasSince())
 
-			// The admin fixes the file and restarts: the import runs again.
-			set, err = store.LoadOrImport([]*flex.RemoteStorageTarget{s3Target(1, "a")}, validTarget, zap.NewNop())
+			// The mark is stored, and a later start verifies nothing again.
+			calls := 0
+			set, err = store.LoadOrImport([]*flex.RemoteStorageTarget{s3Target(1, "a")}, func(*flex.RemoteStorageTarget) error { calls++; return nil }, zap.NewNop())
 			require.NoError(t, err)
-			assert.Len(t, set.Live, 1)
+			assert.Zero(t, calls)
+			assert.True(t, set.Live[tc.target.GetId()].HasUnavailable())
 		})
 	}
 }
@@ -306,11 +302,6 @@ func TestBackendsRoundTripAndResolve(t *testing.T) {
 
 	assert.Equal(t, []uint32{1}, set.TargetsUsing("site"))
 	assert.Empty(t, set.TargetsUsing("unused"))
-
-	live, err := set.EffectiveLive()
-	require.NoError(t, err)
-	require.Len(t, live, 2)
-	assert.Equal(t, uint32(1), live[0].GetId(), "sorted by ID")
 }
 
 func TestInvalidBackendsAreRefused(t *testing.T) {
@@ -354,25 +345,4 @@ func TestInvalidBackendsAreRefused(t *testing.T) {
 	set, err := store.Load()
 	require.NoError(t, err)
 	assert.True(t, set.IsEmpty())
-}
-
-// TestDecodeSetWithoutBackends checks that an entry written before backends existed still decodes.
-// gob leaves a field the encoded value lacks at its zero value.
-func TestDecodeSetWithoutBackends(t *testing.T) {
-	type storedSetBeforeBackends struct {
-		Live    map[uint32][]byte
-		Deleted map[uint32]storedDeleted
-	}
-	b, err := proto.Marshal(s3Target(1, "a"))
-	require.NoError(t, err)
-	var buf bytes.Buffer
-	require.NoError(t, gob.NewEncoder(&buf).Encode(storedSetBeforeBackends{Live: map[uint32][]byte{1: b}}))
-
-	var stored storedSet
-	require.NoError(t, gob.NewDecoder(&buf).Decode(&stored))
-	set, err := decode(stored)
-	require.NoError(t, err)
-	assert.Len(t, set.Live, 1)
-	assert.NotNil(t, set.Backends, "decode makes the map, so a change can add a backend")
-	assert.Empty(t, set.Backends)
 }

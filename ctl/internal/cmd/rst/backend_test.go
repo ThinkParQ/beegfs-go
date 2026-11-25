@@ -18,16 +18,16 @@ func TestBackendFlagsLeaveOutWhatABackendCannotSet(t *testing.T) {
 	assert.NotNil(t, create.Flags().Lookup("region"))
 	assert.NotNil(t, create.Flags().Lookup("partition-id"), "an optional connection setting")
 	assert.NotNil(t, create.Flags().Lookup("storage-class"))
-	assert.NotNil(t, create.Flags().Lookup("verify"))
-	assert.Nil(t, create.Flags().Lookup("timeout"), "--verify checks from Remote only, with Remote's timeout")
-	assert.Contains(t, create.Long, "must set endpoint-url, access-key, secret-key. It may set partition-id, region. It cannot set bucket.")
+	assert.NotNil(t, create.Flags().Lookup("allow-unavailable"))
+	assert.Nil(t, create.Flags().Lookup("timeout"), "Remote verifies a change with its own timeout")
+	assert.Contains(t, create.Long, "must set endpoint-url, region, access-key, secret-key. It may set partition-id. It cannot set bucket.")
 	assert.Contains(t, create.Example, "--secret-key-file=")
 	assert.Contains(t, create.Example, "beegfs remote target create s3 --name=archive --backend=site --bucket=<bucket>")
 
 	modify := newBackendModifyCmd()
 	assert.Nil(t, modify.Flags().Lookup("bucket"))
 	assert.NotNil(t, modify.Flags().Lookup("bulk-operation"), "xtreemstore backends may set bulk operations")
-	assert.NotNil(t, modify.Flags().Lookup("verify"))
+	assert.NotNil(t, modify.Flags().Lookup("allow-unavailable"))
 
 	// The settings a backend must set are required on create. A secret may come from its file.
 	require.NoError(t, create.ParseFlags([]string{"--name=site", "--endpoint-url=https://s3", "--region=r", "--access-key=k"}))
@@ -38,6 +38,6 @@ func TestBackendFlagsLeaveOutWhatABackendCannotSet(t *testing.T) {
 }
 
 func TestBackendRolesHelp(t *testing.T) {
-	assert.Equal(t, "  s3: must set endpoint-url, access-key, secret-key. It may set partition-id, region. It cannot set bucket.\n  xtreemstore: must set endpoint-url, access-key, secret-key. It may set partition-id, region. It cannot set bucket.\n",
+	assert.Equal(t, "  s3: must set endpoint-url, region, access-key, secret-key. It may set partition-id. It cannot set bucket.\n  xtreemstore: must set endpoint-url, region, access-key, secret-key. It may set partition-id. It cannot set bucket.\n",
 		backendRolesHelp(cRst.TargetTypes()))
 }

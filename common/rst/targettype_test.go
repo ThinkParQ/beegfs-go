@@ -155,6 +155,9 @@ func TestIdentityChanged(t *testing.T) {
 	s3, _ := TargetTypeByName("s3")
 	xtreemstore, _ := TargetTypeByName("xtreemstore")
 	assert.True(t, IdentityChanged(s3.NewConfig(), xtreemstore.NewConfig()), "a change of type moves the objects")
+	east := &flex.RemoteStorageTarget{Type: &flex.RemoteStorageTarget_S3_{S3: &flex.RemoteStorageTarget_S3{Region: "us-east-1"}}}
+	west := &flex.RemoteStorageTarget{Type: &flex.RemoteStorageTarget_S3_{S3: &flex.RemoteStorageTarget_S3{Region: "eu-1"}}}
+	assert.True(t, IdentityChanged(east, west), "a bucket of another region is another bucket")
 
 	mock := &flex.RemoteStorageTarget{Type: &flex.RemoteStorageTarget_Mock{Mock: "test"}}
 	assert.False(t, IdentityChanged(mock, mock))
@@ -238,7 +241,7 @@ func TestCheckKinds(t *testing.T) {
 }
 
 // TestCheckDefinitionSettings covers each rule of CheckDefinitionSettings on the S3 type, whose
-// connection is endpoint-url, access-key and secret-key (required) and partition-id and region
+// connection is endpoint-url, region, access-key and secret-key (required) and partition-id
 // (optional).
 func TestCheckDefinitionSettings(t *testing.T) {
 	s3, ok := TargetTypeByName("s3")
@@ -253,10 +256,10 @@ func TestCheckDefinitionSettings(t *testing.T) {
 	given := func(keys ...string) func(Setting) bool {
 		return func(s Setting) bool { return slices.Contains(keys, s.Key) }
 	}
-	connection := []string{"endpoint-url", "access-key", "secret-key"}
+	connection := []string{"endpoint-url", "region", "access-key", "secret-key"}
 	// withBucket lists the required settings of a standalone target, in declaration order.
-	withBucket := []string{"endpoint-url", "bucket", "access-key", "secret-key"}
-	everything := append(slices.Clone(connection), "partition-id", "region", "bucket")
+	withBucket := []string{"endpoint-url", "region", "bucket", "access-key", "secret-key"}
+	everything := append(slices.Clone(connection), "partition-id", "bucket")
 
 	// Target rows go through TargetRole, so the test also covers how a target's backend and
 	// adopt pick its row.
@@ -303,29 +306,6 @@ func TestBucketChanged(t *testing.T) {
 	b.GetS3().SetBucket("b")
 	assert.True(t, BucketChanged(s3, a, b))
 	assert.False(t, BucketChanged(settingsOnlyType{}, a, b), "a type without a bucket never changes one")
-}
-
-// TestRegionDefault covers the region setting of each S3 type when a target leaves it unset.
-func TestRegionDefault(t *testing.T) {
-	for name, want := range map[string]string{"s3": s3DefaultRegion, "xtreemstore": xtreemstoreDefaultRegion} {
-		typ, ok := TargetTypeByName(name)
-		require.True(t, ok)
-		i := slices.IndexFunc(typ.Settings(), func(s Setting) bool { return s.Key == "region" })
-		require.GreaterOrEqual(t, i, 0)
-		region := typ.Settings()[i]
-		assert.Equal(t, OptionalConnectionSetting, region.Kind, "%s: a target may leave the region unset", name)
-		assert.Equal(t, want, region.Default, name)
-
-		unset := typ.NewConfig()
-		assert.Equal(t, "", region.Get(unset), "%s: Get reports only what is set, so the target still inherits", name)
-		assert.Equal(t, want, region.Effective(unset), name)
-
-		explicit, other := typ.NewConfig(), typ.NewConfig()
-		require.NoError(t, region.Set(explicit, want))
-		require.NoError(t, region.Set(other, "eu-1"))
-		assert.False(t, IdentityChanged(unset, explicit), "%s: an unset region and the default name the same place", name)
-		assert.True(t, IdentityChanged(unset, other), name)
-	}
 }
 
 func TestGenerateTargetName(t *testing.T) {

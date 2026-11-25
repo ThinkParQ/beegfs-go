@@ -2,7 +2,6 @@ package rst
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strconv"
 	"testing"
@@ -22,10 +21,6 @@ import (
 // are small, so every loop in s3bucket.go runs more than once.
 type fakeS3Store struct {
 	buckets map[string]*fakeBucket
-	// noVersions makes ListObjectVersions answer NotImplemented, as some stores do.
-	noVersions bool
-	// refuse holds keys DeleteObjects reports as failed, as a store does for a locked object.
-	refuse map[string]bool
 	// created records the LocationConstraint of each CreateBucket, "" for none.
 	created map[string]string
 	// legacyCreate makes CreateBucket of an existing bucket succeed, as AWS does in us-east-1.
@@ -42,15 +37,12 @@ type fakeBucket struct {
 	created    time.Time
 	versioning types.BucketVersioningStatus
 	tags       map[string]string
-	objects    []types.ObjectIdentifier
-	markers    []types.ObjectIdentifier
-	uploads    []types.MultipartUpload
+	// objects is how many objects the bucket holds. DeleteBucket refuses a bucket that holds any.
+	objects int
 }
 
-const fakePage = 400
-
 func newFakeS3Store() *fakeS3Store {
-	return &fakeS3Store{buckets: map[string]*fakeBucket{}, refuse: map[string]bool{}, forbidden: map[string]bool{}, created: map[string]string{}, taggingErr: map[string]string{}}
+	return &fakeS3Store{buckets: map[string]*fakeBucket{}, forbidden: map[string]bool{}, created: map[string]string{}, taggingErr: map[string]string{}}
 }
 
 func apiError(code string) error { return &smithy.GenericAPIError{Code: code, Message: code} }
@@ -121,7 +113,7 @@ func (f *fakeS3Store) DeleteBucket(_ context.Context, in *s3.DeleteBucketInput, 
 	if err != nil {
 		return nil, err
 	}
-	if len(b.objects) > 0 || len(b.markers) > 0 {
+	if b.objects > 0 {
 		return nil, apiError("BucketNotEmpty")
 	}
 	delete(f.buckets, aws.ToString(in.Bucket))
@@ -179,106 +171,10 @@ func (f *fakeS3Store) DeleteBucketTagging(_ context.Context, in *s3.DeleteBucket
 	return &s3.DeleteBucketTaggingOutput{}, nil
 }
 
-func (f *fakeS3Store) ListObjectVersions(_ context.Context, in *s3.ListObjectVersionsInput, _ ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error) {
-	if f.noVersions {
-		return nil, apiError("NotImplemented")
-	}
-	b, err := f.bucket(in.Bucket)
-	if err != nil {
-		return nil, err
-	}
-	all := slices.Concat(b.objects, b.markers)
-	start, end, more := page(in.KeyMarker, len(all), min(aws.ToInt32(in.MaxKeys), fakePage))
-	out := &s3.ListObjectVersionsOutput{IsTruncated: aws.Bool(more)}
-	for i, id := range all[start:end] {
-		if start+i < len(b.objects) {
-			out.Versions = append(out.Versions, types.ObjectVersion{Key: id.Key, VersionId: id.VersionId})
-		} else {
-			out.DeleteMarkers = append(out.DeleteMarkers, types.DeleteMarkerEntry{Key: id.Key, VersionId: id.VersionId})
-		}
-	}
-	if more {
-		// A real store continues after the last key it returned. The fake continues at an index,
-		// which works while DeleteObjects runs between pages only because refused objects stay.
-		out.NextKeyMarker = aws.String(strconv.Itoa(f.remainingBefore(b, end)))
-	}
-	return out, nil
-}
-
-// remainingBefore returns how many of the first end listed entries are still in b. Deleting a
-// page shifts the rest down, so the next page starts there.
-func (f *fakeS3Store) remainingBefore(b *fakeBucket, end int) int {
-	kept := 0
-	for _, id := range slices.Concat(b.objects, b.markers)[:min(end, len(b.objects)+len(b.markers))] {
-		if f.refuse[aws.ToString(id.Key)] {
-			kept++
-		}
-	}
-	return kept
-}
-
-func (f *fakeS3Store) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
-	b, err := f.bucket(in.Bucket)
-	if err != nil {
-		return nil, err
-	}
-	start, end, more := page(in.ContinuationToken, len(b.objects), min(aws.ToInt32(in.MaxKeys), fakePage))
-	out := &s3.ListObjectsV2Output{IsTruncated: aws.Bool(more)}
-	for _, id := range b.objects[start:end] {
-		out.Contents = append(out.Contents, types.Object{Key: id.Key})
-	}
-	if more {
-		out.NextContinuationToken = aws.String(strconv.Itoa(f.remainingBefore(b, end)))
-	}
-	return out, nil
-}
-
-func (f *fakeS3Store) DeleteObjects(_ context.Context, in *s3.DeleteObjectsInput, _ ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) {
-	b, err := f.bucket(in.Bucket)
-	if err != nil {
-		return nil, err
-	}
-	if len(in.Delete.Objects) > s3DeleteBatch {
-		return nil, apiError("MalformedXML")
-	}
-	out := &s3.DeleteObjectsOutput{}
-	for _, id := range in.Delete.Objects {
-		if f.refuse[aws.ToString(id.Key)] {
-			out.Errors = append(out.Errors, types.Error{Key: id.Key, Code: aws.String("AccessDenied"), Message: aws.String("locked")})
-			continue
-		}
-		// A delete without a version ID deletes the object by key, as on an unversioned store.
-		match := func(o types.ObjectIdentifier) bool {
-			return aws.ToString(o.Key) == aws.ToString(id.Key) && (id.VersionId == nil || aws.ToString(o.VersionId) == aws.ToString(id.VersionId))
-		}
-		b.objects = slices.DeleteFunc(b.objects, match)
-		b.markers = slices.DeleteFunc(b.markers, match)
-	}
-	return out, nil
-}
-
-func (f *fakeS3Store) ListMultipartUploads(_ context.Context, in *s3.ListMultipartUploadsInput, _ ...func(*s3.Options)) (*s3.ListMultipartUploadsOutput, error) {
-	b, err := f.bucket(in.Bucket)
-	if err != nil {
-		return nil, err
-	}
-	max := int32(2)
-	if in.MaxUploads != nil {
-		max = min(*in.MaxUploads, max)
-	}
-	start, end, more := page(in.KeyMarker, len(b.uploads), max)
-	return &s3.ListMultipartUploadsOutput{Uploads: slices.Clone(b.uploads[start:end]), IsTruncated: aws.Bool(more), NextKeyMarker: aws.String(strconv.Itoa(end))}, nil
-}
-
-func (f *fakeS3Store) AbortMultipartUpload(_ context.Context, in *s3.AbortMultipartUploadInput, _ ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
-	// Uploads are removed at the end of the listing (see emptyAndCheck), so paging stays stable.
-	return &s3.AbortMultipartUploadOutput{}, nil
-}
-
 // fakeBuckets returns an S3 bucket manager on store, and a function that returns the effective
 // configuration of a target in region whose bucket is called name.
 func fakeBuckets(store *fakeS3Store, region string) (s3Buckets, func(name string) *flex.RemoteStorageTarget) {
-	b := s3Buckets{part: plainS3Part, defaultRegion: s3DefaultRegion, api: func(context.Context, *flex.RemoteStorageTarget_S3) (s3BucketAPI, error) { return store, nil }}
+	b := s3Buckets{part: plainS3Part, api: func(context.Context, *flex.RemoteStorageTarget_S3) (s3BucketAPI, error) { return store, nil }}
 	in := func(name string) *flex.RemoteStorageTarget {
 		return &flex.RemoteStorageTarget{Id: 1, Type: &flex.RemoteStorageTarget_S3_{S3: &flex.RemoteStorageTarget_S3{
 			EndpointUrl: "https://s3.example.com", Region: region, Bucket: name, AccessKey: "k", SecretKey: "s",
@@ -293,21 +189,10 @@ func TestS3BucketsCreate(t *testing.T) {
 	b, eu := fakeBuckets(store, "eu-1")
 	_, us := fakeBuckets(store, "us-east-1")
 
-	_, unset := fakeBuckets(store, "")
-
 	require.NoError(t, b.CreateBucket(ctx, eu("eu")))
 	require.NoError(t, b.CreateBucket(ctx, us("us")))
-	require.NoError(t, b.CreateBucket(ctx, unset("none")))
-	assert.Equal(t, map[string]string{"eu": "eu-1", "us": "", "none": ""}, store.created,
-		"the default region, given or not, is never sent as a location, because AWS rejects us-east-1 there")
-
-	// A type with another default sends us-east-1 like any other region.
-	site := b
-	site.defaultRegion = "site-1"
-	require.NoError(t, site.CreateBucket(ctx, unset("site-default")))
-	require.NoError(t, site.CreateBucket(ctx, us("site-us")))
-	assert.Equal(t, "", store.created["site-default"])
-	assert.Equal(t, "us-east-1", store.created["site-us"])
+	assert.Equal(t, map[string]string{"eu": "eu-1", "us": ""}, store.created,
+		"us-east-1 is never sent as a location, because AWS rejects it there")
 	require.ErrorIs(t, b.CreateBucket(ctx, eu("eu")), ErrBucketExists)
 	store.legacyCreate = true
 	require.ErrorIs(t, b.CreateBucket(ctx, us("us")), ErrBucketExists,
@@ -351,11 +236,11 @@ func TestS3BucketsList(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"a", "b", "c", "unknown"}, buckets, "a bucket of another region is left out, and pages are joined")
 
-	store.buckets["east"] = &fakeBucket{region: s3DefaultRegion, tags: map[string]string{}}
-	_, unset := fakeBuckets(store, "")
-	buckets, err = b.ListBuckets(ctx, unset("ignored"))
+	store.buckets["east"] = &fakeBucket{region: "us-east-1", tags: map[string]string{}}
+	_, east := fakeBuckets(store, "us-east-1")
+	buckets, err = b.ListBuckets(ctx, east("ignored"))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"east", "unknown"}, buckets, "a store without a region filters on the default region")
+	assert.Equal(t, []string{"east", "unknown"}, buckets, "a store filters on its own region")
 }
 
 func TestS3BucketsUpdate(t *testing.T) {
@@ -403,85 +288,20 @@ func TestS3BucketsTagsThatCannotBeRead(t *testing.T) {
 		"a change that replaces every tag does not read them")
 }
 
-// fill gives bucket n object versions, a delete marker per tenth object, and uploads uploads.
-func fill(bucket *fakeBucket, n int, uploads int) {
-	for i := range n {
-		key := fmt.Sprintf("k%05d", i)
-		bucket.objects = append(bucket.objects, types.ObjectIdentifier{Key: aws.String(key), VersionId: aws.String("v1")})
-		if i%10 == 0 {
-			bucket.markers = append(bucket.markers, types.ObjectIdentifier{Key: aws.String(key), VersionId: aws.String("m1")})
-		}
-	}
-	for i := range uploads {
-		bucket.uploads = append(bucket.uploads, types.MultipartUpload{Key: aws.String(fmt.Sprintf("u%d", i)), UploadId: aws.String(strconv.Itoa(i))})
-	}
-}
-
-func TestS3BucketsEmptyAndDelete(t *testing.T) {
-	for _, noVersions := range []bool{false, true} {
-		t.Run(fmt.Sprintf("noVersions=%t", noVersions), func(t *testing.T) {
-			ctx := context.Background()
-			store := newFakeS3Store()
-			store.noVersions = noVersions
-			b, in := fakeBuckets(store, "eu-1")
-			bucketIn := in("b")
-			require.NoError(t, b.CreateBucket(ctx, bucketIn))
-			bucket := store.buckets["b"]
-			fill(bucket, 2500, 3)
-			if noVersions {
-				bucket.markers = nil
-			}
-
-			empty, err := b.IsBucketEmpty(ctx, bucketIn)
-			require.NoError(t, err)
-			assert.False(t, empty)
-			require.ErrorIs(t, b.DeleteBucket(ctx, bucketIn), ErrBucketNotEmpty)
-
-			objects, uploads, err := b.EmptyBucket(ctx, bucketIn)
-			require.NoError(t, err)
-			wantObjects := int64(2500 + 250)
-			if noVersions {
-				wantObjects = 2500
-			}
-			assert.Equal(t, wantObjects, objects)
-			assert.Equal(t, int64(3), uploads)
-			assert.Empty(t, bucket.objects)
-			assert.Empty(t, bucket.markers)
-
-			bucket.uploads = nil // The fake does not remove aborted uploads itself.
-			empty, err = b.IsBucketEmpty(ctx, bucketIn)
-			require.NoError(t, err)
-			assert.True(t, empty)
-			require.NoError(t, b.DeleteBucket(ctx, bucketIn))
-			require.ErrorIs(t, b.CheckBucket(ctx, bucketIn), ErrBucketNotFound)
-		})
-	}
-}
-
-func TestS3BucketsUnfinishedUploadsPopulateABucket(t *testing.T) {
+// TestS3BucketsDelete checks the delete Remote uses to undo a failed create.
+func TestS3BucketsDelete(t *testing.T) {
 	ctx := context.Background()
 	store := newFakeS3Store()
 	b, in := fakeBuckets(store, "eu-1")
 	bucketIn := in("b")
 	require.NoError(t, b.CreateBucket(ctx, bucketIn))
-	fill(store.buckets["b"], 0, 1)
-	empty, err := b.IsBucketEmpty(ctx, bucketIn)
-	require.NoError(t, err)
-	assert.False(t, empty, "an unfinished upload holds data the store charges for, so the bucket is not empty")
-}
+	store.buckets["b"].objects = 1
+	require.ErrorIs(t, b.DeleteBucket(ctx, bucketIn), ErrBucketNotEmpty)
 
-func TestS3BucketsEmptyReportsRefusedObjects(t *testing.T) {
-	ctx := context.Background()
-	store := newFakeS3Store()
-	b, in := fakeBuckets(store, "eu-1")
-	bucketIn := in("b")
-	require.NoError(t, b.CreateBucket(ctx, bucketIn))
-	fill(store.buckets["b"], 10, 0)
-	store.refuse["k00003"] = true
-
-	objects, _, err := b.EmptyBucket(ctx, bucketIn)
-	require.ErrorContains(t, err, `unable to delete 1 objects of bucket "b", such as "k00003": AccessDenied`)
-	assert.Equal(t, int64(10), objects, "every other object and marker of the page was deleted")
+	store.buckets["b"].objects = 0
+	require.NoError(t, b.DeleteBucket(ctx, bucketIn))
+	require.ErrorIs(t, b.CheckBucket(ctx, bucketIn), ErrBucketNotFound)
+	require.ErrorIs(t, b.DeleteBucket(ctx, bucketIn), ErrBucketNotFound)
 }
 
 func TestS3BucketsUsesBucket(t *testing.T) {

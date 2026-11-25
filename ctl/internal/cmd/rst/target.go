@@ -20,10 +20,12 @@ func newTargetCmd() *cobra.Command {
 		Short: "Create, modify, delete and list Remote Storage Targets",
 		Long: `Create, modify, delete and list Remote Storage Targets.
 
+Remote verifies every create and modify before it stores it. It checks the definition, then contacts the target's store and bucket. A change that fails is refused, unless --allow-unavailable is given.
+
 Remote applies every change at once, to itself and to every sync node, without a restart.`,
 		Args: cobra.NoArgs,
 	}
-	cmd.AddCommand(newListCmd(), newTargetCreateCmd(), newTargetModifyCmd(), newTargetDeleteCmd())
+	cmd.AddCommand(newListCmd(), newTargetCreateCmd(), newTargetModifyCmd(), newTargetDeleteCmd(), newTargetSetStateCmd())
 	return cmd
 }
 
@@ -43,15 +45,9 @@ func newTargetCreateCmd() *cobra.Command {
 
 --name, --backend, --policies and --id apply to every type. When --id is omitted, Remote assigns the next ID that was never used, counting deleted targets. When --name is omitted, Remote names the target rst-<id>-<unique suffix>. The name is only how BeeGFS refers to the target.
 
-With --backend, the target takes its whole connection to the store from the backend, which must have the same type. The connection is the endpoint, region, keys and the like, and the target cannot set any of it itself. Without --backend, the target sets its connection itself. Other settings and list entries the backend holds, such as storage classes, are defaults the target may override. The target stores only what it sets, so a later change to the backend reaches the target. Manage backends with "remote backend".
+With --backend, the target takes its connection to the store from that backend, and may override the other values it holds. Without --backend, the target sets its connection itself. See "remote backend" for what a backend holds.
 
-For a type that keeps its objects in a bucket, such as s3, create also makes the bucket. --bucket is the bucket's real name in the store. The bucket is made in the target's store: the backend's, or the one the target's own connection reaches. A bucket that already exists is refused, because it may hold another target's objects. The bucket cannot change once the target exists.
-
-With --adopt, create uses the existing bucket --bucket names instead, and changes nothing in the store.
-
-With --backend and --adopt, every setting the backend does not provide is optional. Without --bucket, create then makes one target for every bucket of the backend's store that no live or deleted target uses. Each one gets the next ID, a generated name, and every other flag given. --dry-run shows them without creating any.
-
-When the target cannot be stored after its bucket was made, Remote deletes the bucket again.
+For a type that keeps its objects in a bucket, such as s3, create also makes the bucket. --bucket is the bucket's real name in the store. The bucket is made in the target's store: the backend's, or the one the target's own connection reaches. A bucket that already exists is refused, because it may hold another target's objects. When the target cannot be stored after its bucket was made, Remote deletes the bucket again. --adopt uses existing buckets instead (see its help).
 
 The ID of a deleted target is refused unless --force is given. Stubs, file metadata and jobs may still name that ID, and each of them then refers to the new target. The deleted target's unfinished jobs are no longer cancelled, and continue on the new target. To bring a deleted target back with its objects, give its --id, --force, --adopt and its --bucket.`,
 		Args: cobra.NoArgs,
@@ -69,7 +65,7 @@ The ID of a deleted target is refused unless --force is given. Stubs, file metad
 func newTargetCreateTypeCmd(t cRst.TargetType) *cobra.Command {
 	flags := newTargetFlags()
 	var id uint32
-	var force, adopt, dryRun bool
+	var force, adopt, dryRun, allowUnavailable bool
 	var bucketFlags bucketSettingFlags
 	bucketSetting, hasBuckets := cRst.BucketSettingOf(t)
 	cmd := &cobra.Command{
@@ -114,37 +110,36 @@ func newTargetCreateTypeCmd(t cRst.TargetType) *cobra.Command {
 				return runAdoptAll(cmd, target, bucketSetting, dryRun)
 			}
 
-			resp, err := rst.CreateTarget(cmd.Context(), target, rst.CreateTargetOptions{Force: force, Adopt: adopt, Bucket: bucketChanges})
+			resp, err := rst.CreateTarget(cmd.Context(), target, rst.CreateTargetOptions{Force: force, Adopt: adopt, Bucket: bucketChanges, AllowUnavailable: allowUnavailable})
 			if err != nil {
 				return err
 			}
 			shown := shownAfterChange(cmd.Context(), resp.GetEffective(), resp.GetRst())
 			reused := ""
-			if resp.GetReusedUnfinishedJobs() > 0 {
-				reused = fmt.Sprintf("Warning: %d unfinished jobs of the deleted target with ID %d now continue on this target.\n", resp.GetReusedUnfinishedJobs(), resp.GetRst().GetId())
-			}
-			if jsonOutput() {
-				cmdfmt.Printf("%s", reused)
-				if err := cmdfmt.PrintJSON(createResult(shown, resp)); err != nil {
-					return err
+			if n := resp.GetReusedUnfinishedJobs(); n > 0 {
+				reused = fmt.Sprintf("Warning: %d unfinished jobs of the deleted target with ID %d now continue on this target.", n, resp.GetRst().GetId())
+				if jsonOutput() {
+					cmdfmt.Printf("%s\n", reused)
 				}
-				return applyError(resp.GetApply())
 			}
-			printBucketResult(resp.GetBucket())
-			fmt.Printf("Created remote target %d (%s).\n", resp.GetRst().GetId(), resp.GetRst().GetName())
-			fmt.Print(reused)
-			printTargetDetail(shown, false)
-			return printApplyResult(resp.GetApply())
+			return changeOutput{
+				shown:  shown,
+				json:   createResult(shown, resp),
+				verify: resp,
+				apply:  resp.GetApply(),
+				lines:  []string{bucketResultLine(resp.GetBucket()), changeLine("Created", shown, nil), reused},
+			}.print()
 		},
 	}
 	flags.registerCommon(cmd.Flags(), "target")
 	flags.registerBackend(cmd.Flags())
 	cmd.Flags().Uint32Var(&id, "id", 0, "The ID of the new target. Omit it to let Remote assign one.")
-	cmd.Flags().BoolVar(&force, "force", false, "Reuse the --id of a deleted target. Stubs, file metadata and unfinished jobs that name it then refer to the new target.")
+	cmd.Flags().BoolVar(&force, "force", false, "Reuse the --id of a deleted target.")
+	cmd.Flags().BoolVar(&allowUnavailable, "allow-unavailable", false, allowUnavailableHelp("target")+" A type with buckets is still refused, because Remote cannot create or check the bucket without its store.")
 	if hasBuckets {
-		cmd.Flags().BoolVar(&adopt, "adopt", false, fmt.Sprintf("Use the existing bucket --%[1]s names instead of creating it. With --backend and no --%[1]s, create a target for every unused bucket of the backend's store.", bucketSetting.Key))
+		cmd.Flags().BoolVar(&adopt, "adopt", false, fmt.Sprintf("Use the existing bucket --%[1]s names instead of creating it, and change nothing in the store. With --backend and no --%[1]s, create one target for every bucket of the backend's store that no live or deleted target uses. Each gets the next ID, a generated name, and the other flags given.", bucketSetting.Key))
 		cmd.Flags().BoolVar(&dryRun, "dry-run", false, fmt.Sprintf("With --backend --adopt and no --%s, show the targets that would be created, and create none.", bucketSetting.Key))
-		bucketFlags.register(cmd.Flags(), false)
+		bucketFlags.register(cmd.Flags())
 	}
 	// Settings a target needs are not marked required, because a backend may provide them, and
 	// adopt may leave out the bucket. RunE checks them (checkCreateFlags), and Remote checks the
@@ -267,7 +262,7 @@ func shownAfterChange(ctx context.Context, effective, definition *flex.RemoteSto
 
 func newTargetModifyCmd() *cobra.Command {
 	flags := newTargetFlags()
-	var force bool
+	var force, allowUnavailable bool
 	cmd := &cobra.Command{
 		Use:   "modify <id>",
 		Short: "Modify a Remote Storage Target",
@@ -279,7 +274,9 @@ Only the settings given are changed, and every other setting keeps its value. A 
 
 Changing where a target keeps its objects, such as its endpoint, region or partition, is refused while unfinished jobs use the target, because they may refer to objects the change moves. Use --force to change it anyway.
 
-The bucket cannot change, because create made or checked it. To move a target to another bucket, delete it, then create it again with its --id, --force, --adopt and the new --bucket.`,
+The bucket cannot change, because create made or checked it. To move a target to another bucket, delete it, then create it again with its ID (see "create --help").
+
+A modify never changes the target's state. Use set-state for that.`,
 		Example: `  # Add an archival storage class, keeping the existing ones
   beegfs remote target modify 1 --storage-class name=GLACIER_IR,retrieval-tier=Expedited,retention-days=1,check-time=5m,recheck-time=1m
 
@@ -298,20 +295,7 @@ The bucket cannot change, because create made or checked it. To move a target to
 			if err != nil {
 				return err
 			}
-			updated, resp, err := rst.UpdateTarget(cmd.Context(), id, changes, force)
-			if err != nil {
-				return err
-			}
-			shown := shownAfterChange(cmd.Context(), resp.GetEffective(), updated)
-			if jsonOutput() {
-				if err := cmdfmt.PrintJSON(modifyResult(shown, resp)); err != nil {
-					return err
-				}
-				return applyError(resp.GetApply())
-			}
-			fmt.Printf("Modified remote target %d (%s).\n", id, updated.GetName())
-			printTargetDetail(shown, false)
-			return printApplyResult(resp.GetApply())
+			return runTargetUpdate(cmd, id, changes, force, allowUnavailable, "Modified")
 		},
 	}
 	flags.registerCommon(cmd.Flags(), "target")
@@ -320,7 +304,41 @@ The bucket cannot change, because create made or checked it. To move a target to
 	// ApplyTargetChanges refuses one the target's type does not have.
 	flags.registerTypes(cmd.Flags(), cRst.TargetTypes(), true, false)
 	cmd.Flags().BoolVar(&force, "force", false, "Change where the target keeps its objects even while unfinished jobs use it.")
+	cmd.Flags().BoolVar(&allowUnavailable, "allow-unavailable", false, allowUnavailableHelp("target"))
 	return cmd
+}
+
+// runTargetUpdate applies changes to target id and prints the result. modify and set-state both run
+// it. verb starts the line that reports the change, such as "Modified".
+func runTargetUpdate(cmd *cobra.Command, id uint32, changes rst.TargetChanges, force, allowUnavailable bool, verb string) error {
+	updated, resp, err := rst.UpdateTarget(cmd.Context(), id, changes, force, allowUnavailable)
+	if err != nil {
+		return err
+	}
+	shown := shownAfterChange(cmd.Context(), resp.GetEffective(), updated)
+	return changeOutput{
+		shown:  shown,
+		json:   map[string]any{"target": targetView(shown, false), "apply": applyView(resp.GetApply())},
+		verify: resp,
+		apply:  resp.GetApply(),
+		lines:  []string{changeLine(verb, shown, changes.Unavailable)},
+		state:  changes.Unavailable,
+	}.print()
+}
+
+// changeLine returns the line that reports a change to shown, such as "Modified remote target 3
+// (archive)." or "Marked remote backend site unavailable.". state is the change of set-state, or
+// nil for every other command.
+func changeLine(verb string, shown shownTarget, state *rst.UnavailableChange) string {
+	line := verb + " " + shown.label()
+	switch {
+	case state == nil:
+	case state.Unavailable:
+		line += " " + stateUnavailable
+	default:
+		line += " " + stateAvailable
+	}
+	return line + "."
 }
 
 func newTargetDeleteCmd() *cobra.Command {
@@ -335,9 +353,7 @@ Without --force nothing is deleted, and the number of unfinished jobs that use t
 
 A deleted target serves no new jobs. Its unfinished jobs are not stopped at once: each one is cancelled the next time Remote or a sync node would use the target for it, and Remote undoes its changes, for example by restoring a partly downloaded file. The --message is recorded with each such job and returned to every new request that names the target.
 
-Files and stubs may still name the target's ID. Remote cannot find them, so it does not give the ID to another target unless "create --id --force" asks for it.
-
-The target's bucket and its objects stay in the store. "create --id --force --adopt" brings the target back in the same bucket.`,
+Files and stubs may still name the target's ID. Remote cannot find them, so it does not give the ID to another target unless create asks for it with --force. The target's bucket and its objects stay in the store, so create can also bring the target back (see "create --help").`,
 		Example: `  beegfs remote target delete 10 --force --message="Tape library decommissioned"`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -350,26 +366,24 @@ The target's bucket and its objects stay in the store. "create --id --force --ad
 				return err
 			}
 			if jsonOutput() {
-				if force {
-					cmdfmt.Printf("Warning: files and stubs may still name remote target %d.\n", id)
-				}
 				if err := cmdfmt.PrintJSON(deleteResult(id, resp, force)); err != nil {
 					return err
 				}
-				if !force {
-					return fmt.Errorf("nothing was deleted (hint: rerun with --force to delete remote target %d)", id)
+			} else if !force {
+				fmt.Printf("Remote target %d has %d unfinished jobs. They will be cancelled as they progress.\n", id, resp.GetUnfinishedJobs())
+			} else {
+				fmt.Printf("Deleted remote target %d.\n", id)
+				if resp.GetUnfinishedJobs() > 0 {
+					fmt.Printf("%d unfinished jobs will be cancelled as they progress.\n", resp.GetUnfinishedJobs())
 				}
-				return applyError(resp.GetApply())
 			}
 			if !force {
-				fmt.Printf("Remote target %d has %d unfinished jobs. They will be cancelled as they progress.\n", id, resp.GetUnfinishedJobs())
 				return fmt.Errorf("nothing was deleted (hint: rerun with --force to delete remote target %d)", id)
 			}
-			fmt.Printf("Deleted remote target %d.\n", id)
-			if resp.GetUnfinishedJobs() > 0 {
-				fmt.Printf("%d unfinished jobs will be cancelled as they progress.\n", resp.GetUnfinishedJobs())
+			cmdfmt.Printf("Warning: files and stubs may still name remote target %d.\n", id)
+			if jsonOutput() {
+				return applyError(resp.GetApply())
 			}
-			fmt.Printf("Warning: files and stubs may still name remote target %d.\n", id)
 			return printApplyResult(resp.GetApply())
 		},
 	}
@@ -380,22 +394,13 @@ The target's bucket and its objects stay in the store. "create --id --force --ad
 
 // createResult returns the JSON output of create: the target as Remote stored it, how the change
 // reached each sync node, how many unfinished jobs of a deleted target now continue on it, and what
-// happened to its bucket (null for a type without one).
+// happened to its bucket (null for a type without one). changeOutput adds the verify outcome.
 func createResult(shown shownTarget, resp *beeremote.CreateRSTResponse) map[string]any {
 	return map[string]any{
 		"target":                 targetView(shown, false),
 		"apply":                  applyView(resp.GetApply()),
 		"reused-unfinished-jobs": resp.GetReusedUnfinishedJobs(),
 		"bucket":                 bucketResultView(resp.GetBucket()),
-	}
-}
-
-// modifyResult returns the JSON output of modify: the target as it was stored, and how the change
-// reached each sync node.
-func modifyResult(shown shownTarget, resp *beeremote.UpdateRSTResponse) map[string]any {
-	return map[string]any{
-		"target": targetView(shown, false),
-		"apply":  applyView(resp.GetApply()),
 	}
 }
 

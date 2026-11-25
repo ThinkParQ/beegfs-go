@@ -2,6 +2,7 @@ package rst
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -104,15 +105,6 @@ func TestNewTargetTypeNeedsNoCLICode(t *testing.T) {
 	assert.Contains(t, columns.all, "account")
 	assert.Contains(t, columns.defaults, "account")
 	row := columns.row(shownTarget{effective: target}, false, false)
-	assert.Equal(t, "acme", row[4+indexOf(columns.settings, "account")])
-	assert.Equal(t, "-", row[4+indexOf(columns.settings, "bucket")], "a column the type lacks shows -")
-}
-
-func indexOf(values []string, value string) int {
-	for i, v := range values {
-		if v == value {
-			return i
-		}
-	}
-	return -1
+	assert.Equal(t, "acme", row[slices.Index(columns.all, "account")])
+	assert.Equal(t, "-", row[slices.Index(columns.all, "bucket")], "a column the type lacks shows -")
 }

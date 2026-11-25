@@ -17,18 +17,6 @@ import (
 	"github.com/thinkparq/protobuf/go/beeremote"
 )
 
-// This file defines "beegfs remote backend". A backend is the named connection to one remote store,
-// such as an S3 endpoint and its credentials, that targets of the same type inherit from (see
-// common/rst/backend.go). The kind of each setting decides whether a backend sets it (see
-// rst.SettingKind and rst.CheckDefinitionSettings). The commands reuse the target flags
-// (targetflags.go) and output (targetformat.go), without the bucket setting. A backend names no
-// backend, so its commands have no --backend flag.
-//
-// Two things contact the store, and nothing else does:
-//   - The --verify flag of create and modify. Remote checks the new definition from its own host
-//     before it stores it, and refuses the change when the check fails.
-//   - The verify command. It checks a stored backend from Remote and from every sync node.
-
 // defaultVerifyTimeout is the --timeout of verify. It matches Remote's default, so the flag's help
 // shows what an omitted timeout means.
 const defaultVerifyTimeout = 30 * time.Second
@@ -45,10 +33,12 @@ Each type decides what a backend holds:
 ` + backendRolesHelp(cRst.TargetTypes()) + `
 Every other setting is a default for the targets that name the backend.
 
-Remote stores only what each target and backend sets. A change to a backend reaches every target that names it at once, as a modify of each target would. List entries a target sets, such as a storage class with the same name, override the backend's.`,
+Remote stores only what each target and backend sets. A change to a backend reaches every target that names it at once, as a modify of each target would. List entries a target sets, such as a storage class with the same name, override the backend's.
+
+Remote verifies a backend change as it verifies a target change (see "remote target"). The verify also checks every target the change reaches, without contacting the store again. With --allow-unavailable, a target that fails that check is unavailable until it is fixed. Sync nodes are not checked. Run "remote backend verify" for them.`,
 		Args: cobra.NoArgs,
 	}
-	cmd.AddCommand(newBackendListCmd(), newBackendCreateCmd(), newBackendModifyCmd(), newBackendDeleteCmd(), newBackendVerifyCmd())
+	cmd.AddCommand(newBackendListCmd(), newBackendCreateCmd(), newBackendModifyCmd(), newBackendDeleteCmd(), newBackendVerifyCmd(), newBackendSetStateCmd())
 	return cmd
 }
 
@@ -115,37 +105,13 @@ func backendExample(t cRst.TargetType) string {
 		}
 	}
 	return fmt.Sprintf(`  # The connection every %[1]s target of one store shares, checked from Remote first
-  beegfs remote backend create %[1]s --verify %[2]s
+  beegfs remote backend create %[1]s %[2]s
 
   # Check that every sync node reaches the store too
   beegfs remote backend verify site
 
   # A target that adds only what each target sets itself
   beegfs remote target create %[1]s %[3]s`, t.Name(), strings.Join(args, " "), strings.Join(targetArgs, " "))
-}
-
-// verifyFlagHelp is the help of the --verify flag of create and modify.
-const verifyFlagHelp = `Before storing the change, Remote checks that the backend reaches its store from Remote, and refuses the change when it does not. Sync nodes are not checked. Run "remote backend verify" for them.`
-
-// verifyNoteView returns the note of a --verify that passed for JSON output, so a script can tell a
-// verified change from one that was not verified. It is nil without --verify.
-func verifyNoteView(verified bool, note string) any {
-	if !verified {
-		return nil
-	}
-	return map[string]any{"remote": "ok", "message": note}
-}
-
-// printVerifyNote prints the outcome of a --verify that passed, in the table mode.
-func printVerifyNote(verified bool, note string) {
-	if !verified {
-		return
-	}
-	if note == "" {
-		fmt.Println("Verified from Remote.")
-		return
-	}
-	fmt.Printf("Verified from Remote: %s.\n", note)
 }
 
 func newBackendCreateCmd() *cobra.Command {
@@ -167,7 +133,7 @@ A list entry, such as a storage class, must be complete, with every field a targ
 
 func newBackendCreateTypeCmd(t cRst.TargetType) *cobra.Command {
 	flags := newTargetFlags()
-	var verify bool
+	var allowUnavailable bool
 	cmd := &cobra.Command{
 		Use:     t.Name(),
 		Short:   fmt.Sprintf("Create an %s backend", t.Name()),
@@ -190,30 +156,25 @@ func newBackendCreateTypeCmd(t cRst.TargetType) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := rst.CreateBackend(cmd.Context(), backend, verify)
+			resp, err := rst.CreateBackend(cmd.Context(), backend, allowUnavailable)
 			if err != nil {
 				return err
 			}
 			// The response holds the backend as Remote stored it, and a new backend has no targets
 			// yet, so nothing needs to be read back.
 			shown := shownTarget{effective: resp.GetBackend(), inherited: []string{}, isBackend: true, usedBy: []uint32{}}
-			if jsonOutput() {
-				out := map[string]any{"backend": targetView(shown, false)}
-				if v := verifyNoteView(verify, resp.GetVerifyNote()); v != nil {
-					out["verify"] = v
-				}
-				return cmdfmt.PrintJSON(out)
-			}
-			printVerifyNote(verify, resp.GetVerifyNote())
-			fmt.Printf("Created remote backend %s.\n", shown.effective.GetName())
-			printTargetDetail(shown, false)
-			return nil
+			return changeOutput{
+				shown:  shown,
+				json:   map[string]any{"backend": targetView(shown, false)},
+				verify: resp,
+				lines:  []string{changeLine("Created", shown, nil)},
+			}.print()
 		},
 	}
 	flags.registerCommon(cmd.Flags(), "backend")
 	cmd.MarkFlagRequired("name")
 	flags.registerTypes(cmd.Flags(), []cRst.TargetType{t}, false, false)
-	cmd.Flags().BoolVar(&verify, "verify", false, verifyFlagHelp)
+	cmd.Flags().BoolVar(&allowUnavailable, "allow-unavailable", false, allowUnavailableHelp("backend"))
 	return cmd
 }
 
@@ -231,7 +192,7 @@ func checkBackendCreateFlags(cmd *cobra.Command, t cRst.TargetType) error {
 
 func newBackendModifyCmd() *cobra.Command {
 	flags := newTargetFlags()
-	var verify bool
+	var allowUnavailable bool
 	var force bool
 	cmd := &cobra.Command{
 		Use:   "modify <name>",
@@ -240,44 +201,46 @@ func newBackendModifyCmd() *cobra.Command {
 
 Settings change as they do for "remote target modify". A setting the type requires of a backend cannot be cleared. --name renames the backend, and every target that names it is changed to the new name.
 
-The change reaches every target that names the backend. It is checked for each of them as a modify of that target would be. Changing where a target keeps its objects, such as its endpoint, is refused while unfinished jobs use the target, unless --force is given.`,
-		Example: `  # Rotate the credentials of every target that inherits them, after checking the new ones
-  beegfs remote backend modify site --verify --access-key=AKIANEW --secret-key-file=/etc/beegfs/site.secret.new`,
+The change reaches every target that names the backend. Changing where a target keeps its objects, such as its endpoint, is refused while unfinished jobs use the target, unless --force is given.
+
+A modify never changes the backend's state. Use set-state for that.`,
+		Example: `  # Rotate the credentials of every target that inherits them. Remote checks the new ones first.
+  beegfs remote backend modify site --access-key=AKIANEW --secret-key-file=/etc/beegfs/site.secret.new`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			changes, err := flags.changes(cmd)
 			if err != nil {
 				return err
 			}
-			updated, resp, err := rst.UpdateBackend(cmd.Context(), args[0], changes, force, verify)
-			if err != nil {
-				return err
-			}
-			shown, err := shownBackendAfterChange(cmd.Context(), updated.GetName())
-			if err != nil {
-				return err
-			}
-			if jsonOutput() {
-				out := backendChangeResult(targetView(shown, false), resp.GetAffectedTargets(), resp.GetApply())
-				if v := verifyNoteView(verify, resp.GetVerifyNote()); v != nil {
-					out["verify"] = v
-				}
-				if err := cmdfmt.PrintJSON(out); err != nil {
-					return err
-				}
-				return applyError(resp.GetApply())
-			}
-			printVerifyNote(verify, resp.GetVerifyNote())
-			fmt.Printf("Modified remote backend %s. %s\n", updated.GetName(), describeAffected(resp.GetAffectedTargets()))
-			printTargetDetail(shown, false)
-			return printApplyResult(resp.GetApply())
+			return runBackendUpdate(cmd, args[0], changes, force, allowUnavailable, "Modified")
 		},
 	}
 	flags.registerCommon(cmd.Flags(), "backend")
 	flags.registerTypes(cmd.Flags(), cRst.TargetTypes(), true, false)
 	cmd.Flags().BoolVar(&force, "force", false, "Apply the change even when it moves where a target that names the backend keeps its objects while unfinished jobs use it.")
-	cmd.Flags().BoolVar(&verify, "verify", false, verifyFlagHelp)
+	cmd.Flags().BoolVar(&allowUnavailable, "allow-unavailable", false, allowUnavailableHelp("backend"))
 	return cmd
+}
+
+// runBackendUpdate applies changes to the backend called name and prints the result. modify and
+// set-state both run it. verb starts the line that reports the change, such as "Modified".
+func runBackendUpdate(cmd *cobra.Command, name string, changes rst.TargetChanges, force, allowUnavailable bool, verb string) error {
+	updated, resp, err := rst.UpdateBackend(cmd.Context(), name, changes, force, allowUnavailable)
+	if err != nil {
+		return err
+	}
+	shown, err := shownBackendAfterChange(cmd.Context(), updated.GetName())
+	if err != nil {
+		return err
+	}
+	return changeOutput{
+		shown:  shown,
+		json:   backendChangeResult(targetView(shown, false), resp.GetAffectedTargets(), resp.GetApply()),
+		verify: resp,
+		apply:  resp.GetApply(),
+		lines:  []string{changeLine(verb, shown, changes.Unavailable) + " " + describeAffected(resp.GetAffectedTargets())},
+		state:  changes.Unavailable,
+	}.print()
 }
 
 func newBackendDeleteCmd() *cobra.Command {
@@ -286,7 +249,7 @@ func newBackendDeleteCmd() *cobra.Command {
 		Short: "Delete a backend",
 		Long: `Delete a backend.
 
-The delete is refused while any target names the backend, and the error lists those targets. First give each one another backend with "remote target modify <id> --backend=<name>", or remove its backend with "remote target modify <id> --backend=", which keeps the values it inherited as its own. So a delete never changes a target.`,
+The delete is refused while any target names the backend, and the error lists those targets. First give each one another backend with "remote target modify <id> --backend=<name>", or remove its backend with "remote target modify <id> --backend=". So a delete never changes a target.`,
 		Example: `  # Keep the values target 3 inherits, then delete the backend it named
   beegfs remote target modify 3 --backend=
   beegfs remote backend delete site`,

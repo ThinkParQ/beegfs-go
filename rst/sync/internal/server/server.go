@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"path"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -146,6 +149,19 @@ func (s *WorkerNodeServer) UpdateConfig(ctx context.Context, request *flex.Updat
 			Result:  flex.UpdateConfigResponse_FAILURE,
 			Message: err.Error(),
 		}.Build(), nil
+	}
+	// A target this node cannot set up does not refuse the configuration. The node runs the rest,
+	// and answers PARTIAL with the targets it could not set up.
+	if unbuilt := s.workMgr.UnbuiltRSTs(); len(unbuilt) > 0 {
+		failed := make([]string, 0, len(unbuilt))
+		for _, id := range slices.Sorted(maps.Keys(unbuilt)) {
+			failed = append(failed, fmt.Sprintf("remote target %d cannot be set up on this node: %s", id, unbuilt[id]))
+			s.log.Error("unable to set up a remote storage target on this node, its work fails until it can be set up", zap.Uint32("rstID", id), zap.Error(unbuilt[id]))
+		}
+		return &flex.UpdateConfigResponse{
+			Result:  flex.UpdateConfigResponse_PARTIAL,
+			Message: strings.Join(failed, "; "),
+		}, nil
 	}
 	s.log.Info("successfully applied new configuration")
 	return flex.UpdateConfigResponse_builder{

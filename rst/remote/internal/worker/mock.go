@@ -133,32 +133,23 @@ func (n *MockNode) VerifyBackend(ctx context.Context, backend *flex.RemoteStorag
 		return "", ErrNodeNotConnected
 	}
 	defer n.rpcWG.Done()
-	for _, call := range n.ExpectedCalls {
-		if call.Method == "VerifyBackend" {
-			args := n.Called(backend)
-			return args.String(0), args.Error(1)
-		}
+	if !n.hasExpectation("VerifyBackend") {
+		return "", nil
 	}
-	return "", nil
+	args := n.Called(backend)
+	return args.String(0), args.Error(1)
 }
 
 // UpdateConfig behaves like BeeSyncNode.UpdateConfig. Most tests never push a configuration, so a
 // node with no expectation for UpdateConfig accepts every push. A test that registers one decides
 // the result, and an error places the node offline as a real node's would.
-func (n *MockNode) UpdateConfig(request *flex.UpdateConfigRequest) error {
+func (n *MockNode) UpdateConfig(request *flex.UpdateConfigRequest) (string, error) {
 	if _, ok := n.beginRPC(); !ok {
-		return ErrNodeNotConnected
+		return "", ErrNodeNotConnected
 	}
 	defer n.rpcWG.Done()
-	expected := false
-	for _, call := range n.ExpectedCalls {
-		if call.Method == "UpdateConfig" {
-			expected = true
-			break
-		}
-	}
-	if !expected {
-		return nil
+	if !n.hasExpectation("UpdateConfig") {
+		return "", nil
 	}
 	err := n.Called(request).Error(0)
 	if err != nil {
@@ -167,5 +158,16 @@ func (n *MockNode) UpdateConfig(request *flex.UpdateConfigRequest) error {
 		default:
 		}
 	}
-	return err
+	return "", err
+}
+
+// hasExpectation reports whether the test registered an expectation for method. A method a test
+// may leave out uses it to decide between its default and the expectation.
+func (n *MockNode) hasExpectation(method string) bool {
+	for _, call := range n.ExpectedCalls {
+		if call.Method == method {
+			return true
+		}
+	}
+	return false
 }

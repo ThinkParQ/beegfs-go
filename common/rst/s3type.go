@@ -9,11 +9,6 @@ import (
 	"github.com/thinkparq/protobuf/go/flex"
 )
 
-// s3DefaultRegion is the region of an S3 target that neither it nor its backend sets. AWS uses
-// us-east-1 for a bucket created without a location, because us-east-1 existed before buckets had
-// one. Most S3-compatible stores also assume us-east-1 when no region is configured.
-const s3DefaultRegion = "us-east-1"
-
 // This file implements TargetType for S3 targets (see targettype.go). Every type that embeds an S3
 // part, such as xtreemstore, extends s3TargetType rather than declaring the S3 settings again, so
 // the S3 flags mean the same thing for every such type.
@@ -26,17 +21,15 @@ type s3PartFunc func(config *flex.RemoteStorageTarget, create bool) *flex.Remote
 // s3TargetType describes S3 targets. A type that embeds an S3 part extends it by embedding
 // s3TargetType with its own part function. Go has no virtual methods, so the embedded methods reach
 // the extending type's S3 part through this field, not through a method the extending type
-// overrides. defaultRegion is the region of a target that sets none (see s3Region). Each type
-// gives its own, because what a store assumes without a region depends on the store.
+// overrides.
 type s3TargetType struct {
-	part          s3PartFunc
-	defaultRegion string
+	part s3PartFunc
 }
 
 var _ TargetType = s3TargetType{}
 
 func init() {
-	registerTargetType(s3TargetType{part: plainS3Part, defaultRegion: s3DefaultRegion})
+	registerTargetType(s3TargetType{part: plainS3Part})
 }
 
 func plainS3Part(config *flex.RemoteStorageTarget, create bool) *flex.RemoteStorageTarget_S3 {
@@ -59,7 +52,7 @@ func (s3TargetType) NewConfig() *flex.RemoteStorageTarget {
 }
 
 func (t s3TargetType) NewProvider(ctx context.Context, config *flex.RemoteStorageTarget, mountPoint filesystem.Provider, stateRoot string) (Provider, error) {
-	return newS3(ctx, config, t.defaultRegion, mountPoint)
+	return newS3(ctx, config, mountPoint)
 }
 
 func (t s3TargetType) Settings() []Setting {
@@ -76,7 +69,7 @@ func (t s3TargetType) Settings() []Setting {
 			(*flex.RemoteStorageTarget_S3).GetEndpointUrl, (*flex.RemoteStorageTarget_S3).SetEndpointUrl),
 		setting(Setting{Key: "partition-id", Help: "The partition of the S3 endpoint, if it uses one.", Identity: true, Kind: OptionalConnectionSetting},
 			(*flex.RemoteStorageTarget_S3).GetPartitionId, (*flex.RemoteStorageTarget_S3).SetPartitionId),
-		setting(Setting{Key: "region", Help: fmt.Sprintf("The region of the bucket. Without one, the target uses %s.", t.defaultRegion), Identity: true, Kind: OptionalConnectionSetting, Default: t.defaultRegion},
+		setting(Setting{Key: "region", Help: "The region of the bucket. Requests are signed for it. A store that ignores regions accepts any valid name, such as us-east-1.", Identity: true, Kind: RequiredConnectionSetting},
 			(*flex.RemoteStorageTarget_S3).GetRegion, (*flex.RemoteStorageTarget_S3).SetRegion),
 		setting(Setting{Key: "bucket", Help: "The real name of the bucket in the S3 store that objects are kept in.", Identity: true, Kind: BucketSetting, Summary: true},
 			(*flex.RemoteStorageTarget_S3).GetBucket, (*flex.RemoteStorageTarget_S3).SetBucket),
@@ -108,12 +101,12 @@ func (t s3TargetType) IdentityChanged(old, new *flex.RemoteStorageTarget) bool {
 // VerifyBackend lists at most one bucket. ListBuckets is the one S3 request that needs no bucket.
 // See verifyS3Backend for how the answer is read.
 func (t s3TargetType) VerifyBackend(ctx context.Context, backend *flex.RemoteStorageTarget) (string, error) {
-	return verifyS3Backend(ctx, t.part(backend, false), t.defaultRegion)
+	return verifyS3Backend(ctx, t.part(backend, false))
 }
 
 // Buckets returns the S3 bucket manager, on the type's own S3 part. So an extending type such as
 // xtreemstore manages its buckets through the same S3 requests.
-func (t s3TargetType) Buckets() BucketManager { return newS3Buckets(t.part, t.defaultRegion) }
+func (t s3TargetType) Buckets() BucketManager { return newS3Buckets(t.part) }
 
 // s3StorageClasses is the storage-class list of an S3 part, keyed by the class name. The other
 // fields are the class's archival settings. A class with no archival settings shows them as unset.

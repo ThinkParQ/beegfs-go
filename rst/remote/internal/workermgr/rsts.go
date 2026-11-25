@@ -18,8 +18,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// retiredRST is a deleted RST whose provider Remote keeps to undo jobs that were still running
-// when the RST was deleted. provider is nil when it could not be built.
+// retiredRST is a deleted RST whose provider Remote keeps. Remote uses a retired provider only to
+// undo jobs that were still running when the RST was deleted, never for new work. Undoing a
+// download restores the local file through the provider, so without it a cancelled download would
+// leave a half-written file. provider is nil when it could not be built.
 type retiredRST struct {
 	provider rst.Provider
 	deleted  rstdb.Deleted
@@ -35,9 +37,8 @@ func (m *Manager) nodeConfig() *flex.UpdateConfigRequest {
 	}
 }
 
-// connectConfig is the worker.ConfigFn every node calls on each connect attempt. It holds rstMu for
-// reading until the node calls release, so a change never lands between a node's connect and its
-// move to ONLINE (see worker.ConfigFn). A second release does nothing, because unlocking twice
+// connectConfig is the worker.ConfigFn of every node. It holds rstMu for reading until the node
+// calls release, which holds back ApplyRSTs. A second release does nothing, because unlocking twice
 // would panic.
 func (m *Manager) connectConfig() (*flex.UpdateConfigRequest, func()) {
 	m.rstMu.RLock()
@@ -45,10 +46,10 @@ func (m *Manager) connectConfig() (*flex.UpdateConfigRequest, func()) {
 	return m.nodeConfig(), func() { once.Do(m.rstMu.RUnlock) }
 }
 
-// newRetiredRST builds a new provider for the deleted RST id from its last configuration.
+// newRetiredRST builds the retired provider of the deleted RST id from its delete record.
 // NewManager calls it for every deleted RST, and ApplyRSTs for one the store no longer holds. A
-// provider that cannot be built only means running jobs of that RST cannot be undone through it.
-// So the error is logged, the provider is nil, and the service still starts or applies the change.
+// provider that cannot be built is logged and left nil, so the service still starts or applies the
+// change.
 func newRetiredRST(ctx context.Context, log *logger.Logger, id uint32, deleted rstdb.Deleted, mountPoint filesystem.Provider, stateRoot string) retiredRST {
 	provider, err := rst.New(ctx, proto.Clone(deleted.Config).(*flex.RemoteStorageTarget), mountPoint, stateRoot)
 	if err != nil {
@@ -59,9 +60,8 @@ func newRetiredRST(ctx context.Context, log *logger.Logger, id uint32, deleted r
 
 // GetRST returns the provider of RST id. It answers for live and deleted RSTs alike:
 //   - For a live RST, deleted is nil.
-//   - For a deleted RST, deleted holds its delete record. The provider is the retired one, which
-//     callers must use only to undo work already started, never to start new work. It may be nil
-//     when it could not be built at startup.
+//   - For a deleted RST, deleted holds its delete record. The provider is the retired one (see
+//     retiredRST), and may be nil.
 //
 // ok is false for an ID that was never configured.
 func (m *Manager) GetRST(id uint32) (provider rst.Provider, deleted *rstdb.Deleted, ok bool) {
@@ -97,17 +97,17 @@ func (m *Manager) DeletedRSTs() map[uint32]rstdb.Deleted {
 // worker node. Remote calls it after it stored a change in rstdb, with the whole stored set.
 //
 // It applies the change in this order:
-//  1. An RST that is newly deleted keeps its provider as a retired provider, so running jobs can
-//     still be undone. The provider is taken from the store before the store drops it. An RST the
-//     store does not hold gets a new provider (newRetiredRST). That happens when an earlier
-//     ApplyRSTs stored the RST in rstdb but failed to apply it, so the store never held it.
+//  1. An RST that is newly deleted keeps its provider as a retired provider (see retiredRST). The
+//     provider is taken from the store before the store drops it. An RST the store does not hold
+//     gets a new provider (newRetiredRST). That happens when an earlier ApplyRSTs stored the RST in
+//     rstdb but failed to apply it, so the store never held it.
 //  2. The newly retired providers are added, then the live set replaces the store's set
 //     (rst.ClientStore.UpdateConfig). If that fails, the added providers are removed again, so
 //     nothing changes.
 //  3. A retired provider whose ID is no longer in deleted is dropped. That happens when a forced
 //     create reused the ID, and the ID is live again.
-//  4. Every node gets the live set. A node's result never fails the call, because a node that did
-//     not take the change is placed offline and gets the current set when it reconnects.
+//  4. Every node gets the live set (see worker.Worker UpdateConfig). A node's result never fails
+//     the call.
 //
 // Job submission takes no lock shared with this function. So between step 2 and a node's push,
 // which may take up to connectTimeout, Remote builds requests from the new set and may send them
@@ -145,7 +145,11 @@ func (m *Manager) ApplyRSTs(ctx context.Context, live []*flex.RemoteStorageTarge
 	}
 	m.retiredMu.Unlock()
 
-	if err := m.rstStore.UpdateConfig(ctx, live, m.stateRoot); err != nil {
+	err := m.rstStore.UpdateConfig(ctx, live, m.stateRoot)
+	if err == nil {
+		logUnbuilt(m.log, m.rstStore)
+	}
+	if err != nil {
 		m.retiredMu.Lock()
 		for id := range newlyRetired {
 			delete(m.retired, id)
@@ -175,7 +179,7 @@ func (m *Manager) pushRSTs() *beeremote.ApplyResult {
 		for _, node := range pool.nodes {
 			wg.Go(func() {
 				result := pushRSTsToNode(node, m.nodeConfig())
-				if result.GetOutcome() != beeremote.ApplyResult_APPLIED {
+				if result.GetOutcome() != beeremote.ApplyResult_APPLIED || result.GetMessage() != "" {
 					m.log.Warn("worker node did not apply the remote storage target change", zap.String("nodeID", result.GetNodeId()), zap.String("outcome", result.GetOutcome().String()), zap.String("message", result.GetMessage()))
 				}
 				mu.Lock()
@@ -191,10 +195,11 @@ func (m *Manager) pushRSTs() *beeremote.ApplyResult {
 
 func pushRSTsToNode(node worker.Worker, config *flex.UpdateConfigRequest) *beeremote.ApplyResult_NodeResult {
 	result := &beeremote.ApplyResult_NodeResult{NodeId: node.GetID()}
-	err := node.UpdateConfig(config)
+	note, err := node.UpdateConfig(config)
 	switch {
 	case err == nil:
 		result.Outcome = beeremote.ApplyResult_APPLIED
+		result.Message = note
 	case errors.Is(err, worker.ErrNodeNotConnected):
 		result.Outcome = beeremote.ApplyResult_OFFLINE
 		result.Message = "the node receives the change when it connects"
@@ -208,10 +213,24 @@ func pushRSTsToNode(node worker.Worker, config *flex.UpdateConfigRequest) *beere
 	return result
 }
 
-// ValidateRST checks the effective configuration of a target with this Remote's mount point and
-// state root (see rst.ValidateTarget). It contacts nothing.
-func (m *Manager) ValidateRST(ctx context.Context, config *flex.RemoteStorageTarget) error {
-	return rst.ValidateTarget(ctx, config, m.mountPoint, m.stateRoot)
+// CheckRST checks a stored target with this Remote's mount point and state root (see
+// rst.CheckStoredTarget). It contacts nothing. backend is nil for a target without one.
+func (m *Manager) CheckRST(ctx context.Context, definition, backend, effective *flex.RemoteStorageTarget) error {
+	return rst.CheckStoredTarget(ctx, definition, backend, effective, m.mountPoint, m.stateRoot)
+}
+
+// CheckRSTAvailable returns an rst.UnavailableError when the live RST id may not take work, or nil
+// (see rst.ClientStore.CheckAvailable).
+func (m *Manager) CheckRSTAvailable(id uint32) error {
+	return m.rstStore.CheckAvailable(id)
+}
+
+// logUnbuilt logs each RST whose provider store could not build. Its error is the reason the RST
+// is unavailable on this Remote.
+func logUnbuilt(log *logger.Logger, store *rst.ClientStore) {
+	for id, err := range store.Unbuilt() {
+		log.Error("unable to set up the provider of a remote storage target, it is unavailable until it can be set up", zap.Uint32("rstID", id), zap.Error(err))
+	}
 }
 
 // SetRSTForTesting replaces the live provider of RST id. Only tests call it.
