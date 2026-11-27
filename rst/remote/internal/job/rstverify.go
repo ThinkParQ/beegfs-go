@@ -82,7 +82,8 @@ func verifyCode(err error) codes.Code {
 //
 // The rules:
 //   - Without allowUnavailable, the change is refused with the code verifyCode picks, and nothing
-//     is stored.
+//     is stored. Only a refusal because the store could not be reached suggests allowUnavailable.
+//     A failed check means the change itself is wrong, so the caller should fix it instead.
 //   - With it, the change is stored with unavailable set to the error. A config that already has
 //     unavailable keeps it, so an admin's maintenance note is never overwritten.
 //
@@ -92,7 +93,12 @@ func unverified(config *flex.RemoteStorageTarget, label string, verifyErr error,
 		return nil, status.Errorf(codes.Internal, "%s: a verify that passed was handled as failed (this is likely a bug)", label)
 	}
 	if !allowUnavailable {
-		return nil, status.Errorf(verifyCode(verifyErr), "%s was not stored, because Remote could not verify it: %s (hint: fix it, or use --allow-unavailable to store it marked unavailable)", label, verifyErr)
+		code := verifyCode(verifyErr)
+		hint := ""
+		if code == codes.FailedPrecondition {
+			hint = " (hint: fix the store or the setting that reaches it, or use --allow-unavailable to store the change marked unavailable)"
+		}
+		return nil, status.Errorf(code, "%s was not stored, because Remote could not verify it: %s%s", label, verifyErr, hint)
 	}
 	if config.HasUnavailable() {
 		return config, nil

@@ -380,6 +380,9 @@ func TestMockTargetsAreRefused(t *testing.T) {
 	_, err := m.CreateRST(ctx, mockTarget(2, "mock"), CreateRSTOptions{})
 	requireCode(t, err, codes.InvalidArgument)
 	assert.ErrorContains(t, err, "the mock target type cannot be configured")
+	_, err = m.CreateRST(ctx, mockTarget(2, "mock"), CreateRSTOptions{AllowUnavailable: true})
+	requireCode(t, err, codes.InvalidArgument)
+	assert.NotContains(t, liveIDs(m), uint32(2), "allow-unavailable cannot store a type no client supports")
 }
 
 // TestTextIsChecked checks that names and reasons other users see are refused when they hold a

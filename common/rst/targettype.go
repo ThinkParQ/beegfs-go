@@ -404,6 +404,26 @@ func CheckTargetDefinition(config *flex.RemoteStorageTarget, adopt bool) error {
 	return definitionSettingsError(t, role, missing, conflicting)
 }
 
+// CheckOwnerConflicts returns an error when config sets a setting that another definition owns.
+// Remote refuses such a definition before it verifies it, even when the caller allows it to store
+// a change whose verify failed. A setting with two sources would leave it unclear which value the
+// target uses. role is the role config has (see CheckDefinitionSettings). The rules:
+//   - A backend cannot set the bucket, because each target sets its own.
+//   - A target that names a backend cannot set a connection setting, because its backend provides
+//     it.
+//
+// A setting the definition must set but does not is not reported here. Such a definition is
+// stored marked unavailable when the caller allows it, because the missing setting can be added
+// later. A type no client registered declares no kinds, so it has no conflicts.
+func CheckOwnerConflicts(config *flex.RemoteStorageTarget, role DefinitionRole) error {
+	t, ok := TargetTypeOf(config)
+	if !ok {
+		return nil
+	}
+	_, conflicting := CheckDefinitionSettings(t, role, func(s Setting) bool { return s.Get(config) != "" })
+	return definitionSettingsError(t, role, nil, conflicting)
+}
+
 // BucketChanged reports whether after names another bucket than before. Both are definitions of
 // type t. A type without a Bucket setting never changes its bucket.
 func BucketChanged(t TargetType, before, after *flex.RemoteStorageTarget) bool {

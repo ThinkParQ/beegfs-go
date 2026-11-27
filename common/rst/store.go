@@ -234,10 +234,8 @@ func NormalizeConfig(config *flex.RemoteStorageTarget) *flex.RemoteStorageTarget
 //   - A provider builds from it. New builds one, and it is discarded. No constructor contacts the
 //     RST, so this is safe before the configuration is stored. effective is not modified.
 func ValidateTarget(ctx context.Context, effective *flex.RemoteStorageTarget, mountPoint filesystem.Provider, stateRoot string) error {
-	_, registered := TargetTypeOf(effective)
-	allowedMock := effective.WhichType() == flex.RemoteStorageTarget_Mock_case && mockTargetsAllowed.Load()
-	if !registered && !allowedMock {
-		return fmt.Errorf("the %s target type cannot be configured, because no client supports it", TypeName(effective))
+	if err := CheckConfigurableType(effective); err != nil {
+		return err
 	}
 	if err := CheckText("name", effective.GetName(), MaxNameLength); err != nil {
 		return fmt.Errorf("invalid remote storage target name: %w", err)
@@ -309,6 +307,18 @@ func ContactTarget(ctx context.Context, effective *flex.RemoteStorageTarget, buc
 		}
 	}
 	return note, nil
+}
+
+// CheckConfigurableType returns an error unless config has a type a client can configure: a
+// registered TargetType, or Mock when a test allowed it (see ValidateTarget). Remote refuses any
+// other type before it stores a target, because no provider could ever be built for it.
+func CheckConfigurableType(config *flex.RemoteStorageTarget) error {
+	_, registered := TargetTypeOf(config)
+	allowedMock := config.WhichType() == flex.RemoteStorageTarget_Mock_case && mockTargetsAllowed.Load()
+	if !registered && !allowedMock {
+		return fmt.Errorf("the %s target type cannot be configured, because no client supports it", TypeName(config))
+	}
+	return nil
 }
 
 // mockTargetsAllowed is set by AllowMockTargetsForTesting.

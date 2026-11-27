@@ -22,8 +22,9 @@ import (
 // CreateRST, UpdateRST and DeleteRST change the RSTs this Remote serves. Each one runs the same
 // steps, under rstConfigMu so changes never interleave:
 //  1. Check the structure of the request against the stored set: IDs, names, types, the backend a
-//     target names, and the compare-and-swap of a modify. A mistake here is refused, because the
-//     set cannot store it.
+//     target names, a setting that both a target and its backend set (rst.CheckOwnerConflicts),
+//     and the compare-and-swap of a modify. A mistake here is refused, because the set cannot
+//     store it.
 //  2. Verify the change (see rstverify.go): check the target without contacting its store
 //     (rst.CheckStoredTarget), then contact the store. A failed verify refuses the change, unless
 //     the caller allows Remote to store it marked unavailable. Marking a target unavailable is not
@@ -125,6 +126,14 @@ func (m *Manager) CreateRST(ctx context.Context, config *flex.RemoteStorageTarge
 		}
 		replaced = &deleted
 		reusedUnfinished = unfinished
+	}
+	// A type no client supports could never be set up, and a setting with two sources has no one
+	// value, so allow_unavailable cannot store either.
+	if err := rst.CheckConfigurableType(config); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := checkTargetOwners(config, ""); err != nil {
+		return nil, err
 	}
 	if err := checkNewTargetName(config, ""); err != nil {
 		return nil, err
@@ -404,6 +413,9 @@ func (m *Manager) UpdateRST(ctx context.Context, config *flex.RemoteStorageTarge
 		setting, _ := rst.BucketSettingOf(t)
 		return nil, status.Errorf(codes.InvalidArgument, "the %s of remote storage target %d cannot change, because create made or checked it (hint: delete the target, then create it again with its ID, force, adopt and the new %s)", setting.Key, id, setting.Key)
 	}
+	if err := checkTargetOwners(config, stored.GetBackend()); err != nil {
+		return nil, err
+	}
 	effective, err := resolveTarget(config, &set)
 	if err != nil {
 		return nil, err
@@ -422,9 +434,6 @@ func (m *Manager) UpdateRST(ctx context.Context, config *flex.RemoteStorageTarge
 		note, verifyErr := m.verifyTarget(ctx, config, set.Backends[config.GetBackend()], effective, true)
 		result.VerifyNote = note
 		if verifyErr != nil {
-			if config.GetBackend() != "" && stored.GetBackend() != config.GetBackend() {
-				verifyErr = fmt.Errorf("%w (hint: a target that gets a backend must clear its own connection settings in the same change)", verifyErr)
-			}
 			if config, err = unverified(config, rst.TargetLabel(id, config.GetName()), verifyErr, allowUnavailable); err != nil {
 				return nil, err
 			}
@@ -617,7 +626,7 @@ func (m *Manager) UpdateRSTBackend(ctx context.Context, name string, backend *fl
 		default:
 			targetsErr := m.checkTargets(ctx, working, affected)
 			if targetsErr != nil && !allowUnavailable {
-				return nil, status.Errorf(verifyCode(targetsErr), "%s was not changed: %s (hint: fix them, or use --allow-unavailable to store the change, which leaves them unavailable)", label, targetsErr)
+				return nil, status.Errorf(verifyCode(targetsErr), "%s was not changed: %s", label, targetsErr)
 			}
 			if targetsErr != nil {
 				result.VerifyError = targetsErr.Error()
@@ -723,11 +732,26 @@ func (m *Manager) VerifyRSTBackend(ctx context.Context, name string, timeout tim
 	return m.workerManager.VerifyBackend(ctx, backend, timeout), nil
 }
 
+// checkTargetOwners refuses a target definition that sets a setting its backend owns
+// (rst.CheckOwnerConflicts). storedBackend is the backend the stored definition names, or "" for a
+// create. Only a target that names a backend can conflict. When the change gives the target that
+// backend, the error says the same change must clear the target's own connection settings.
+func checkTargetOwners(config *flex.RemoteStorageTarget, storedBackend string) error {
+	err := rst.CheckOwnerConflicts(config, rst.TargetRole(config.GetBackend() != "", false))
+	if err == nil {
+		return nil
+	}
+	if config.GetBackend() != storedBackend {
+		return status.Errorf(codes.InvalidArgument, "%s (hint: a target that gets a backend must clear its own connection settings in the same change)", err)
+	}
+	return status.Error(codes.InvalidArgument, err.Error())
+}
+
 // checkBackendStructure checks what a backend must be for the set to store it: it has a valid name,
-// no ID, a registered type, and names no backend. The name is the key targets refer to the backend
-// by, so it cannot be stored wrong. The rest of what a backend must be, such as the settings its
-// type requires, is checked by its verify (rst.VerifyBackend), and by rst.BackendUnavailable
-// whenever it is read.
+// no ID, a registered type, names no backend, and sets no setting a target owns
+// (rst.CheckOwnerConflicts). The name is the key targets refer to the backend by, so it cannot be
+// stored wrong. The rest of what a backend must be, such as the settings its type requires, is
+// checked by its verify (rst.VerifyBackend), and by rst.BackendUnavailable whenever it is read.
 func checkBackendStructure(backend *flex.RemoteStorageTarget) error {
 	if err := rst.CheckName("remote storage backend", backend.GetName()); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
@@ -740,6 +764,9 @@ func checkBackendStructure(backend *flex.RemoteStorageTarget) error {
 	}
 	if backend.GetBackend() != "" {
 		return status.Errorf(codes.InvalidArgument, "a backend cannot name a backend (it names %q)", backend.GetBackend())
+	}
+	if err := rst.CheckOwnerConflicts(backend, rst.BackendDefinition); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	return nil
 }

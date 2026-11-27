@@ -346,3 +346,50 @@ func TestInvalidBackendsAreRefused(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, set.IsEmpty())
 }
+
+// TestCheckedLive checks that every live target is returned, and that one that fails its check, or
+// whose backend does not resolve, is returned unavailable with the reason. Nothing is stored.
+func TestCheckedLive(t *testing.T) {
+	child := s3Target(2, "b")
+	child.SetBackend("site")
+	child.GetS3().SetEndpointUrl("")
+	orphan := s3Target(3, "c")
+	orphan.SetBackend("gone")
+	admin := s3Target(4, "d")
+	admin.SetUnavailable(&flex.RSTUnavailable{Message: "maintenance"})
+	set := Set{
+		Live:     map[uint32]*flex.RemoteStorageTarget{1: s3Target(1, "a"), 2: child, 3: orphan, 4: admin},
+		Backends: map[string]*flex.RemoteStorageTarget{"site": s3Backend("site", "")},
+		Deleted:  map[uint32]Deleted{},
+	}
+	checked := []uint32{}
+	check := func(definition, backend, effective *flex.RemoteStorageTarget) error {
+		checked = append(checked, definition.GetId())
+		if definition.GetId() == 4 {
+			require.NotNil(t, effective)
+			return errors.New("it must set region")
+		}
+		if definition.GetId() == 2 {
+			assert.Equal(t, "site", backend.GetName(), "the check gets the backend the target names")
+			assert.Empty(t, effective.GetBackend())
+		}
+		return nil
+	}
+
+	live, failures := set.CheckedLive(check)
+	require.Len(t, live, 4)
+	assert.Equal(t, []uint32{1, 2, 4}, checked, "a target whose backend does not resolve is not checked")
+	assert.False(t, live[0].HasUnavailable())
+	assert.False(t, live[1].HasUnavailable())
+	assert.Equal(t, "", live[2].GetBackend(), "a target whose backend is gone is returned without it")
+	assert.Contains(t, live[2].GetUnavailable().GetMessage(), `cannot be set up: `)
+	assert.Contains(t, live[2].GetUnavailable().GetMessage(), `"gone"`)
+	assert.Equal(t, "cannot be set up: it must set region", live[3].GetUnavailable().GetMessage(), "the reason replaces an admin's note")
+	assert.False(t, live[3].GetUnavailable().HasSince(), "a computed reason carries no since, so every apply gives the same config")
+	assert.Len(t, failures, 2)
+	assert.Equal(t, "maintenance", set.Live[4].GetUnavailable().GetMessage(), "the stored definition is not changed")
+
+	live, failures = set.CheckedLive(nil)
+	assert.Len(t, failures, 1, "without a check only the resolve can fail")
+	assert.Equal(t, "maintenance", live[3].GetUnavailable().GetMessage())
+}

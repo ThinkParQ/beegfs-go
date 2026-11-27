@@ -140,9 +140,9 @@ func TestCreateRSTWithBackend(t *testing.T) {
 		overrides := s3Child(10, "team", "b10")
 		overrides.GetS3().SetRegion("own-r")
 		overrides.GetS3().SetSecretKey("own-secret")
-		_, err = m.CreateRST(ctx, overrides, CreateRSTOptions{})
+		_, err = m.CreateRST(ctx, overrides, CreateRSTOptions{AllowUnavailable: true})
 		requireCode(t, err, codes.InvalidArgument)
-		assert.ErrorContains(t, err, "it cannot set region, secret-key, because its backend provides them")
+		assert.ErrorContains(t, err, "it cannot set region, secret-key, because its backend provides them", "a setting with two sources is refused even with allow_unavailable")
 		_, err = m.CreateRST(ctx, overrides, CreateRSTOptions{Adopt: true})
 		requireCode(t, err, codes.InvalidArgument)
 		assert.ErrorContains(t, err, "it cannot set region, secret-key", "adopt makes nothing optional that would conflict")
@@ -228,12 +228,18 @@ func TestRSTBackendRoles(t *testing.T) {
 
 	withBucket := s3Connection("https://new", "k", "")
 	withBucket.SetBucket("b")
-	_, err = m.CreateRSTBackend(ctx, s3Backend("new", "", withBucket), false)
+	_, err = m.CreateRSTBackend(ctx, s3Backend("new", "", withBucket), true)
 	requireCode(t, err, codes.InvalidArgument)
-	assert.ErrorContains(t, err, "cannot set bucket")
+	assert.ErrorContains(t, err, "cannot set bucket", "a setting with two sources is refused even with allow_unavailable")
 
 	_, backends := definitionsByID(t, m)
+	assert.NotContains(t, backends, "new")
 	site := backends["site"]
+	bucketed := proto.Clone(site).(*flex.RemoteStorageTarget)
+	bucketed.GetS3().SetBucket("b")
+	_, err = m.UpdateRSTBackend(ctx, "site", bucketed, site, false, true)
+	requireCode(t, err, codes.InvalidArgument)
+	assert.ErrorContains(t, err, "cannot set bucket")
 	cleared := proto.Clone(site).(*flex.RemoteStorageTarget)
 	cleared.GetS3().SetAccessKey("")
 	_, err = m.UpdateRSTBackend(ctx, "site", cleared, site, false, false)
@@ -268,7 +274,7 @@ func TestRSTWithABackendSetsNoConnection(t *testing.T) {
 
 		attached := proto.Clone(read).(*flex.RemoteStorageTarget)
 		attached.SetBackend("team")
-		_, err = m.UpdateRST(ctx, attached, read, true, false)
+		_, err = m.UpdateRST(ctx, attached, read, true, true)
 		requireCode(t, err, codes.InvalidArgument)
 		assert.ErrorContains(t, err, "it cannot set endpoint-url, region, access-key, secret-key, because its backend provides them")
 		assert.ErrorContains(t, err, "must clear its own connection settings in the same change")
@@ -284,9 +290,12 @@ func TestRSTWithABackendSetsNoConnection(t *testing.T) {
 		read := definitions[1]
 		changed := proto.Clone(read).(*flex.RemoteStorageTarget)
 		changed.GetS3().SetEndpointUrl("https://own")
-		_, err := m.UpdateRST(ctx, changed, read, true, false)
+		_, err := m.UpdateRST(ctx, changed, read, true, true)
 		requireCode(t, err, codes.InvalidArgument)
 		assert.ErrorContains(t, err, "it cannot set endpoint-url")
+		assert.NotContains(t, err.Error(), "must clear its own connection", "the target already had the backend")
+		definitions, _ = definitionsByID(t, m)
+		assert.Empty(t, definitions[1].GetS3().GetEndpointUrl(), "nothing is stored, even with allow_unavailable")
 	})
 }
 

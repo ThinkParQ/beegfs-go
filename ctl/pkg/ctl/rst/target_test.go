@@ -258,3 +258,28 @@ func TestVerifyBackendRefusesTimeoutsTheRequestCannotCarry(t *testing.T) {
 		assert.ErrorContains(t, err, "the verify timeout", timeout.String())
 	}
 }
+
+func TestApplyTargetChangesUnavailable(t *testing.T) {
+	target := archiveTarget()
+
+	unchanged, err := ApplyTargetChanges(target, TargetChanges{})
+	require.NoError(t, err)
+	assert.False(t, unchanged.HasUnavailable(), "no change leaves the state as it is")
+
+	down, err := ApplyTargetChanges(target, TargetChanges{Unavailable: &UnavailableChange{Unavailable: true, Message: "maintenance"}})
+	require.NoError(t, err)
+	assert.Equal(t, "maintenance", down.GetUnavailable().GetMessage())
+	assert.True(t, down.GetUnavailable().HasSince())
+	assert.False(t, target.HasUnavailable(), "the caller's config is not changed")
+
+	renamed, err := ApplyTargetChanges(down, TargetChanges{Name: ptr("renamed")})
+	require.NoError(t, err)
+	assert.Equal(t, "maintenance", renamed.GetUnavailable().GetMessage(), "a modify keeps the state")
+
+	up, err := ApplyTargetChanges(down, TargetChanges{Unavailable: &UnavailableChange{}})
+	require.NoError(t, err)
+	assert.False(t, up.HasUnavailable())
+
+	_, err = ApplyTargetChanges(down, TargetChanges{Unavailable: &UnavailableChange{Message: "x"}})
+	assert.ErrorContains(t, err, "an available target has no message")
+}
