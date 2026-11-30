@@ -160,9 +160,11 @@ type worker struct {
 	workJournal          *kvstore.MapStore[*workEntry]
 	jobStore             *kvstore.MapStore[map[string]string]
 	beeRemoteClient      *beeremote.Client
-	rescheduleWork       scheduler.AddRescheduleWorkTokenFn
-	workerSaturation     []func() float64
-	metrics              managerMetrics
+	// isReady reports whether the node holds a configuration Remote accepted (Manager.IsReady).
+	isReady          func() bool
+	rescheduleWork   scheduler.AddRescheduleWorkTokenFn
+	workerSaturation []func() float64
+	metrics          managerMetrics
 }
 
 func (w *worker) run(ctx context.Context) {
@@ -318,6 +320,21 @@ func (w *worker) process(shutdownCtx context.Context, work workAssignment) {
 		return
 	}
 
+	// The manage loop pulls no work while the node is not ready, but a request it pulled before the
+	// node refused Remote's configuration may still be queued. Starting it would use RSTs Remote may
+	// no longer serve (see Manager.UpdateConfig), so it waits like a request that is not ready yet.
+	if !w.isReady() {
+		entry.ExecuteAfter = time.Now().Add(workDelayMinimum)
+		status.SetState(flex.Work_RESCHEDULED)
+		status.SetMessage("waiting for this node to accept the remote storage targets from remote")
+		if w.sendWorkResult(shutdownCtx, work, result.Work) == sendDiscarded {
+			cleanupEntries = true
+			return
+		}
+		w.rescheduleWork(work.submissionID, entry.ExecuteAfter)
+		return
+	}
+
 	client, ok := w.remoteStorageTargets.Get(request.RemoteStorageTarget)
 	if !ok {
 		log.Debug("work request specifies an unknown RST")
@@ -326,6 +343,12 @@ func (w *worker) process(shutdownCtx context.Context, work workAssignment) {
 		if w.sendWorkResult(shutdownCtx, work, result.Work).settled() {
 			cleanupEntries = true
 		}
+		return
+	}
+
+	// A target that may not take work fails the work before it starts (see failUnavailable).
+	if failed, settled := w.failUnavailable(shutdownCtx, work, entry, log); failed {
+		cleanupEntries = settled
 		return
 	}
 
@@ -402,6 +425,33 @@ func (w *worker) process(shutdownCtx context.Context, work workAssignment) {
 	}
 }
 
+// failUnavailable fails the work request when its target may not take work, and reports whether
+// it did. It runs before a work request starts, and before each part that is not completed yet. It
+// reads the target's state from the store, which every push from Remote updates, so it sees an
+// admin's set-state as soon as this node receives it (see rst.ClientStore.CheckAvailable).
+//
+// The rules:
+//   - An available target, and the job builder, pass.
+//   - An unavailable target fails the work: state FAILED, the reason as its message, and the
+//     result sent to Remote, as a provider error fails it. A part in flight is never interrupted,
+//     because this runs only between parts. Completed parts stay completed in the result, so a
+//     resume can skip them. Nothing waits on this node, because Remote keeps the failed job.
+//
+// failed reports that the work was failed, and the caller must stop it. settled reports that
+// Remote took the result, so the caller can clean up the node's entries. A result Remote did not
+// take yet stays journaled and is sent again.
+func (w *worker) failUnavailable(shutdownCtx context.Context, work workAssignment, entry *workEntry, log *zap.Logger) (failed bool, settled bool) {
+	err := w.remoteStorageTargets.CheckAvailable(entry.WorkRequest.RemoteStorageTarget)
+	if err == nil {
+		return false, false
+	}
+	log.Debug("failing work request because its remote target is unavailable", zap.Error(err))
+	status := entry.WorkResult.GetStatus()
+	status.SetState(flex.Work_FAILED)
+	status.SetMessage(err.Error())
+	return true, w.sendWorkResult(shutdownCtx, work, entry.WorkResult.Work).settled()
+}
+
 func (w *worker) processWork(shutdownCtx context.Context, work workAssignment, client rst.Provider, entry *workEntry, commitWorkPart func(), log *zap.Logger) (cleanupEntries bool) {
 	request := entry.WorkRequest
 	result := entry.WorkResult
@@ -414,6 +464,12 @@ func (w *worker) processWork(shutdownCtx context.Context, work workAssignment, c
 		if part.GetCompleted() {
 			completedParts++
 			continue
+		}
+
+		// The target may have become unavailable while earlier parts ran. The part before this one
+		// is already committed as completed, so the failed result keeps it for a later resume.
+		if failed, settled := w.failUnavailable(shutdownCtx, work, entry, log); failed {
+			return settled
 		}
 
 		partResult := client.ExecuteWorkRequestPart(shutdownCtx, work.ctx, request.WorkRequest, part)
