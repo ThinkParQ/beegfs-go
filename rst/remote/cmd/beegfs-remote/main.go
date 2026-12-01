@@ -75,6 +75,8 @@ func main() {
 	pflag.Bool("version", false, "Print the version then exit.")
 	pflag.String("cfg-file", "", "The path to the a configuration file (can be omitted to set all configuration using flags and/or environment variables). When Remote Storage Targets are configured using a file, they can be updated without restarting the application.")
 	pflag.String("mount-point", "", "The path where BeeGFS is mounted.")
+	pflag.String("auth.auth-file", "", "Read the connection authentication secret from this file instead of the file the BeeGFS client of mount-point reports. Only needed when the client's settings or its auth file cannot be read, such as in a container.")
+	pflag.Bool("auth.auth-disable", false, "Run without connection authentication when the settings of the BeeGFS client of mount-point cannot be read. Only for file systems that do not use connection authentication.")
 	pflag.String("service-name", "beegfs-remote", "Service name used in telemetry resource attributes.")
 	pflag.String("log.type", "stderr", "Where log messages should be sent ('stderr', 'stdout', 'syslog', 'logfile').")
 	pflag.String("log.file", "/var/log/beegfs/beegfs-remote.log", "The path to the desired log file when logType is 'log.file' (if needed the directory and all parent directories will be created).")

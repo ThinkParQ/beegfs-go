@@ -253,21 +253,25 @@ func TestStringToProtoEnumHookOptionalEnum(t *testing.T) {
 	assert.Equal(t, flex.RemoteStorageTarget_XtreemStore_BulkOperation_EFFICIENT_RETRIEVE, *target.Operation)
 }
 
-// The [auth] settings have no defaults, so connauth can tell an absent key from false. This only
-// holds while nothing registers a flag for them, because a flag always supplies a default.
-func TestAuthSettingsDecodeUnsetAsNil(t *testing.T) {
+// TestAuthSettingsDecode checks that the [auth] settings decode to their zero values when absent,
+// and to the given values from the configuration file, the environment and the command line. The
+// flags match those registered in main. connauth treats the zero values as unset.
+func TestAuthSettingsDecode(t *testing.T) {
 	const baseCfg = `
 [job]
 path-db = "/var/lib/beegfs/remote/path.badger"
 min-job-entries-per-rst = 2
 max-job-entries-per-rst = 4
 `
-	loadCfg := func(t *testing.T, body string) *AppConfig {
+	loadCfg := func(t *testing.T, body string, args ...string) *AppConfig {
 		t.Helper()
 		cfgFile := filepath.Join(t.TempDir(), "beegfs-remote.toml")
 		require.NoError(t, os.WriteFile(cfgFile, []byte(body), 0644))
 		flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
 		flags.String(configmgr.FlagConfigFile, cfgFile, "")
+		flags.String("auth.auth-file", "", "")
+		flags.Bool("auth.auth-disable", false, "")
+		require.NoError(t, flags.Parse(args))
 		cfgMgr, err := configmgr.New(flags, "BEEREMOTE_", &AppConfig{}, SetRSTTypeHook())
 		require.NoError(t, err)
 		cfg, ok := cfgMgr.Get().(*AppConfig)
@@ -275,26 +279,30 @@ max-job-entries-per-rst = 4
 		return cfg
 	}
 
-	t.Run("absent keys decode to nil", func(t *testing.T) {
+	t.Run("absent keys decode to zero values", func(t *testing.T) {
 		cfg := loadCfg(t, baseCfg)
-		assert.Nil(t, cfg.Auth.AuthFile)
-		assert.Nil(t, cfg.Auth.AuthDisable)
+		assert.Empty(t, cfg.Auth.AuthFile)
+		assert.False(t, cfg.Auth.AuthDisable)
 	})
 
 	t.Run("keys in the config file decode to set values", func(t *testing.T) {
-		cfg := loadCfg(t, baseCfg+"[auth]\nauth-file = \"/run/secrets/conn.auth\"\nauth-disable = false\n")
-		require.NotNil(t, cfg.Auth.AuthFile)
-		assert.Equal(t, "/run/secrets/conn.auth", *cfg.Auth.AuthFile)
-		require.NotNil(t, cfg.Auth.AuthDisable)
-		assert.False(t, *cfg.Auth.AuthDisable)
+		cfg := loadCfg(t, baseCfg+"[auth]\nauth-file = \"/run/secrets/conn.auth\"\n")
+		assert.Equal(t, "/run/secrets/conn.auth", cfg.Auth.AuthFile)
+		assert.False(t, cfg.Auth.AuthDisable)
 	})
 
 	t.Run("environment variables decode to set values", func(t *testing.T) {
 		t.Setenv("BEEREMOTE_AUTH__AUTH_DISABLE", "true")
 		cfg := loadCfg(t, baseCfg)
-		require.NotNil(t, cfg.Auth.AuthDisable)
-		assert.True(t, *cfg.Auth.AuthDisable)
-		assert.Nil(t, cfg.Auth.AuthFile)
+		assert.True(t, cfg.Auth.AuthDisable)
+		assert.Empty(t, cfg.Auth.AuthFile)
+	})
+
+	t.Run("flags decode to set values and override the config file", func(t *testing.T) {
+		cfg := loadCfg(t, baseCfg+"[auth]\nauth-file = \"/run/secrets/conn.auth\"\n", "--auth.auth-file=/run/secrets/flag.auth")
+		assert.Equal(t, "/run/secrets/flag.auth", cfg.Auth.AuthFile)
+		cfg = loadCfg(t, baseCfg, "--auth.auth-disable")
+		assert.True(t, cfg.Auth.AuthDisable)
 	})
 }
 
@@ -324,6 +332,6 @@ max-job-entries-per-rst = 4
 	authFile, authDisable := cfg.Management.AuthFile, cfg.Management.AuthDisable
 	assert.Equal(t, "/etc/beegfs/old.auth", authFile)
 	assert.True(t, authDisable)
-	assert.Nil(t, cfg.Auth.AuthFile, "the deprecated settings must not fill in [auth]")
-	assert.Nil(t, cfg.Auth.AuthDisable, "the deprecated settings must not fill in [auth]")
+	assert.Empty(t, cfg.Auth.AuthFile, "the deprecated settings must not fill in [auth]")
+	assert.False(t, cfg.Auth.AuthDisable, "the deprecated settings must not fill in [auth]")
 }

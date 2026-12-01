@@ -18,8 +18,8 @@
 //
 // The optional [auth] settings cover environments where the client's settings or its auth file
 // cannot be read, such as a container that hides /proc/fs/beegfs or does not have the file at the
-// path the client reports. They have no defaults, so an absent key is distinguishable from false.
-// The client stays the authority whenever it can be read:
+// path the client reports. They default to an empty auth-file and auth-disable = false, which both
+// mean unset. The client stays the authority whenever it can be read:
 //
 //	| Client settings | [auth] settings      | Result                                          |
 //	|-----------------|----------------------|-------------------------------------------------|
@@ -61,25 +61,12 @@ const (
 // variable, so tests can return fixed clients without a real mount.
 var getClients = procfs.GetBeeGFSClients
 
-// Settings are the optional [auth] settings of Remote and Sync. A nil field was not set. They are
-// read from the configuration file or environment only. A command line flag always has a default,
-// so an unset key could not be told apart.
+// Settings are the optional [auth] settings of Remote and Sync. They can be set from the command
+// line, the environment or the configuration file. The zero value of each field means unset: an
+// empty AuthFile names no file, and AuthDisable = false asks for nothing.
 type Settings struct {
-	AuthFile    *string `mapstructure:"auth-file"`
-	AuthDisable *bool   `mapstructure:"auth-disable"`
-}
-
-// file returns the configured auth file, or "" when unset.
-func (s Settings) file() string {
-	if s.AuthFile == nil {
-		return ""
-	}
-	return *s.AuthFile
-}
-
-// disabled reports whether auth-disable is set to true.
-func (s Settings) disabled() bool {
-	return s.AuthDisable != nil && *s.AuthDisable
+	AuthFile    string `mapstructure:"auth-file"`
+	AuthDisable bool   `mapstructure:"auth-disable"`
 }
 
 // State is the ConnAuth state a service uses.
@@ -142,16 +129,16 @@ func FromMount(ctx context.Context, mountPath string, settings Settings, log *lo
 // that serves mountPath, or nil when no client was found. A client that does not report
 // connDisableAuthentication counts as not readable, because it predates reporting it.
 func resolve(clientCfg map[string]string, settings Settings, mountPath string) (State, error) {
-	if settings.file() != "" && settings.disabled() {
+	if settings.AuthFile != "" && settings.AuthDisable {
 		return State{}, errors.New("auth.auth-file and auth.auth-disable cannot both be set")
 	}
 
 	clientDisabled, readable := clientCfg[disableAuthKey]
 	if !readable {
 		switch {
-		case settings.file() != "":
-			return readSecret(settings.file(), sourceAuthFile)
-		case settings.disabled():
+		case settings.AuthFile != "":
+			return readSecret(settings.AuthFile, sourceAuthFile)
+		case settings.AuthDisable:
 			return State{Source: sourceAuthDisable}, nil
 		}
 		return State{}, fmt.Errorf("cannot read the connection authentication settings of the BeeGFS client of %s from /proc/fs/beegfs (hint: make /proc/fs/beegfs readable where this service runs, or set auth.auth-file; set auth.auth-disable only if the file system does not use connection authentication)", mountPath)
@@ -159,7 +146,7 @@ func resolve(clientCfg map[string]string, settings Settings, mountPath string) (
 
 	switch clientDisabled {
 	case "true":
-		if settings.file() != "" {
+		if settings.AuthFile != "" {
 			return State{}, fmt.Errorf("auth.auth-file is set, but the BeeGFS client of %s does not use connection authentication", mountPath)
 		}
 		return State{Source: sourceClient}, nil
@@ -168,11 +155,11 @@ func resolve(clientCfg map[string]string, settings Settings, mountPath string) (
 		return State{}, fmt.Errorf("the BeeGFS client of %s reports an unexpected value %q for %s", mountPath, clientDisabled, disableAuthKey)
 	}
 
-	if settings.disabled() {
+	if settings.AuthDisable {
 		return State{}, fmt.Errorf("auth.auth-disable is set, but the BeeGFS client of %s uses connection authentication", mountPath)
 	}
-	if settings.file() != "" {
-		return readSecret(settings.file(), sourceAuthFile)
+	if settings.AuthFile != "" {
+		return readSecret(settings.AuthFile, sourceAuthFile)
 	}
 	path := clientCfg[authFileKey]
 	if path == "" {

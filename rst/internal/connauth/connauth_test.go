@@ -33,10 +33,9 @@ func TestResolve(t *testing.T) {
 	off := map[string]string{disableAuthKey: "true"}
 	tooOld := map[string]string{authFileKey: clientFile}
 
-	file := func(p string) Settings { return Settings{AuthFile: &p} }
-	disable := func(b bool) Settings { return Settings{AuthDisable: &b} }
-	both := Settings{AuthFile: &settingsFile, AuthDisable: new(bool)}
-	*both.AuthDisable = true
+	file := func(p string) Settings { return Settings{AuthFile: p} }
+	disable := func(b bool) Settings { return Settings{AuthDisable: b} }
+	both := Settings{AuthFile: settingsFile, AuthDisable: true}
 
 	const unreadableHint = "make /proc/fs/beegfs readable"
 
@@ -119,7 +118,6 @@ func TestFromMount(t *testing.T) {
 
 	clientOn := procfs.Client{ID: "c1", Config: map[string]string{disableAuthKey: "false", authFileKey: clientFile}}
 	clientOff := procfs.Client{ID: "c2", Config: map[string]string{disableAuthKey: "true"}}
-	disableSetting := true
 
 	testCases := []struct {
 		name       string
@@ -136,7 +134,7 @@ func TestFromMount(t *testing.T) {
 		{name: "procfsError", mount: mount, clientsErr: errors.New("boom"), wantErr: "reading the BeeGFS client configuration from /proc/fs/beegfs: boom"},
 		{name: "twoClients", mount: mount, clients: []procfs.Client{clientOn, clientOff}, wantErr: "found 2 BeeGFS clients"},
 		{name: "noClientNoSettings", mount: mount, wantErr: "make /proc/fs/beegfs readable"},
-		{name: "noClientDisable", mount: mount, settings: Settings{AuthDisable: &disableSetting}, wantSource: sourceAuthDisable, wantLevel: zapcore.WarnLevel},
+		{name: "noClientDisable", mount: mount, settings: Settings{AuthDisable: true}, wantSource: sourceAuthDisable, wantLevel: zapcore.WarnLevel},
 		{name: "clientOn", mount: mount, clients: []procfs.Client{clientOn}, wantSecret: secret, wantSource: sourceClient, wantLevel: zapcore.InfoLevel},
 		{name: "clientOff", mount: mount, clients: []procfs.Client{clientOff}, wantSource: sourceClient, wantLevel: zapcore.WarnLevel},
 	}

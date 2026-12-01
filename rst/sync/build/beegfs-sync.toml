@@ -97,8 +97,8 @@ tls-disable = false
 # Remote stops using it.
 
 # [auth]: Optional. Only for environments where Sync cannot read the client's settings or its
-# auth file, such as a container. Both settings are unset by default and can be set in this file
-# or with environment variables, but not on the command line.
+# auth file, such as a container. Both settings are unset by default. An empty auth-file and
+# auth-disable = false also mean unset.
 #   - auth-file: Read the secret from this path instead of the client's connAuthFile. When the
 #     client's settings cannot be read, this also turns connection authentication on.
 #   - auth-disable: Set to true to run without connection authentication when the client's
