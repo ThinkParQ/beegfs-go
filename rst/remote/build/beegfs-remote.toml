@@ -35,7 +35,7 @@ service-name = "beegfs-remote"
 # auth-file = "/etc/beegfs/conn.auth"
 
 [management]
-address = "127.0.0.1:8010"
+address = "auto"
 tls-cert-file = "/etc/beegfs/cert.pem"
 tls-disable-verification = false
 tls-disable = false
@@ -240,7 +240,13 @@ rate-limit-event-types = ["*"]
 # Configuration for the BeeGFS management node must be specified under [management]. This
 # configuration is used to verify licensing and cannot be updated after the application is started.
 
-# address: The IP address and gRPC port for the BeeGFS management node. 
+# address: "auto" (the default), or the management node's gRPC address as host:port.
+#   - auto uses the management node of the BeeGFS client of mount-point.
+#   - An explicit address must serve the filesystem at mount-point, or Remote refuses to start.
+#   - If /proc/fs/beegfs cannot be read, an explicit address is used unchecked, and auto falls back
+#     to 127.0.0.1:8010. Both log a warning.
+# Remote pushes this setting to Sync nodes, and each applies the same rules to its own mount. Set an
+# explicit address only if every Sync node can reach it.
 
 # tls-disable-verification: Set to true to skip verifying the management TLS certificate. This
 # allows traffic to be encrypted, but puts the client at risk of a man-in-the-middle attack since it
