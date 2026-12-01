@@ -188,9 +188,11 @@ Using environment variables:
 
 	logger.Info("<=== BeeSync Initialized ===>")
 	logger.Info("start-of-day", zap.String("application", binaryName), zap.String("version", version), zap.String("commit", commit), zap.String("built", buildTime))
-	// Initialize and fetch the global CTL mount point. This ensures ctl.BeeGFSClient() can be used
-	// with absolute or relative paths from anywhere in the application. We pass the mountPoint
-	// directly to some components for legacy reasons (this can be refactored later if needed).
+	// Resolve the mount once. The client checks, connection authentication and CTL all follow its
+	// BeeGFS client. BeeGFSClient() also sets CTL's mount, which must happen here on the main
+	// goroutine: CTL sets it without a lock on the first call, and workers call BeeGFSClient() from
+	// many goroutines. The rest of CTL is configured when Remote pushes its configuration (see
+	// SetMount).
 	logger.Info("checking BeeGFS mount point")
 	// If we hang here, probably BeeGFS itself is not reachable.
 	mountPoint, err := ctl.BeeGFSClient(initialCfg.MountPoint)
@@ -214,8 +216,9 @@ Using environment variables:
 
 	// Sanity check mount point config. This was only added in 8.1 and we want Sync to be
 	// backwards compatible, so it is only enforced if the parameter exists and is set incorrectly.
-	if procFsClients, err := procfs.GetBeeGFSClients(ctx, procfs.GetBeeGFSClientsConfig{FilterByMounts: []string{mountPoint.GetMountPath()}}, logger); err != nil {
-		logger.Warn("unable to verify BeeGFS client configuration: unable to fetch configuration from /proc/fs/beegfs (ignoring)", zap.Error(err))
+	procFsClients, procFsErr := procfs.GetBeeGFSClients(ctx, procfs.GetBeeGFSClientsConfig{FilterByMounts: []string{mountPoint.GetMountPath()}}, logger)
+	if procFsErr != nil {
+		logger.Warn("unable to verify BeeGFS client configuration: unable to fetch configuration from /proc/fs/beegfs (ignoring)", zap.Error(procFsErr))
 	} else if len(procFsClients) != 1 {
 		logger.Warn("unable to verify BeeGFS client configuration: expected exactly one entry in /proc/fs/beegfs for this mount point (ignoring)", zap.String("mountPoint", mountPoint.GetMountPath()))
 	} else {
@@ -228,6 +231,7 @@ Using environment variables:
 			logger.Warn("the BeeGFS client version does not appear to support file locking: parameter 'sysBypassFileAccessCheckOnMeta' was not found in the client configuration (ignoring)")
 		}
 	}
+	clientFound := procFsErr == nil && len(procFsClients) == 1
 
 	// Connection authentication follows this node's BeeGFS client, with [auth] only as a fallback.
 	// Remote never decides it (see package connauth).
@@ -239,6 +243,7 @@ Using environment variables:
 		logger.Warn("unable to remove the copy of the auth secret written by an earlier version", zap.Error(err))
 	}
 	initialCfg.BeeRemote.SetAuth(authState.Secret, authState.AuthFile)
+	initialCfg.BeeRemote.SetMount(mountPoint.GetMountPath(), clientFound, logger)
 
 	beeRemoteClient, err := beeremote.New(initialCfg.BeeRemote)
 	if err != nil {

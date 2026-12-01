@@ -79,15 +79,15 @@ func TestClassifyRPCErrorUnauthenticated(t *testing.T) {
 	assert.ErrorContains(t, err, "connAuthFile")
 }
 
-// TestInitUsesNodeAuth checks the auth settings a Sync node hands to the CTL library when Remote
-// configures it. CTL must use the auth file of this node's own BeeGFS client. The AuthSecret and
-// AuthDisable fields Remote may still push, from an older Remote, are ignored, and the node writes
-// no copy of the secret.
+// TestInitUsesNodeAuth checks the auth and mount settings a Sync node hands to the CTL library when
+// Remote configures it. CTL must use the auth file of this node's own BeeGFS client, and the mount
+// that auth file was read from. The AuthSecret and AuthDisable fields Remote may still push, from
+// an older Remote, are ignored, and the node writes no copy of the secret.
 //
 // CTL keeps its settings in a process-wide singleton that can be set only once, so this must be
 // the only test in the package that initializes a grpcProvider.
 func TestInitUsesNodeAuth(t *testing.T) {
-	for _, key := range []string{"BEEGFS_AUTH_FILE", "BEEGFS_AUTH_DISABLE"} {
+	for _, key := range []string{"BEEGFS_AUTH_FILE", "BEEGFS_AUTH_DISABLE", "BEEGFS_MOUNT", "BEEGFS_MGMTD_ADDR", "BEEGFS_ALLOW_UNVERIFIED_MOUNT"} {
 		// t.Setenv restores the variable after the test. Unset it so CTL reads only its config.
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
@@ -96,8 +96,10 @@ func TestInitUsesNodeAuth(t *testing.T) {
 	useLegacyAuthFile(t, legacy)
 
 	const nodeAuthFile = "/etc/beegfs/node-client.auth"
+	const nodeMount = "/mnt/node-beegfs"
 	cfg := Config{TlsDisable: true}
 	cfg.SetAuth([]byte("node secret"), nodeAuthFile)
+	cfg.SetMount(nodeMount, true, nil)
 	client, err := New(cfg)
 	require.NoError(t, err)
 
@@ -113,6 +115,11 @@ func TestInitUsesNodeAuth(t *testing.T) {
 	t.Cleanup(func() { _ = client.disconnect() })
 
 	assert.Equal(t, nodeAuthFile, viper.GetString(config.AuthFileKey))
+	// IsSet, not only GetString: CTL decides that a mount was given with viper.IsSet().
+	assert.True(t, viper.IsSet(config.BeeGFSMountPointKey), "CTL must treat the node's mount as given")
+	assert.Equal(t, nodeMount, viper.GetString(config.BeeGFSMountPointKey), "CTL must use the mount connection authentication was read from")
+	assert.Equal(t, "127.0.0.1:2", viper.GetString(config.ManagementAddrKey), "CTL must use the address Remote pushed")
+	assert.True(t, viper.GetBool(config.AllowUnverifiedMountKey))
 	assert.False(t, viper.GetBool(config.AuthDisableKey), "CTL must keep authentication on while the node's client uses it")
 	assert.NoFileExists(t, legacy, "the node must not write the secret Remote pushed")
 }

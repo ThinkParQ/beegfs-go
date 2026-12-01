@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/registry"
 	"github.com/thinkparq/protobuf/go/beeremote"
 	"github.com/thinkparq/protobuf/go/flex"
@@ -28,6 +29,9 @@ type Config struct {
 	// SetAuth.
 	authSecret             []byte
 	authFile               string
+	mountPath              string
+	clientFound            bool
+	log                    *logger.Logger
 	TlsCertFile            string `mapstructure:"tls-cert-file"`
 	TLSDisableVerification bool   `mapstructure:"tls-disable-verification"`
 	TlsDisable             bool   `mapstructure:"tls-disable"`
@@ -39,6 +43,12 @@ type Config struct {
 func (c *Config) SetAuth(secret []byte, path string) {
 	c.authSecret = secret
 	c.authFile = path
+}
+
+// SetMount records this node's mount root for CTL, and whether /proc/fs/beegfs shows its client
+// (see mgmtdaddr.Resolve). Call it before New. log may be nil.
+func (c *Config) SetMount(path string, clientFound bool, log *logger.Logger) {
+	c.mountPath, c.clientFound, c.log = path, clientFound, log
 }
 
 // Client is setup so the provider can be swapped out after the client is initialized.

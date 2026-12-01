@@ -12,6 +12,7 @@ import (
 	"github.com/thinkparq/beegfs-go/common/beegfs/beegrpc"
 	"github.com/thinkparq/beegfs-go/common/rst"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/config"
+	"github.com/thinkparq/beegfs-go/rst/internal/mgmtdaddr"
 	"github.com/thinkparq/protobuf/go/beeremote"
 	"github.com/thinkparq/protobuf/go/flex"
 	"google.golang.org/grpc"
@@ -100,17 +101,18 @@ func (c *grpcProvider) init(cfg Config) error {
 
 	err = config.InitViperFromExternal(
 		config.GlobalConfig{
-			MgmtdAddress:                cfg.dynamic.MgmtdAddress,
+			Mount:                       cfg.mountPath,
+			MgmtdAddress:                mgmtdaddr.Resolve(cfg.dynamic.MgmtdAddress, cfg.clientFound, cfg.mountPath, cfg.log),
+			AllowUnverifiedMount:        true,
 			MgmtdTLSCertFile:            syncMgmtdTLSCertFile,
 			MgmtdTLSDisableVerification: cfg.dynamic.MgmtdTlsDisableVerification,
 			MgmtdTLSDisable:             cfg.dynamic.MgmtdTlsDisable,
 			MgmtdUseProxy:               cfg.dynamic.MgmtdUseProxy,
-			// CTL uses the same auth file as this node's BeeGFS client (see package connauth).
-			AuthFile:      cfg.authFile,
-			AuthDisable:   cfg.authSecret == nil,
-			RemoteAddress: cfg.dynamic.Address,
-			NumWorkers:    runtime.GOMAXPROCS(0),
-			ConnTimeoutMs: 500,
+			AuthFile:                    cfg.authFile,
+			AuthDisable:                 cfg.authSecret == nil,
+			RemoteAddress:               cfg.dynamic.Address,
+			NumWorkers:                  runtime.GOMAXPROCS(0),
+			ConnTimeoutMs:               500,
 		},
 	)
 	if errors.Is(err, config.ErrViperAlreadyInit) {

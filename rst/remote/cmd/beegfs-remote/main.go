@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -14,9 +15,7 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
-	"github.com/thinkparq/beegfs-go/common/beegfs/beegrpc"
 	"github.com/thinkparq/beegfs-go/common/configmgr"
-	"github.com/thinkparq/beegfs-go/common/filesystem"
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/registry"
 	"github.com/thinkparq/beegfs-go/common/rst"
@@ -24,9 +23,11 @@ import (
 	ctl "github.com/thinkparq/beegfs-go/ctl/pkg/config"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/ctl/procfs"
 	"github.com/thinkparq/beegfs-go/rst/internal/connauth"
+	"github.com/thinkparq/beegfs-go/rst/internal/mgmtdaddr"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/config"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/job"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/server"
+	"github.com/thinkparq/beegfs-go/rst/remote/internal/worker"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/workermgr"
 	"github.com/thinkparq/beegfs-go/watch/pkg/dispatch"
 	"github.com/thinkparq/beegfs-go/watch/pkg/subscriber"
@@ -100,7 +101,7 @@ func main() {
 	pflag.String("telemetry.logs.tls-cert-file", "", "Use the specified certificate to verify and encrypt OTLP log traffic. Leave empty to only use the system's default certificate pool.")
 	pflag.Bool("telemetry.logs.tls-disable-verification", false, "Disable TLS server verification for OTLP log connections.")
 	pflag.Bool("telemetry.logs.tls-disable", false, "Disable TLS entirely for OTLP log connections.")
-	pflag.String("management.address", "127.0.0.1:8010", "The hostname:port of the BeeGFS management node.")
+	pflag.String("management.address", ctl.BeeGFSMgmtdAddrAuto, "The hostname:port of the BeeGFS management node, or 'auto' to use the management node of the BeeGFS client of mount-point. An explicit address must serve the filesystem mounted at mount-point.")
 	pflag.String("management.tls-cert-file", "/etc/beegfs/cert.pem", "Use the specified certificate to verify and encrypt gRPC traffic to the Management node. Leave empty to only use the system's default certificate pool.")
 	pflag.Bool("management.tls-disable-verification", false, "Disable TLS verification for gRPC communication to the Management node.")
 	pflag.Bool("management.tls-disable", false, "Disable TLS entirely for gRPC communication to the Management node.")
@@ -229,21 +230,29 @@ Using environment variables:
 
 	cfgMgr.AddListener(logger)
 
-	// CTL is configured once, so the connection authentication state must be known before that.
-	// It follows the BeeGFS client of mount-point, with [auth] only as a fallback (see package
-	// connauth). FromMount needs the root of the mount, and ctl.BeeGFSClient cannot find it before
-	// CTL is configured. NewFromPath finds it the same way ctl.BeeGFSClient does below.
-	authMount, err := filesystem.NewFromPath(initialCfg.MountPoint)
+	// Resolve the mount once. Connection authentication, the management address and CTL all follow
+	// the BeeGFS client of this mount. BeeGFSClient() also sets CTL's mount, which must happen here
+	// on the main goroutine: CTL sets it without a lock on the first call, and job requests and Watch
+	// events call BeeGFSClient() from many goroutines.
+	logger.Info("checking BeeGFS mount point")
+	// If we hang here, probably BeeGFS itself is not reachable.
+	mountPoint, err := ctl.BeeGFSClient(initialCfg.MountPoint)
 	if err != nil {
 		logger.Fatal("unable to access BeeGFS mount point", zap.Error(err))
 	}
-	authState, err := connauth.FromMount(context.Background(), authMount.GetMountPath(), initialCfg.Auth, logger)
+	authState, err := connauth.FromMount(context.Background(), mountPoint.GetMountPath(), initialCfg.Auth, logger)
 	if err != nil {
 		logger.Fatal("unable to determine BeeGFS connection authentication", zap.Error(err))
 	}
+	procFsClients, procFsErr := procfs.GetBeeGFSClients(context.Background(), procfs.GetBeeGFSClientsConfig{FilterByMounts: []string{mountPoint.GetMountPath()}}, logger)
+	clientFound := procFsErr == nil && len(procFsClients) == 1
+	mgmtdAddress := mgmtdaddr.Resolve(initialCfg.Management.Address, clientFound, mountPoint.GetMountPath(), logger)
+	warnLoopbackMgmtdAddress(logger, initialCfg.Management.Address, initialCfg.Workers)
 	err = ctl.InitViperFromExternal(
 		ctl.GlobalConfig{
-			MgmtdAddress:                initialCfg.Management.Address,
+			Mount:                       mountPoint.GetMountPath(),
+			MgmtdAddress:                mgmtdAddress,
+			AllowUnverifiedMount:        true,
 			MgmtdTLSCertFile:            initialCfg.Management.TLSCertFile,
 			MgmtdTLSDisableVerification: initialCfg.Management.TLSDisableVerification,
 			MgmtdTLSDisable:             initialCfg.Management.TLSDisable,
@@ -261,15 +270,6 @@ Using environment variables:
 
 	logger.Info("<=== BeeRemote Initialized ===>")
 	logger.Info("start-of-day", zap.String("application", binaryName), zap.String("version", version), zap.String("commit", commit), zap.String("built", buildTime))
-	// Initialize and fetch the global CTL mount point. This ensures ctl.BeeGFSClient() can be used
-	// with absolute or relative paths from anywhere in the application. We pass the mountPoint
-	// directly to some components for legacy reasons (this can be refactored later if needed).
-	logger.Info("checking BeeGFS mount point")
-	// If we hang here, probably BeeGFS itself is not reachable.
-	mountPoint, err := ctl.BeeGFSClient(initialCfg.MountPoint)
-	if err != nil {
-		logger.Fatal("unable to access BeeGFS mount point", zap.Error(err))
-	}
 
 	// Create a channel to receive OS signals to coordinate graceful shutdown:
 	sigs := make(chan os.Signal, 1)
@@ -287,8 +287,8 @@ Using environment variables:
 
 	// Sanity check mount point config. This was only added in 8.1 and we want Remote to be
 	// backwards compatible, so it is only enforced if the parameter exists and is set incorrectly.
-	if procFsClients, err := procfs.GetBeeGFSClients(ctx, procfs.GetBeeGFSClientsConfig{FilterByMounts: []string{mountPoint.GetMountPath()}}, logger); err != nil {
-		logger.Warn("unable to verify BeeGFS client configuration: unable to fetch configuration from /proc/fs/beegfs (ignoring)", zap.Error(err))
+	if procFsErr != nil {
+		logger.Warn("unable to verify BeeGFS client configuration: unable to fetch configuration from /proc/fs/beegfs (ignoring)", zap.Error(procFsErr))
 	} else if len(procFsClients) != 1 {
 		logger.Warn("unable to verify BeeGFS client configuration: expected exactly one entry in /proc/fs/beegfs for this mount point (ignoring)", zap.String("mountPoint", mountPoint.GetMountPath()))
 	} else {
@@ -311,35 +311,20 @@ Using environment variables:
 			logger.Fatal("unable to read management TLS certificate", zap.Error(err))
 		}
 	}
-	// The only thing currently requiring a mgmtd client is license verification. Immediately
-	// disconnect client after determining the license status to discourage reuse without first
-	// evaluating if a more robust strategy to manage long-term connections to the mgmtd is required
-	// for future use cases (such as downloading configuration from mgmtd).
-	if mgmtdClient, err := beegrpc.NewMgmtd(
-		initialCfg.Management.Address,
-		beegrpc.WithTLSDisable(initialCfg.Management.TLSDisable),
-		beegrpc.WithTLSDisableVerification(initialCfg.Management.TLSDisableVerification),
-		beegrpc.WithTLSCaCert(cert),
-		beegrpc.WithAuthSecret(authState.Secret),
-		beegrpc.WithProxy(initialCfg.Management.UseProxy),
-	); err != nil {
-		// If the mgmtd is actually offline, usually we'll never get to this point. Startup will
-		// hang earlier trying to determine the BeeGFS mount point. This is why we don't do any
-		// extra retry logic here, the client will already try to reconnect and return an error
-		// after some time. If we do get to this point it is more likely there is a configuration
-		// error (for example the wrong mgmtd is configured on BeeRemote). The exception is if the
-		// mgmtd just went offline and the client hasn't yet set targets probably-offline. But in
-		// that scenario its probably better to refuse to startup prompting investigation.
-		logger.Fatal("unable to initialize BeeGFS mgmtd client", zap.Error(err))
-	} else {
-		licenseDetails, err := mgmtdClient.VerifyLicense(ctx, FeatureLicenseStr)
-		mgmtdClient.Cleanup()
-		if licenseDetails != nil {
-			logger.Info("downloaded license from BeeGFS management node", licenseDetails...)
-		}
-		if err != nil {
-			logger.Fatal("unable to verify license", zap.Error(err))
-		}
+	// ManagementClient() fails if an explicit address serves another filesystem than the mount, so
+	// Remote never acts on the wrong filesystem. No retry: an offline mgmtd usually hangs startup
+	// earlier, at the mount, so a failure here is more likely a configuration error.
+	mgmtdClient, err := ctl.ManagementClient()
+	if err != nil {
+		logger.Fatal("unable to connect to the BeeGFS management node", zap.String("management.address", mgmtdAddress), zap.String("mountPoint", mountPoint.GetMountPath()), zap.Error(err),
+			zap.String("hint", "--mgmtd-addr in the error is management.address"))
+	}
+	licenseDetails, err := mgmtdClient.VerifyLicense(ctx, FeatureLicenseStr)
+	if licenseDetails != nil {
+		logger.Info("downloaded license from BeeGFS management node", licenseDetails...)
+	}
+	if err != nil {
+		logger.Fatal("unable to verify license", zap.Error(err))
 	}
 
 	beeRemoteNode := newBeeRemoteNode(nodeID, initialCfg, cert)
@@ -408,11 +393,40 @@ Using environment variables:
 	logger.Info("shutdown all components, exiting")
 }
 
-// newBeeRemoteNode runs once at startup and builds the description of this Remote node that is
-// pushed to every Sync node. nodeID names this Remote. cfg is Remote's configuration, and cert is
-// the content of the management TLS certificate, or nil. It never sets AuthSecret or AuthDisable.
-// Sync nodes take their connection authentication from their own BeeGFS client, so the secret must
-// never travel in this message.
+// warnLoopbackMgmtdAddress warns when management.address is a loopback address and a Sync worker
+// runs on another host. Remote pushes the address to every Sync node, where loopback is that
+// node's own host.
+func warnLoopbackMgmtdAddress(log *logger.Logger, configured string, workers []worker.Config) {
+	if !isLoopback(configured) {
+		return
+	}
+	for _, w := range workers {
+		if w.Address != "" && !isLoopback(w.Address) {
+			log.Warn("management.address is a loopback address, but it is pushed to Sync nodes on other hosts, where it does not reach the management node",
+				zap.String("management.address", configured), zap.String("worker", w.Address),
+				zap.String("hint", "set management.address to auto, or to an address every Sync node can reach"))
+			return
+		}
+	}
+}
+
+// isLoopback reports whether addr, as host:port or host, names localhost or a loopback IP. It does
+// not resolve hostnames.
+func isLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// newBeeRemoteNode builds the description of this Remote pushed to every Sync node. It sends the
+// configured management.address, so "auto" makes each Sync node use its own client. It never sets
+// AuthSecret or AuthDisable: Sync nodes read their secret from their own client.
 func newBeeRemoteNode(nodeID string, cfg *config.AppConfig, cert []byte) *flex.BeeRemoteNode {
 	return flex.BeeRemoteNode_builder{
 		Id:                          nodeID,
