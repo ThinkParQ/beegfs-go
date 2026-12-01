@@ -40,6 +40,11 @@ const (
 	// authRejectOverflowHost is the key rejectLog uses for every new host once it tracks
 	// authRejectMaxHosts hosts that all logged within authRejectLogInterval.
 	authRejectOverflowHost = "other"
+	// authMissingMessage is the status a caller gets when it sends no secret. The caller logs it,
+	// and this service logs rejections only at debug level. So the status names the likely causes.
+	// An older caller, such as an older Remote calling Sync, cannot send a secret at all.
+	authMissingMessage = "request requires authentication but no secret was provided: the caller " +
+		"may be an older version that cannot send one, or may have authentication disabled"
 	// authRejectHint is the operator hint in a log of a rejected call (see rejectHint).
 	authRejectHint = "the caller must send the hash of the same auth file this service uses"
 	// authRejectWatchHint is the hint for a rejected Watch event stream (see rejectHint).
@@ -67,7 +72,7 @@ func AuthServerOptions(secret []byte, log *zap.Logger) []grpc.ServerOption {
 		got := md.Get(AuthSecretMetadataKey)
 		var err error
 		if len(got) == 0 {
-			err = status.Error(codes.Unauthenticated, "request requires authentication but no secret was provided")
+			err = status.Error(codes.Unauthenticated, authMissingMessage)
 		} else if subtle.ConstantTimeCompare([]byte(got[0]), want) != 1 {
 			err = status.Error(codes.Unauthenticated, "request requires authentication but provided secret doesn't match")
 		}

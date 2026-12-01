@@ -77,6 +77,28 @@ func TestAuthServerOptions(t *testing.T) {
 	}
 }
 
+// TestAuthServerOptionsMissingHint checks that a caller that sends no secret is told it may be an
+// older version. A caller with the wrong secret is not, because an older caller sends none.
+func TestAuthServerOptionsMissingHint(t *testing.T) {
+	secret := []byte("secret")
+	for _, tc := range []struct {
+		name         string
+		clientSecret []byte
+		wantHint     bool
+	}{
+		{"secretMissing", nil, true},
+		{"secretWrong", []byte("other"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := startHealthServer(t, secret, tc.clientSecret, zap.NewNop())
+			_, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{})
+			if got := strings.Contains(status.Convert(err).Message(), "older version"); got != tc.wantHint {
+				t.Errorf("message %q: hint present = %t, want %t", status.Convert(err).Message(), got, tc.wantHint)
+			}
+		})
+	}
+}
+
 // TestAuthServerOptionsLogsRejections checks that the server logs a rejected call once, names the
 // method, and never logs the secret. Later rejections inside the log interval are only counted.
 func TestAuthServerOptionsLogsRejections(t *testing.T) {
