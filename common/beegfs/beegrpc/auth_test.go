@@ -80,7 +80,7 @@ func TestAuthServerOptions(t *testing.T) {
 // TestAuthServerOptionsLogsRejections checks that the server logs a rejected call once, names the
 // method, and never logs the secret. Later rejections inside the log interval are only counted.
 func TestAuthServerOptionsLogsRejections(t *testing.T) {
-	core, logs := observer.New(zapcore.WarnLevel)
+	core, logs := observer.New(zapcore.DebugLevel)
 	secret := []byte("secret")
 	client := startHealthServer(t, secret, []byte("other"), zap.New(core))
 

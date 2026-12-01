@@ -20,7 +20,7 @@ import (
 // authRejectLogInterval without logging them, and reports that count in the next log. A context
 // without a peer counts as the host "unknown".
 func TestRejectLogRateLimit(t *testing.T) {
-	core, logs := observer.New(zapcore.WarnLevel)
+	core, logs := observer.New(zapcore.DebugLevel)
 	r := &rejectLog{log: zap.New(core)}
 	ctx := context.Background()
 	err := status.Error(codes.Unauthenticated, "no secret")
@@ -69,7 +69,7 @@ func peerCtx(t *testing.T, addr string) context.Context {
 // TestRejectLogPerHost checks that a host that retries in a loop does not hide another host, and
 // that a new port on the same host does not reset that host's limit.
 func TestRejectLogPerHost(t *testing.T) {
-	core, logs := observer.New(zapcore.WarnLevel)
+	core, logs := observer.New(zapcore.DebugLevel)
 	r := &rejectLog{log: zap.New(core)}
 	err := status.Error(codes.Unauthenticated, "no secret")
 
@@ -92,7 +92,7 @@ func TestRejectLogPerHost(t *testing.T) {
 // TestRejectLogHostCap checks that rejectLog tracks at most authRejectMaxHosts hosts plus the
 // overflow entry, and that it drops hosts whose last log is older than the interval to make room.
 func TestRejectLogHostCap(t *testing.T) {
-	core, logs := observer.New(zapcore.WarnLevel)
+	core, logs := observer.New(zapcore.DebugLevel)
 	r := &rejectLog{log: zap.New(core)}
 	err := status.Error(codes.Unauthenticated, "no secret")
 
@@ -127,7 +127,7 @@ func TestRejectLogHostCap(t *testing.T) {
 // TestRejectHint checks that a rejected Watch event stream gets the Watch hint, and every other
 // method gets the generic one.
 func TestRejectHint(t *testing.T) {
-	core, logs := observer.New(zapcore.WarnLevel)
+	core, logs := observer.New(zapcore.DebugLevel)
 	r := &rejectLog{log: zap.New(core)}
 	err := status.Error(codes.Unauthenticated, "no secret")
 

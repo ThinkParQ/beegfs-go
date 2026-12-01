@@ -54,8 +54,8 @@ const (
 // empty secret returns no options, so the server checks nothing. A call without the key, or with a
 // different hash, fails with codes.Unauthenticated before it reaches the handler.
 //
-// The server logs rejected calls to log as warnings, at most once per authRejectLogInterval for each
-// caller host (see rejectLog). Log must not be nil when secret is set.
+// The server logs rejected calls to log at debug level, at most once per authRejectLogInterval for
+// each caller host (see rejectLog). Log must not be nil when secret is set.
 func AuthServerOptions(secret []byte, log *zap.Logger) []grpc.ServerOption {
 	if len(secret) == 0 {
 		return nil
@@ -144,7 +144,7 @@ func (r *rejectLog) record(ctx context.Context, method string, err error) {
 	state.skipped = 0
 	r.mu.Unlock()
 
-	r.log.Warn("rejected a call that failed BeeGFS connection authentication",
+	r.log.Debug("rejected a call that failed BeeGFS connection authentication",
 		zap.String("caller", caller), zap.String("method", method),
 		zap.String("reason", status.Convert(err).Message()),
 		zap.Int("rejectedSinceLastLog", skipped),

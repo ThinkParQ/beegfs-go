@@ -208,8 +208,8 @@ rate-limit-event-types = ["*"]
 #     do (see below).
 # Sync nodes follow the same rule with their own client, so the clients of Remote and of every Sync
 # node must use the same secret. Every Watch subscriber entry for Remote must set
-# grpc-send-auth-secret = true. Remote logs rejected calls at most once per minute per host, with a
-# hint.
+# grpc-send-auth-secret = true. Remote logs rejected calls at debug level (log.level 4 or 5), at most
+# once per minute per host, with a hint.
 
 # [auth]: Optional. Only for environments where Remote cannot read the client's settings or its
 # auth file, such as a container. Both settings are unset by default and can be set in this file
