@@ -36,7 +36,7 @@ const rejectMsg = "rejected a call that failed BeeGFS connection authentication"
 // server's address and the log the server writes to.
 func startRemoteServer(t *testing.T, secret []byte) (string, *observer.ObservedLogs) {
 	t.Helper()
-	core, logs := observer.New(zapcore.WarnLevel)
+	core, logs := observer.New(zapcore.DebugLevel)
 	features := map[string]*flex.Feature{registry.FeatureRemoteLockRelease: nil}
 	srv, err := server.New(&logger.Logger{Logger: zap.New(core)}, server.Config{TlsDisable: true}, nil, &flex.BuildInfo{}, features, secret)
 	require.NoError(t, err)
@@ -134,6 +134,7 @@ func TestServerLogsRejections(t *testing.T) {
 
 	entries := rejections(logs)
 	require.Len(t, entries, 1)
+	assert.Equal(t, zapcore.DebugLevel, entries[0].Level)
 	fields := entries[0].ContextMap()
 	assert.Equal(t, beeremote.BeeRemote_GetCapabilities_FullMethodName, fields["method"])
 	assert.True(t, strings.HasPrefix(fields["caller"].(string), "127.0.0.1:"), "caller = %v", fields["caller"])

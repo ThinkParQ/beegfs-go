@@ -39,7 +39,7 @@ const rejectMsg = "rejected a call that failed BeeGFS connection authentication"
 // returns the server's address and the log the server writes to.
 func startSyncServer(t *testing.T, secret []byte, workMgr *workmgr.Manager) (string, *observer.ObservedLogs) {
 	t.Helper()
-	core, logs := observer.New(zapcore.InfoLevel)
+	core, logs := observer.New(zapcore.DebugLevel)
 	features := map[string]*flex.Feature{registry.FeatureFilterFiles: nil}
 	s, err := New(&logger.Logger{Logger: zap.New(core)}, Config{TlsDisable: true}, workMgr, &flex.BuildInfo{}, features, secret)
 	require.NoError(t, err)
@@ -131,7 +131,7 @@ func TestServerLogsRejections(t *testing.T) {
 
 	entries := logs.FilterMessageSnippet(rejectMsg).All()
 	require.Len(t, entries, 1)
-	assert.Equal(t, zapcore.WarnLevel, entries[0].Level)
+	assert.Equal(t, zapcore.DebugLevel, entries[0].Level)
 	fields := entries[0].ContextMap()
 	assert.Equal(t, flex.WorkerNode_GetCapabilities_FullMethodName, fields["method"])
 	assert.True(t, strings.HasPrefix(fields["caller"].(string), "127.0.0.1:"), "caller = %v", fields["caller"])
