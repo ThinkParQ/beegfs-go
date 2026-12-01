@@ -170,6 +170,7 @@ func InitLoggerFromExternal(log *logger.Logger) error {
 type GlobalConfig struct {
 	Mount                       string
 	MgmtdAddress                string
+	AllowUnverifiedMount        bool
 	MgmtdTLSCertFile            string
 	MgmtdTLSDisableVerification bool
 	MgmtdTLSDisable             bool
@@ -214,9 +215,14 @@ func InitViperFromExternal(cfg GlobalConfig) error {
 
 	globalFlagSet := pflag.FlagSet{}
 	if cfg.Mount != "" {
-		globalFlagSet.String(BeeGFSMountPointKey, cfg.Mount, "")
+		globalFlagSet.String(BeeGFSMountPointKey, "", "")
+		// Set, not a default: CTL checks for a mount with viper.IsSet(), which ignores defaults.
+		if err := globalFlagSet.Set(BeeGFSMountPointKey, cfg.Mount); err != nil {
+			return fmt.Errorf("setting the mount: %w", err)
+		}
 	}
 	globalFlagSet.String(ManagementAddrKey, cfg.MgmtdAddress, "")
+	globalFlagSet.Bool(AllowUnverifiedMountKey, cfg.AllowUnverifiedMount, "")
 	globalFlagSet.String(TlsCertFile, cfg.MgmtdTLSCertFile, "")
 	globalFlagSet.Bool(TlsDisableKey, cfg.MgmtdTLSDisable, "")
 	globalFlagSet.Bool(TlsDisableVerificationKey, cfg.MgmtdTLSDisableVerification, "")
