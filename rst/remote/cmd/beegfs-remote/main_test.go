@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -80,26 +79,6 @@ func TestWarnDeprecatedMgmtdAuth(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// authSecretOf reads the secret SetAuthSecret stored on a worker config. The field is unexported,
-// so the test reads it through reflection, which allows reads but not writes.
-func authSecretOf(cfg worker.Config) []byte {
-	return reflect.ValueOf(cfg).FieldByName("authSecret").Bytes()
-}
-
-// TestSetWorkerAuth checks that every Sync worker gets the secret, and that a state without
-// connection authentication clears it.
-func TestSetWorkerAuth(t *testing.T) {
-	workers := []worker.Config{{ID: "1", Type: worker.BeeSync}, {ID: "2", Type: worker.BeeSync}}
-	setWorkerAuth(workers, connauth.State{Secret: []byte("secret"), AuthFile: "/f"})
-	for _, w := range workers {
-		assert.Equal(t, []byte("secret"), authSecretOf(w), "worker %s", w.ID)
-	}
-	setWorkerAuth(workers, connauth.State{})
-	for _, w := range workers {
-		assert.Nil(t, authSecretOf(w), "worker %s", w.ID)
 	}
 }
 

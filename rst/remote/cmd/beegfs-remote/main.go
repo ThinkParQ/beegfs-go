@@ -312,7 +312,6 @@ Using environment variables:
 			logger.Fatal("unable to read management TLS certificate", zap.Error(err))
 		}
 	}
-	setWorkerAuth(initialCfg.Workers, authState)
 	// ManagementClient() fails if an explicit address serves another filesystem than the mount, so
 	// Remote never acts on the wrong filesystem. No retry: an offline mgmtd usually hangs startup
 	// earlier, at the mount, so a failure here is more likely a configuration error.
@@ -331,7 +330,7 @@ Using environment variables:
 
 	beeRemoteNode := newBeeRemoteNode(nodeID, initialCfg, cert)
 
-	workerManager, err := workermgr.NewManager(ctx, logger, initialCfg.WorkerMgr, initialCfg.Workers, initialCfg.RemoteStorageTargets, beeRemoteNode, mountPoint, capabilities, initialCfg.Job.StateRoot)
+	workerManager, err := workermgr.NewManager(ctx, logger, initialCfg.WorkerMgr, initialCfg.Workers, authState, initialCfg.RemoteStorageTargets, beeRemoteNode, mountPoint, capabilities, initialCfg.Job.StateRoot)
 	if err != nil {
 		logger.Fatal("unable to initialize worker manager", zap.Error(err))
 	}
@@ -393,16 +392,6 @@ Using environment variables:
 	workerManager.Stop()
 
 	logger.Info("shutdown all components, exiting")
-}
-
-// setWorkerAuth runs once at startup and gives every Sync worker the secret Remote sends on its own
-// calls to that node. The state comes from connauth.FromMount, and a nil secret sends none. The
-// secret is never pushed to Sync nodes. Each Sync node reads it from its own client mount, and
-// proves it holds the secret when it calls back to this server before accepting the configuration.
-func setWorkerAuth(workers []worker.Config, state connauth.State) {
-	for i := range workers {
-		workers[i].SetAuthSecret(state.Secret)
-	}
 }
 
 // warnLoopbackMgmtdAddress warns when management.address is a loopback address and a Sync worker

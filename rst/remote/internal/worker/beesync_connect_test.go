@@ -63,7 +63,7 @@ func newTestBeeSyncNode(t *testing.T, addr string) *BeeSyncNode {
 		TlsDisable: true,
 	}
 
-	node, err := newWorkerNodeFromConfig(zap.NewNop(), config)
+	node, err := newWorkerNodeFromConfig(zap.NewNop(), config, nil)
 	require.NoError(t, err)
 
 	beeSyncNode, ok := node.(*BeeSyncNode)
@@ -148,7 +148,7 @@ func TestBeeSyncNodeConnectSendsAuthSecret(t *testing.T) {
 			node := newTestBeeSyncNode(t, addr)
 			t.Cleanup(func() { _ = node.disconnect() })
 
-			node.config.SetAuthSecret(tc.remoteSecret)
+			node.config.authSecret = tc.remoteSecret
 			config, bulk := connectInputs()
 			required := map[string]*flex.Feature{
 				registry.FeatureFilterFiles: nil,
@@ -199,7 +199,7 @@ func TestBeeSyncNodeConnectConfigRejected(t *testing.T) {
 
 	node := newTestBeeSyncNode(t, addr)
 	t.Cleanup(func() { _ = node.disconnect() })
-	node.config.SetAuthSecret(secret)
+	node.config.authSecret = secret
 
 	config, bulk := connectInputs()
 	retry, err := node.connect(config, bulk, map[string]*flex.Feature{registry.FeatureFilterFiles: nil})
