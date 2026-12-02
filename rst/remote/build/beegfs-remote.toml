@@ -264,8 +264,8 @@ rate-limit-event-types = ["*"]
 # variables for gRPC communication to the Management node. Will be propagated to Sync nodes.
 
 # auth-file, auth-disable: Deprecated and ignored. Connection authentication follows the BeeGFS
-# client of mount-point (see mount-point). Remote logs a warning when these settings disagree with
-# the client.
+# client of mount-point (see mount-point). Remote logs a warning at startup while either is set.
+# Remove them from this file. Use [auth] if Remote cannot read the client's settings.
 
 
 #

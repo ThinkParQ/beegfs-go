@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -47,8 +46,6 @@ const (
 	// The setting no longer does anything; the default is retained so a value that differs from it
 	// can be recognized as one the user deliberately set.
 	deprecatedRequestQueueDepth = 1024
-	// deprecatedMgmtdAuthFile is the default of the deprecated management.auth-file setting.
-	deprecatedMgmtdAuthFile = "/etc/beegfs/conn.auth"
 )
 
 // Set by the build process using ldflags.
@@ -132,7 +129,8 @@ func main() {
 	// and prints a warning if it is set on the command line.
 	pflag.Int("job.request-queue-depth", deprecatedRequestQueueDepth, "Deprecated: no longer used.")
 	pflag.CommandLine.MarkDeprecated("job.request-queue-depth", "it is no longer used and will be removed in a future release")
-	pflag.String("management.auth-file", deprecatedMgmtdAuthFile, "Deprecated: connection authentication follows the BeeGFS client of mount-point.")
+	// No default, so empty means unset.
+	pflag.String("management.auth-file", "", "Deprecated: connection authentication follows the BeeGFS client of mount-point.")
 	pflag.CommandLine.MarkDeprecated("management.auth-file", "connection authentication now follows the BeeGFS client of mount-point")
 	pflag.Bool("management.auth-disable", false, "Deprecated: connection authentication follows the BeeGFS client of mount-point.")
 	pflag.CommandLine.MarkDeprecated("management.auth-disable", "connection authentication now follows the BeeGFS client of mount-point")
@@ -224,6 +222,7 @@ Using environment variables:
 	if initialCfg.Job.RequestQueueDepth != deprecatedRequestQueueDepth {
 		logger.Warn("the job.request-queue-depth setting is deprecated and no longer has any effect (it will be removed in a future release)")
 	}
+	warnDeprecatedMgmtdAuth(logger, initialCfg.Management)
 
 	err = ctl.InitLoggerFromExternal(logger.With(zap.String("component", "ctl")))
 	if err != nil {
@@ -244,7 +243,6 @@ Using environment variables:
 	if err != nil {
 		logger.Fatal("unable to determine BeeGFS connection authentication", zap.Error(err))
 	}
-	warnDeprecatedMgmtdAuth(logger, initialCfg.Management, authState)
 	procFsClients, procFsErr := procfs.GetBeeGFSClients(context.Background(), procfs.GetBeeGFSClientsConfig{FilterByMounts: []string{mountPoint.GetMountPath()}}, logger)
 	clientFound := procFsErr == nil && len(procFsClients) == 1
 	mgmtdAddress := mgmtdaddr.Resolve(initialCfg.Management.Address, clientFound, mountPoint.GetMountPath(), logger)
@@ -440,34 +438,15 @@ func newBeeRemoteNode(nodeID string, cfg *config.AppConfig, cert []byte) *flex.B
 	}.Build()
 }
 
-// warnDeprecatedMgmtdAuth runs once at startup. Remote's own management.auth-file and
-// management.auth-disable settings no longer have any effect, because connection authentication
-// follows the BeeGFS client of mount-point. It warns when those settings would have given Remote a
-// different secret than the client's, so an operator can see the setting is ignored.
-//
-// The settings default to auth-file = /etc/beegfs/conn.auth and auth-disable = false. It cannot
-// tell a default from an explicit value, so it compares what the settings would have produced:
-//   - auth-disable set: the old secret was none.
-//   - otherwise: the old secret was the content of auth-file, or unknown if that cannot be read.
-//
-// It only warns. A contradiction can be harmless, for example a leftover conn.auth on a file
-// system that does not use connection authentication, and refusing to start would block an
-// upgrade that would otherwise work.
-func warnDeprecatedMgmtdAuth(log *logger.Logger, cfg config.MgmtdConfig, state connauth.State) {
-	//lint:ignore SA1019 reading the deprecated settings is how a contradiction is detected.
+// warnDeprecatedMgmtdAuth warns when the deprecated management.auth-file or
+// management.auth-disable setting is set. Neither has a default, so zero values mean unset. It
+// covers the config file and environment, since pflag only warns about flags.
+func warnDeprecatedMgmtdAuth(log *logger.Logger, cfg config.MgmtdConfig) {
+	//lint:ignore SA1019 reading the deprecated settings is how we detect someone set them.
 	authFile, authDisable := cfg.AuthFile, cfg.AuthDisable
-
-	var deprecatedSecret []byte
-	if !authDisable {
-		var err error
-		if deprecatedSecret, err = os.ReadFile(authFile); err != nil {
-			deprecatedSecret = nil
-		}
-	}
-	if bytes.Equal(deprecatedSecret, state.Secret) {
+	if authFile == "" && !authDisable {
 		return
 	}
-	log.Warn("ignoring the deprecated management.auth-file and management.auth-disable settings: they disagree with the BeeGFS client mount, whose connection authentication settings are used instead",
-		zap.String("management.auth-file", authFile), zap.Bool("management.auth-disable", authDisable),
-		zap.Bool("clientUsesConnAuth", state.Enabled()), zap.String("clientAuthFile", state.AuthFile))
+	log.Warn("ignoring the deprecated management.auth-file and management.auth-disable settings: connection authentication follows the BeeGFS client of mount-point (hint: remove them from the configuration, or set [auth] if the client's settings cannot be read)",
+		zap.String("management.auth-file", authFile), zap.Bool("management.auth-disable", authDisable))
 }

@@ -1,14 +1,11 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/thinkparq/beegfs-go/common/logger"
-	"github.com/thinkparq/beegfs-go/rst/internal/connauth"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/config"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/server"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/worker"
@@ -17,39 +14,20 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-// TestWarnDeprecatedMgmtdAuth checks when Remote warns that the deprecated management.auth-file
-// and management.auth-disable settings are ignored. It warns only when the settings would have
-// given Remote a different secret than the one its BeeGFS client gives it.
+// TestWarnDeprecatedMgmtdAuth checks that Remote warns when the deprecated management.auth-file
+// or management.auth-disable setting is set, and only then. An empty auth-file and
+// auth-disable = false mean unset.
 func TestWarnDeprecatedMgmtdAuth(t *testing.T) {
-	dir := t.TempDir()
-	const clientSecret = "client-secret-91b2"
-	clientFile := filepath.Join(dir, "client.auth")
-	require.NoError(t, os.WriteFile(clientFile, []byte(clientSecret), 0600))
-	sameContent := filepath.Join(dir, "copy.auth")
-	require.NoError(t, os.WriteFile(sameContent, []byte(clientSecret), 0600))
-	const otherSecret = "other-secret-5e07"
-	otherFile := filepath.Join(dir, "other.auth")
-	require.NoError(t, os.WriteFile(otherFile, []byte(otherSecret), 0600))
-	absent := filepath.Join(dir, "absent.auth")
-
-	clientOn := connauth.State{Secret: []byte(clientSecret), AuthFile: clientFile, Source: "BeeGFS client"}
-	clientOff := connauth.State{Source: "BeeGFS client"}
-
 	testCases := []struct {
 		name        string
 		authFile    string
 		authDisable bool
-		state       connauth.State
 		wantWarn    bool
 	}{
-		{"sameFile", clientFile, false, clientOn, false},
-		{"sameContentOtherPath", sameContent, false, clientOn, false},
-		{"otherContent", otherFile, false, clientOn, true},
-		{"fileUnreadableClientOn", absent, false, clientOn, true},
-		{"fileUnreadableClientOff", absent, false, clientOff, false},
-		{"fileReadableClientOff", clientFile, false, clientOff, true},
-		{"disableClientOn", clientFile, true, clientOn, true},
-		{"disableClientOff", clientFile, true, clientOff, false},
+		{"unset", "", false, false},
+		{"authFile", "/etc/beegfs/conn.auth", false, true},
+		{"authDisable", "", true, true},
+		{"both", "/etc/beegfs/conn.auth", true, true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -58,7 +36,7 @@ func TestWarnDeprecatedMgmtdAuth(t *testing.T) {
 			//lint:ignore SA1019 the test sets the deprecated settings it checks.
 			cfg.AuthFile, cfg.AuthDisable = tc.authFile, tc.authDisable
 
-			warnDeprecatedMgmtdAuth(&logger.Logger{Logger: zap.New(core)}, cfg, tc.state)
+			warnDeprecatedMgmtdAuth(&logger.Logger{Logger: zap.New(core)}, cfg)
 
 			if !tc.wantWarn {
 				assert.Zero(t, logs.Len())
@@ -71,13 +49,6 @@ func TestWarnDeprecatedMgmtdAuth(t *testing.T) {
 			fields := entry.ContextMap()
 			assert.Equal(t, tc.authFile, fields["management.auth-file"])
 			assert.Equal(t, tc.authDisable, fields["management.auth-disable"])
-			assert.Equal(t, tc.state.Enabled(), fields["clientUsesConnAuth"])
-			for key, value := range fields {
-				if s, ok := value.(string); ok {
-					assert.NotContains(t, s, clientSecret, "field %s logs a secret", key)
-					assert.NotContains(t, s, otherSecret, "field %s logs a secret", key)
-				}
-			}
 		})
 	}
 }
