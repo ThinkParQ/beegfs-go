@@ -451,6 +451,40 @@ func withCancellationDelay(
 	return ctx, cancel, checkpoint
 }
 
+// DetachFromShutdown returns a context for a call that must survive a shutdown but must stop when
+// the work it belongs to is cancelled. It is for a call already in flight when shutdown begins, such
+// as the one attempt a stopping node makes to report a result.
+//
+// The inputs are the pair of contexts a provider receives, and a bound on the call:
+//   - workCtx ends when the user cancels this work, and also when the node shuts down.
+//   - shutdownCtx ends only when the node shuts down. It must be workCtx's parent or an earlier
+//     ancestor, so a shutdown ends both.
+//   - timeout limits how long the call may run. It is required because nothing else ends the call
+//     once a shutdown has begun, and an unbounded call would hold the shutdown open.
+//
+// The returned context carries workCtx's values, but not its deadline or its cancellation. It ends
+// in three cases:
+//   - workCtx ends while shutdownCtx has not ended. That is a user's cancel.
+//   - timeout passes.
+//   - The caller calls the returned cancel function.
+//
+// It does not end when a shutdown ends workCtx. Go records a parent's error before it cancels the
+// parent's children, so by the time workCtx ends from a shutdown, shutdownCtx.Err() is already set.
+// A user's cancel that arrives after shutdown began is treated as part of the shutdown. The caller
+// must always call the returned cancel function, or the watch on workCtx is never released.
+func DetachFromShutdown(workCtx context.Context, shutdownCtx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(workCtx), timeout)
+	stopWatching := context.AfterFunc(workCtx, func() {
+		if shutdownCtx.Err() == nil {
+			cancel()
+		}
+	})
+	return ctx, func() {
+		stopWatching()
+		cancel()
+	}
+}
+
 // cancellationDelayCounters is the part of a shard the live set moves through, kept together so the
 // counters that must agree share a cache line.
 type cancellationDelayCounters struct {
