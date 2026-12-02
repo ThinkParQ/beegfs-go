@@ -555,6 +555,94 @@ func generateSegments(fileSize int64, segCount int64, partsPerSegment int32) []*
 	return segments
 }
 
+// NewWorkParts returns the parts of a request that has not run yet, none started or completed. Sync
+// and remote both use it, so their parts always match. A nil segment gets one empty part, whose
+// unset Started reads as unknown.
+func NewWorkParts(segment *flex.WorkRequest_Segment) []*flex.Work_Part {
+	if segment == nil {
+		return []*flex.Work_Part{{}}
+	}
+	parts := make([]*flex.Work_Part, 0, segment.GetPartsStop()-segment.GetPartsStart()+1)
+	genPart := generatePartsFromSegment(segment)
+	for {
+		partNum, offsetStart, offsetStop := genPart()
+		if partNum == -1 {
+			return parts
+		}
+		parts = append(parts, &flex.Work_Part{
+			PartNumber:  partNum,
+			OffsetStart: offsetStart,
+			OffsetStop:  offsetStop,
+			Started:     new(false),
+		})
+	}
+}
+
+// generatePartsFromSegment generates the part numbers and offset ranges that should be used for
+// each part in a segment. It returns -1, -1, -1 once all parts have been generated.
+//
+// For example given the following segment:
+//   - OffsetStart: 0
+//   - OffsetStop: 10
+//   - PartsStart: 1
+//   - PartsStop: 3
+//
+// It would generate the following parts:
+//   - Part 1: OffsetStart: 0, OffsetStop: 2 (3 bytes)
+//   - Part 2: OffsetStart: 3, OffsetStop: 5 (3 bytes)
+//   - Part 3: OffsetStart: 6, OffsetStop: 10 (5 bytes)
+//
+// Parts are expected to start at 1 or higher and offsets at zero or higher, except as a special
+// case for empty files the OffsetStop may be -1 which will return exactly one part:
+//   - Part 1: OffsetStart: 0, OffsetStop: -1 (0 bytes)
+func generatePartsFromSegment(segment *flex.WorkRequest_Segment) func() (int32, int64, int64) {
+
+	if segment.GetOffsetStop() == -1 {
+		called := false
+		return func() (int32, int64, int64) {
+			if called {
+				return -1, -1, -1
+			}
+			called = true
+			return segment.GetPartsStart(), segment.GetOffsetStart(), segment.GetOffsetStop()
+		}
+	}
+
+	numberOfParts := int64(segment.GetPartsStop() - segment.GetPartsStart() + 1)
+	totalXferSize := segment.GetOffsetStop() - segment.GetOffsetStart() + 1
+	var bytesPerPart int64 = 1
+	if totalXferSize != 0 {
+		bytesPerPart = totalXferSize / numberOfParts
+	}
+	extraBytesForLastPart := totalXferSize % numberOfParts
+	i := int64(1)
+
+	offsetStart := segment.GetOffsetStart()
+	offsetStop := offsetStart + bytesPerPart - 1
+
+	partNumber := segment.GetPartsStart()
+
+	return func() (int32, int64, int64) {
+
+		defer func() {
+			partNumber++
+			i++
+			offsetStart = offsetStop + 1
+			offsetStop = offsetStart + bytesPerPart - 1
+		}()
+
+		if i == numberOfParts {
+			// If the number of bytes cannot be divided evenly into the number
+			// of parts, just add the extra bytes to the last part. S3 multipart
+			// uploads allow the last part to be any size.
+			offsetStop += extraBytesForLastPart
+		} else if i > numberOfParts {
+			return -1, -1, -1
+		}
+		return partNumber, offsetStart, offsetStop
+	}
+}
+
 // GetWorkResultsState returns the combined work results state. flex.Work_UNKNOWN is returned when
 // an invalid state is determine which includes situations where one work result differs from
 // another.

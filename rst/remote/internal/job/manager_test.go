@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,9 @@ import (
 
 const (
 	testDBBasePath = "/tmp"
+	// testJobPath is the file newScriptedManager creates. newReservationRequest and
+	// getReservationTestJob use the same path.
+	testJobPath = "/test/bulkfile"
 )
 
 // counterKey identifies a job counter dimension (state label + RST ID).
@@ -2910,6 +2914,14 @@ func TestWorkCounterBalance(t *testing.T) {
 // about how its work requests fare, so the worker always reports the work as scheduled.
 func newReservationManager(t *testing.T) *Manager {
 	t.Helper()
+	return newScriptedManager(t, 1, nil, answerState(flex.Work_SCHEDULED, "scheduled"))
+}
+
+// newScriptedManager builds a job manager with one mock RST and nodeCount mock sync nodes. Each node
+// answers SubmitWork with submit, or with SCHEDULED when submit is nil, and UpdateWork with answer.
+// With two nodes, request "0" runs on node 0 and "1" on node 1.
+func newScriptedManager(t *testing.T, nodeCount int, submit worker.MockSubmitWorkFn, answer worker.MockUpdateWorkFn) *Manager {
+	t.Helper()
 	tmpPathDBPath, cleanupPathDBPath, err := tempPathForTesting(testDBBasePath)
 	require.NoError(t, err)
 	t.Cleanup(func() { cleanupPathDBPath(t) })
@@ -2918,21 +2930,27 @@ func newReservationManager(t *testing.T) *Manager {
 	require.NoError(t, err)
 
 	mountPoint := filesystem.NewMockFS()
-	mountPoint.CreateWriteClose("/test/bulkfile", make([]byte, 30), 0644, false)
+	mountPoint.CreateWriteClose(testJobPath, make([]byte, 30), 0644, false)
 
-	scheduled := flex.Work_Status_builder{State: flex.Work_SCHEDULED, Message: "scheduled"}.Build()
-	workerConfigs := []worker.Config{{
-		ID:                  "0",
-		Name:                "test-node-0",
-		Type:                worker.Mock,
-		MaxReconnectBackOff: 5,
-		MockConfig: worker.MockConfig{Expectations: []worker.MockExpectation{
-			{MethodName: "connect", ReturnArgs: []any{false, nil}},
-			{MethodName: "SubmitWork", Args: []any{mock.Anything}, ReturnArgs: []any{scheduled, nil}},
-			{MethodName: "UpdateWork", Args: []any{mock.Anything}, ReturnArgs: []any{scheduled, nil}},
-			{MethodName: "disconnect", ReturnArgs: []any{nil}},
-		}},
-	}}
+	submitReturns := []any{flex.Work_Status_builder{State: flex.Work_SCHEDULED, Message: "scheduled"}.Build(), nil}
+	if submit != nil {
+		submitReturns = []any{submit}
+	}
+	workerConfigs := make([]worker.Config, 0, nodeCount)
+	for i := range nodeCount {
+		workerConfigs = append(workerConfigs, worker.Config{
+			ID:                  strconv.Itoa(i),
+			Name:                fmt.Sprintf("test-node-%d", i),
+			Type:                worker.Mock,
+			MaxReconnectBackOff: 5,
+			MockConfig: worker.MockConfig{Expectations: []worker.MockExpectation{
+				{MethodName: "connect", ReturnArgs: []any{false, nil}},
+				{MethodName: "SubmitWork", Args: []any{mock.Anything}, ReturnArgs: submitReturns},
+				{MethodName: "UpdateWork", Args: []any{mock.Anything}, ReturnArgs: []any{answer}},
+				{MethodName: "disconnect", ReturnArgs: []any{nil}},
+			}},
+		})
+	}
 
 	remoteStorageTargets := []*flex.RemoteStorageTarget{flex.RemoteStorageTarget_builder{Id: 1, Mock: new("test")}.Build()}
 	workerManager, err := workermgr.NewManager(context.Background(), log, workermgr.Config{}, workerConfigs, connauth.State{}, remoteStorageTargets, &flex.BeeRemoteNode{}, mountPoint, map[string]*flex.Feature{}, rst.DefaultStateRoot)
@@ -2942,6 +2960,17 @@ func newReservationManager(t *testing.T) *Manager {
 	jobManager := NewManager(log, Config{PathDBPath: tmpPathDBPath}, workerManager, withIgnoreReleaseUnusedFileLockFn())
 	require.NoError(t, jobManager.Start())
 	return jobManager
+}
+
+// answerState answers every UpdateWork call with state and message.
+func answerState(state flex.Work_State, message string) worker.MockUpdateWorkFn {
+	return func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+		return &flex.Work{
+			JobId:     request.GetJobId(),
+			RequestId: request.GetRequestId(),
+			Status:    &flex.Work_Status{State: state, Message: message},
+		}, nil
+	}
 }
 
 // newReservationRequest builds the request the builder sends for a path a bulk operation handles.
@@ -3834,11 +3863,24 @@ type abortRecorder struct {
 	// events, when set, gets "abort" appended for every abort, so a test can order it against
 	// other calls.
 	events *[]string
+	// finishes counts the calls that complete a job instead of aborting it.
+	finishes int
+	// finishErr, when set, is what every such call returns.
+	finishErr error
+	// abortResults holds the work results the last abort was given.
+	abortResults []*flex.Work
 }
 
 func (r *abortRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error {
+	if !abort {
+		r.finishes++
+		if r.finishErr != nil {
+			return r.finishErr
+		}
+	}
 	if abort {
 		r.aborts++
+		r.abortResults = workResults
 		if r.events != nil {
 			*r.events = append(*r.events, "abort")
 		}
@@ -4091,4 +4133,385 @@ func TestCancelJobAbort(t *testing.T) {
 
 		assert.Equal(t, beeremote.Job_CANCELLED, getReservationTestJob(t, m, jobId).GetStatus().GetState(), "force leaves the file as it is")
 	})
+}
+
+// TestCancelAnsweredCompleted covers a cancel that loses the race with the job's work. The sync
+// node finished the work request before the cancel reached it, so it answers COMPLETED, and Remote
+// has not yet processed the final result. The cancel must end in a defined state:
+//
+//   - Every work request completed: the job is finished, not aborted, and ends COMPLETED. An abort
+//     cannot undo every kind of finished work.
+//   - Every work request completed and the cancel is forced: the job is finished, then aborted,
+//     and ends CANCELLED. That is how a forced cancel of a job that already completed ends.
+//   - The finish fails: a plain cancel leaves the job FAILED and fails. A forced cancel aborts the
+//     job and ends CANCELLED.
+//   - Any work request really cancelled: the job is aborted and ends CANCELLED, as before.
+//
+// Except for a failed plain cancel, the cancel succeeds and the file lock no job needs is released.
+// A failed cancel keeps the lock.
+func TestCancelAnsweredCompleted(t *testing.T) {
+	finishErr := errors.New("remote object changed")
+	for _, tc := range []struct {
+		name         string
+		answer       flex.Work_State
+		force        bool
+		finishErr    error
+		wantOk       bool
+		wantState    beeremote.Job_State
+		wantFinishes int
+		wantAborts   int
+		wantResponse string
+		// noRelease is set when the cancel fails. The job keeps its lock, so no release is tried.
+		noRelease bool
+	}{
+		{name: "work completed before the cancel", answer: flex.Work_COMPLETED, wantOk: true, wantState: beeremote.Job_COMPLETED, wantFinishes: 1, wantResponse: "completed before it could be cancelled"},
+		{name: "work completed before a forced cancel", answer: flex.Work_COMPLETED, force: true, wantOk: true, wantState: beeremote.Job_CANCELLED, wantFinishes: 1, wantAborts: 1},
+		{name: "finish failed", answer: flex.Work_COMPLETED, finishErr: finishErr, wantState: beeremote.Job_FAILED, wantFinishes: 1, noRelease: true},
+		{name: "finish failed on a forced cancel", answer: flex.Work_COMPLETED, force: true, finishErr: finishErr, wantOk: true, wantState: beeremote.Job_CANCELLED, wantFinishes: 1, wantAborts: 1},
+		{name: "work cancelled", answer: flex.Work_CANCELLED, wantOk: true, wantState: beeremote.Job_CANCELLED, wantAborts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newScriptedManager(t, 1, nil, answerState(tc.answer, ""))
+			result, err := m.SubmitJobRequest(newReservationRequest(false, ""), "")
+			require.NoError(t, err)
+			jobId := result.GetJob().GetId()
+			recorder := recordAborts(m)
+			recorder.finishErr = tc.finishErr
+			decisions := recordLockReleases(m)
+
+			response, err := m.UpdateJobs(beeremote.UpdateJobsRequest_builder{
+				Path:        newReservationRequest(false, "").GetPath(),
+				JobId:       new(jobId),
+				NewState:    beeremote.UpdateJobsRequest_CANCELLED,
+				ForceUpdate: tc.force,
+			}.Build())
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantOk, response.GetOk(), response.GetMessage())
+			assert.Contains(t, response.GetMessage(), tc.wantResponse)
+			job := getReservationTestJob(t, m, jobId)
+			assert.Equal(t, tc.wantState, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+			assert.Equal(t, tc.wantFinishes, recorder.finishes, "finishes")
+			assert.Equal(t, tc.wantAborts, recorder.aborts, "aborts")
+			if tc.noRelease {
+				assert.Empty(t, decisions(), "a failed cancel must keep the lock")
+			} else {
+				assert.Equal(t, []bool{false}, decisions(), "the cancel must release the lock no job needs")
+			}
+		})
+	}
+}
+
+// TestForcedCancelNeverFinishesATerminalJob covers a forced cancel of a job that already finished,
+// while a node still answers COMPLETED for its work. That happens when the node has not yet dropped
+// the work request it reported. The job must not be finished a second time. For a CANCELLED job a
+// second finish could write a stub over a file that no lock protects any more. UpdateWork has the
+// same guard for a late result.
+func TestForcedCancelNeverFinishesATerminalJob(t *testing.T) {
+	m := newScriptedManager(t, 1, nil, answerState(flex.Work_COMPLETED, ""))
+	result, err := m.SubmitJobRequest(newReservationRequest(false, ""), "")
+	require.NoError(t, err)
+	jobId := result.GetJob().GetId()
+	recorder := recordAborts(m)
+	cancel := func(force bool) {
+		t.Helper()
+		response, err := m.UpdateJobs(beeremote.UpdateJobsRequest_builder{
+			Path:        newReservationRequest(false, "").GetPath(),
+			JobId:       new(jobId),
+			NewState:    beeremote.UpdateJobsRequest_CANCELLED,
+			ForceUpdate: force,
+		}.Build())
+		require.NoError(t, err)
+		require.True(t, response.GetOk(), response.GetMessage())
+	}
+
+	cancel(false)
+	require.Equal(t, beeremote.Job_COMPLETED, getReservationTestJob(t, m, jobId).GetStatus().GetState())
+	require.Equal(t, 1, recorder.finishes)
+
+	cancel(true)
+	job := getReservationTestJob(t, m, jobId)
+	assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+	assert.Equal(t, 1, recorder.finishes, "a completed job must not be finished again")
+	assert.Equal(t, 1, recorder.aborts)
+
+	cancel(true)
+	job = getReservationTestJob(t, m, jobId)
+	assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+	assert.Equal(t, 1, recorder.finishes, "a cancelled job must not be finished again")
+	assert.Equal(t, 2, recorder.aborts)
+}
+
+// submitSplitJob submits a job with two requests and returns its ID.
+func submitSplitJob(t *testing.T, m *Manager) string {
+	t.Helper()
+	result, err := m.SubmitJobRequest(beeremote.JobRequest_builder{
+		Path:                testJobPath,
+		Name:                "split job",
+		RemoteStorageTarget: 1,
+		Mock:                flex.MockJob_builder{NumTestSegments: 2}.Build(),
+	}.Build(), "")
+	require.NoError(t, err)
+	require.Len(t, result.GetWorkResults(), 2)
+	return result.GetJob().GetId()
+}
+
+// completedWork is the result a node reports, or answers a cancel with, once requestID finished.
+func completedWork(jobId string, requestID string) *flex.Work {
+	return &flex.Work{
+		Path:      testJobPath,
+		JobId:     jobId,
+		RequestId: requestID,
+		Status:    &flex.Work_Status{State: flex.Work_COMPLETED, Message: "all parts of this work request are completed"},
+		Parts:     []*flex.Work_Part{{PartNumber: 1, EntityTag: "etag-" + requestID, Started: new(true), Completed: true}},
+	}
+}
+
+// reportCompleted delivers requestID's final report to remote, as its node does once it finishes.
+func reportCompleted(t *testing.T, m *Manager, jobId string, requestID string) {
+	t.Helper()
+	require.NoError(t, m.UpdateWork(completedWork(jobId, requestID)))
+}
+
+// cancelJob cancels jobId and returns the response.
+func cancelJob(t *testing.T, m *Manager, jobId string, force bool) *beeremote.UpdateJobsResponse {
+	t.Helper()
+	response, err := m.UpdateJobs(beeremote.UpdateJobsRequest_builder{
+		Path:        testJobPath,
+		JobId:       new(jobId),
+		NewState:    beeremote.UpdateJobsRequest_CANCELLED,
+		ForceUpdate: force,
+	}.Build())
+	require.NoError(t, err)
+	return response
+}
+
+// Answers a sync node gives to a cancel for a request it already finished.
+var (
+	// answerNotFound is a node that holds no other request of the job.
+	answerNotFound = func(*flex.UpdateWorkRequest) (*flex.Work, error) {
+		return nil, fmt.Errorf("node: %w", worker.ErrWorkRequestNotFound)
+	}
+	// answerNothing is a node that still holds another request of the same job.
+	answerNothing = func(*flex.UpdateWorkRequest) (*flex.Work, error) { return nil, nil }
+	// answerUnreachable is a node remote cannot reach.
+	answerUnreachable = func(*flex.UpdateWorkRequest) (*flex.Work, error) {
+		return nil, errors.New("connection refused")
+	}
+	// answerCompleted is a node that finished the request but has not delivered its report.
+	answerCompleted = func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+		return completedWork(request.GetJobId(), request.GetRequestId()), nil
+	}
+)
+
+// TestCancelRacesLastSegment covers a cancel that races the last request of a split job. Request
+// "0" reported COMPLETED earlier, and request "1"'s node answers COMPLETED. A plain cancel must end
+// the job COMPLETED and a forced one CANCELLED, whatever request 0's node answers: NotFound on two
+// nodes, nothing on one node, or an error when it is unreachable.
+func TestCancelRacesLastSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		nodes     int
+		answer0   worker.MockUpdateWorkFn
+		force     bool
+		wantState beeremote.Job_State
+		wantAbort int
+	}{
+		{name: "two nodes", nodes: 2, answer0: answerNotFound, wantState: beeremote.Job_COMPLETED},
+		{name: "two nodes forced", nodes: 2, answer0: answerNotFound, force: true, wantState: beeremote.Job_CANCELLED, wantAbort: 1},
+		{name: "one node", nodes: 1, answer0: answerNothing, wantState: beeremote.Job_COMPLETED},
+		{name: "one node forced", nodes: 1, answer0: answerNothing, force: true, wantState: beeremote.Job_CANCELLED, wantAbort: 1},
+		{name: "unreachable node", nodes: 2, answer0: answerUnreachable, wantState: beeremote.Job_COMPLETED},
+		{name: "unreachable node forced", nodes: 2, answer0: answerUnreachable, force: true, wantState: beeremote.Job_CANCELLED, wantAbort: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newScriptedManager(t, tc.nodes, nil, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+				if request.GetRequestId() == "0" {
+					return tc.answer0(request)
+				}
+				return answerCompleted(request)
+			})
+			jobId := submitSplitJob(t, m)
+			reportCompleted(t, m, jobId, "0")
+			require.Equal(t, beeremote.Job_SCHEDULED, getReservationTestJob(t, m, jobId).GetStatus().GetState(), "one request is still running")
+			recorder := recordAborts(m)
+
+			response := cancelJob(t, m, jobId, tc.force)
+
+			assert.True(t, response.GetOk(), response.GetMessage())
+			job := getReservationTestJob(t, m, jobId)
+			assert.Equal(t, tc.wantState, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+			assert.Equal(t, 1, recorder.finishes, "the finished work must be finished, not only aborted")
+			assert.Equal(t, tc.wantAbort, recorder.aborts)
+			assert.Contains(t, job.GetStatus().GetMessage(), "completed before they could be cancelled")
+		})
+	}
+}
+
+// TestCancelRetryAfterUnreachableNode checks that a cancel that cannot reach a running request
+// leaves the job UNKNOWN and untouched, and that a retry once the node answers finishes the job.
+func TestCancelRetryAfterUnreachableNode(t *testing.T) {
+	var reachable atomic.Bool
+	m := newScriptedManager(t, 2, nil, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+		if request.GetRequestId() == "0" {
+			return answerNotFound(request)
+		}
+		if !reachable.Load() {
+			return answerUnreachable(request)
+		}
+		return answerCompleted(request)
+	})
+	jobId := submitSplitJob(t, m)
+	reportCompleted(t, m, jobId, "0")
+	recorder := recordAborts(m)
+
+	response := cancelJob(t, m, jobId, false)
+	require.False(t, response.GetOk(), response.GetMessage())
+	job := getReservationTestJob(t, m, jobId)
+	require.Equal(t, beeremote.Job_UNKNOWN, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+	require.Zero(t, recorder.finishes)
+	require.Zero(t, recorder.aborts)
+
+	reachable.Store(true)
+	response = cancelJob(t, m, jobId, false)
+
+	assert.True(t, response.GetOk(), response.GetMessage())
+	job = getReservationTestJob(t, m, jobId)
+	assert.Equal(t, beeremote.Job_COMPLETED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+	assert.Equal(t, 1, recorder.finishes)
+	assert.Zero(t, recorder.aborts)
+}
+
+// TestForcedCancelNeverFinishesAFailedJob checks that a forced cancel aborts a job left FAILED by a
+// failed finish, although its recorded COMPLETED results survive the cancel.
+func TestForcedCancelNeverFinishesAFailedJob(t *testing.T) {
+	m := newScriptedManager(t, 2, nil, answerNotFound)
+	jobId := submitSplitJob(t, m)
+	recorder := recordAborts(m)
+	recorder.finishErr = errors.New("remote object changed")
+	reportCompleted(t, m, jobId, "0")
+	reportCompleted(t, m, jobId, "1")
+	require.Equal(t, beeremote.Job_FAILED, getReservationTestJob(t, m, jobId).GetStatus().GetState())
+	require.Equal(t, 1, recorder.finishes)
+
+	response := cancelJob(t, m, jobId, true)
+
+	assert.True(t, response.GetOk(), response.GetMessage())
+	job := getReservationTestJob(t, m, jobId)
+	assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+	assert.Equal(t, 1, recorder.finishes, "a FAILED job must not be finished again")
+	assert.Equal(t, 1, recorder.aborts)
+}
+
+// TestLateReportAfterUnconfirmedCancel covers a final report that lands after a cancel left the job
+// UNKNOWN. If the other request had completed, the job is finished. If it was cancelled, the mixed
+// results wait for the user's next cancel, which aborts the job.
+func TestLateReportAfterUnconfirmedCancel(t *testing.T) {
+	t.Run("both requests completed", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+			if request.GetRequestId() == "0" {
+				return answerNotFound(request)
+			}
+			return answerUnreachable(request)
+		})
+		jobId := submitSplitJob(t, m)
+		reportCompleted(t, m, jobId, "0")
+		recorder := recordAborts(m)
+		require.False(t, cancelJob(t, m, jobId, false).GetOk())
+		require.Equal(t, beeremote.Job_UNKNOWN, getReservationTestJob(t, m, jobId).GetStatus().GetState())
+
+		reportCompleted(t, m, jobId, "1")
+
+		job := getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_COMPLETED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		assert.Equal(t, 1, recorder.finishes)
+		assert.Zero(t, recorder.aborts)
+	})
+
+	t.Run("one request cancelled", func(t *testing.T) {
+		var secondCancel atomic.Bool
+		m := newScriptedManager(t, 2, nil, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+			switch {
+			case request.GetRequestId() == "1" && !secondCancel.Load():
+				return answerUnreachable(request)
+			case request.GetRequestId() == "1":
+				// The node delivered its report, so it no longer holds the request.
+				return answerNotFound(request)
+			case !secondCancel.Load():
+				return &flex.Work{JobId: request.GetJobId(), RequestId: "0", Status: &flex.Work_Status{State: flex.Work_CANCELLED}}, nil
+			default:
+				return answerNotFound(request)
+			}
+		})
+		jobId := submitSplitJob(t, m)
+		recorder := recordAborts(m)
+		require.False(t, cancelJob(t, m, jobId, false).GetOk())
+		require.Equal(t, beeremote.Job_UNKNOWN, getReservationTestJob(t, m, jobId).GetStatus().GetState())
+
+		reportCompleted(t, m, jobId, "1")
+
+		job := getReservationTestJob(t, m, jobId)
+		require.Equal(t, beeremote.Job_UNKNOWN, job.GetStatus().GetState(), "mixed results must wait for the user: "+job.GetStatus().GetMessage())
+		require.Zero(t, recorder.aborts, "a late report must not abort the job on its own")
+
+		secondCancel.Store(true)
+		response := cancelJob(t, m, jobId, false)
+
+		assert.True(t, response.GetOk(), response.GetMessage())
+		job = getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		assert.Equal(t, 1, recorder.aborts)
+	})
+}
+
+// TestFailedSubmitAbortsWithPartsForEveryRequest covers a submit that fails partway through a split
+// job. Request "0" is accepted, then finishes before the cleanup cancel reaches it, so its node
+// answers COMPLETED. Request "1" is never accepted, so remote has no parts for it. The abort must
+// still get parts for request 1, none started or completed. Otherwise it sees only request 0's
+// completed parts and treats a partly written download as finished. See the matching case in
+// common/rst's TestCompleteSyncWorkRequestsDownloadAbort for what the abort does with these results.
+func TestFailedSubmitAbortsWithPartsForEveryRequest(t *testing.T) {
+	// Like sync, the node lists every part when it accepts a request.
+	accept := func(request *flex.WorkRequest) (*flex.Work, error) {
+		if request.GetRequestId() == "1" {
+			return nil, errors.New("connection reset")
+		}
+		return &flex.Work{
+			Path:      request.GetPath(),
+			JobId:     request.GetJobId(),
+			RequestId: request.GetRequestId(),
+			Status:    &flex.Work_Status{State: flex.Work_SCHEDULED},
+			Parts:     rst.NewWorkParts(request.GetSegment()),
+		}, nil
+	}
+	m := newScriptedManager(t, 1, accept, answerCompleted)
+	recorder := recordAborts(m)
+
+	result, err := m.SubmitJobRequest(beeremote.JobRequest_builder{
+		Path:                testJobPath,
+		Name:                "split job",
+		RemoteStorageTarget: 1,
+		Mock:                flex.MockJob_builder{NumTestSegments: 2}.Build(),
+	}.Build(), "")
+
+	require.Error(t, err, "a submit that could not schedule every request reports an error")
+	job := getReservationTestJob(t, m, result.GetJob().GetId())
+	assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+	require.Equal(t, 1, recorder.aborts)
+	require.Len(t, recorder.abortResults, 2)
+
+	byID := map[string]*flex.Work{}
+	for _, r := range recorder.abortResults {
+		byID[r.GetRequestId()] = r
+	}
+	require.NotEmpty(t, byID["0"].GetParts())
+	for _, part := range byID["0"].GetParts() {
+		assert.True(t, part.GetCompleted(), "request 0 finished before the cleanup cancel")
+	}
+	require.NotEmpty(t, byID["1"].GetParts(), "the abort must get parts for the request no node accepted")
+	for _, part := range byID["1"].GetParts() {
+		require.NotNil(t, part.Started)
+		assert.False(t, part.GetStarted())
+		assert.False(t, part.GetCompleted())
+	}
 }
