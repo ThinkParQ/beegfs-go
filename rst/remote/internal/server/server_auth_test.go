@@ -121,8 +121,8 @@ func TestServerWithoutAuth(t *testing.T) {
 	assert.Empty(t, rejections(logs))
 }
 
-// TestServerLogsRejections checks that Remote's server logs rejected calls once inside the log
-// interval, names the method and the caller, and never logs the secret or its hash.
+// TestServerLogsRejections checks that Remote's server logs every rejected call at debug level,
+// names the method and the caller, and never logs the secret or its hash.
 func TestServerLogsRejections(t *testing.T) {
 	serverSecret, callerSecret := []byte("remote-secret-7f3a"), []byte("caller-secret-c41d")
 	addr, logs := startRemoteServer(t, serverSecret)
@@ -133,7 +133,7 @@ func TestServerLogsRejections(t *testing.T) {
 	}
 
 	entries := rejections(logs)
-	require.Len(t, entries, 1)
+	require.Len(t, entries, 3)
 	assert.Equal(t, zapcore.DebugLevel, entries[0].Level)
 	fields := entries[0].ContextMap()
 	assert.Equal(t, beeremote.BeeRemote_GetCapabilities_FullMethodName, fields["method"])

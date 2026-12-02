@@ -118,8 +118,8 @@ func TestServerWithoutAuth(t *testing.T) {
 	assert.Zero(t, logs.FilterMessageSnippet(rejectMsg).Len())
 }
 
-// TestServerLogsRejections checks that Sync's server logs rejected calls once inside the log
-// interval, names the method and the caller, and never logs the secret or its hash.
+// TestServerLogsRejections checks that Sync's server logs every rejected call at debug level,
+// names the method and the caller, and never logs the secret or its hash.
 func TestServerLogsRejections(t *testing.T) {
 	serverSecret, callerSecret := []byte("sync-secret-2b9e"), []byte("caller-secret-d013")
 	addr, logs := startSyncServer(t, serverSecret, nil)
@@ -130,7 +130,7 @@ func TestServerLogsRejections(t *testing.T) {
 	}
 
 	entries := logs.FilterMessageSnippet(rejectMsg).All()
-	require.Len(t, entries, 1)
+	require.Len(t, entries, 3)
 	assert.Equal(t, zapcore.DebugLevel, entries[0].Level)
 	fields := entries[0].ContextMap()
 	assert.Equal(t, flex.WorkerNode_GetCapabilities_FullMethodName, fields["method"])

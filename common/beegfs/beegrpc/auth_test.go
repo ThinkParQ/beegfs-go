@@ -99,8 +99,8 @@ func TestAuthServerOptionsMissingHint(t *testing.T) {
 	}
 }
 
-// TestAuthServerOptionsLogsRejections checks that the server logs a rejected call once, names the
-// method, and never logs the secret. Later rejections inside the log interval are only counted.
+// TestAuthServerOptionsLogsRejections checks that the server logs every rejected call, names the
+// method, and never logs the secret.
 func TestAuthServerOptionsLogsRejections(t *testing.T) {
 	core, logs := observer.New(zapcore.DebugLevel)
 	secret := []byte("secret")
@@ -114,8 +114,8 @@ func TestAuthServerOptionsLogsRejections(t *testing.T) {
 	}
 
 	entries := logs.All()
-	if len(entries) != 1 {
-		t.Fatalf("got %d log entries, want 1", len(entries))
+	if len(entries) != 3 {
+		t.Fatalf("got %d log entries, want 3", len(entries))
 	}
 	fields := entries[0].ContextMap()
 	if got := fields["method"]; got != "/grpc.health.v1.Health/Check" {
