@@ -31,8 +31,16 @@ func (c *MockProvider) disconnect() error {
 	return nil
 }
 
+// updateWork returns the error set as the first return argument. A test that needs the call to see
+// its context, for example to block until the context ends, sets a func(context.Context) error as
+// an optional second argument. That function then runs and its result is returned instead.
 func (c *MockProvider) updateWork(ctx context.Context, workResult *flex.Work) error {
 	args := c.Called(workResult)
+	if len(args) > 1 {
+		if call, ok := args.Get(1).(func(context.Context) error); ok {
+			return call(ctx)
+		}
+	}
 	err, ok := args.Get(0).(error)
 	if err != nil && !ok {
 		panic("error type used for test is invalid")

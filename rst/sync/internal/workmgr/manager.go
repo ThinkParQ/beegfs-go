@@ -942,8 +942,10 @@ func (m *Manager) SubmitWorkRequest(wr *flex.WorkRequest) (*flex.Work, error) {
 }
 
 // UpdateWork will attempt to modify the state of the specified work request if it exists on this
-// node. If the request does not exist on this node (i.e., it was already cancelled), it will return
-// nil, and an error with the gRPC status codes.NotFound. If the request cannot be updated
+// node. If the request does not exist on this node (i.e., it was already cancelled or its result
+// was delivered), it will return nil, and an error with the gRPC status codes.NotFound. When the node
+// still holds other requests of the same job, it returns nil and no error. If the request cannot be
+// updated
 // (typically because it was already completed), it will return a response with the latest actual
 // state and an error (note this is unlikely unless the worker was blocked from sending the response
 // to BeeRemote). When UpdateWork() returns a valid work result (even if it also returns an error),
@@ -1133,8 +1135,9 @@ func (m *Manager) UpdateWork(update *flex.UpdateWorkRequest) (*flex.Work, error)
 		workResult.GetStatus().SetMessage(workResult.GetStatus().GetMessage() + "; cancelled work request that had an error")
 	default:
 		// This could happen if the request was already completed, or is in a state we don't yet
-		// support. Don't change the state to force it to be added here if needed. Note responses
-		// for completed requests are always sent to BeeRemote, even if the context was cancelled.
+		// support. Don't change the state to force it to be added here if needed. The cancel ended
+		// the request's context above, which stops the worker's own report, and the journal entry is
+		// deleted above. So this answer is how Remote learns the result.
 		workResult.GetStatus().SetMessage(workResult.GetStatus().GetMessage() + "; unable to cancel work request in the current state")
 		return workResult, fmt.Errorf("unable to cancel work request in the current state: %s", workResult.GetStatus().GetState())
 	}
