@@ -588,3 +588,51 @@ func TestRecordWorkTransitionTerminalGuard(t *testing.T) {
 		})
 	}
 }
+
+// cancelAnswerNode stands in for a sync node answering a cancel. It answers with a fixed result,
+// and records whether the pool mutex was free while the call ran.
+type cancelAnswerNode struct {
+	worker.Worker
+	pool         *Pool
+	answer       *flex.Work
+	poolLockFree bool
+}
+
+func (n *cancelAnswerNode) UpdateWork(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+	if n.pool.mu.TryLock() {
+		n.poolLockFree = true
+		n.pool.mu.Unlock()
+	}
+	return n.answer, nil
+}
+
+// TestUpdateWorkRequestOnNodeLeavesPoolUnlocked checks that the pool mutex is free while a node
+// answers an update. A sync node can take up to its report timeout to answer a cancel, and
+// assignment to the pool must not wait for it.
+func TestUpdateWorkRequestOnNodeLeavesPoolUnlocked(t *testing.T) {
+	mgr, _, cleanup := newWorkTestManager(t, []worker.Config{schedulingWorkerConfig()})
+	defer cleanup()
+
+	workResults, _, err := mgr.SubmitJob(JobSubmission{
+		JobID:        "job-1",
+		WorkRequests: []*flex.WorkRequest{mockWR("job-1", "req-0")},
+	})
+	require.NoError(t, err)
+
+	pool := mgr.nodePools[worker.Mock]
+	node := &cancelAnswerNode{
+		Worker: pool.nodeMap["0"],
+		pool:   pool,
+		answer: &flex.Work{
+			JobId:     "job-1",
+			RequestId: "req-0",
+			Status:    &flex.Work_Status{State: flex.Work_CANCELLED},
+		},
+	}
+	pool.nodeMap["0"] = node
+
+	_, err = pool.updateWorkRequestOnNode("job-1", workResults["req-0"], flex.UpdateWorkRequest_CANCELLED)
+
+	require.NoError(t, err)
+	assert.True(t, node.poolLockFree, "the pool mutex must not be held while the node answers")
+}
