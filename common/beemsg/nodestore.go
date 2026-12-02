@@ -35,7 +35,7 @@ type NodeStore struct {
 	authSecret  uint64
 	crypto      *util.ConnCrypto
 	mgmtdID     beecrypt.KeyPairID
-	peerIDs     map[beegfs.LegacyId]beecrypt.KeyPairID
+	peerIDs     map[beegfs.LegacyId][]beecrypt.KeyPairID
 
 	// Locks the store. Must be taken before accessing any of the maps.
 	mutex sync.RWMutex
@@ -66,7 +66,7 @@ func (store *NodeStore) SetConnCrypto(crypto *util.ConnCrypto, mgmtdID beecrypt.
 	store.mgmtdID = mgmtdID
 }
 
-func (store *NodeStore) SetPeerIDs(peerIDs map[beegfs.LegacyId]beecrypt.KeyPairID) {
+func (store *NodeStore) SetPeerIDs(peerIDs map[beegfs.LegacyId][]beecrypt.KeyPairID) {
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
 
@@ -229,13 +229,13 @@ func (store *NodeStore) RequestTCP(ctx context.Context, id beegfs.EntityId, req 
 			return node, conns, auth, err
 		}
 
-		auth = util.ConnAuth{Crypto: store.crypto, PeerID: store.mgmtdID}
+		auth = util.ConnAuth{Crypto: store.crypto, PeerIDs: []beecrypt.KeyPairID{store.mgmtdID}}
 		if node.Id.NodeType != beegfs.Management {
-			peerID, ok := store.peerIDs[node.Id]
-			if !ok {
+			peerIDs := store.peerIDs[node.Id]
+			if len(peerIDs) == 0 {
 				return nil, nil, auth, fmt.Errorf("no key pair ID known for node %s", node)
 			}
-			auth.PeerID = peerID
+			auth.PeerIDs = peerIDs
 		}
 
 		return node, conns, auth, nil

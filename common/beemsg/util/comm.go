@@ -102,9 +102,9 @@ type ConnCrypto struct {
 }
 
 type ConnAuth struct {
-	Secret uint64
-	Crypto *ConnCrypto
-	PeerID beecrypt.KeyPairID
+	Secret  uint64
+	Crypto  *ConnCrypto
+	PeerIDs []beecrypt.KeyPairID
 }
 
 type connResult struct {
@@ -144,9 +144,8 @@ func ConnectTCP(ctx context.Context, addrs []string, auth ConnAuth, timeout time
 
 	// Authenticate the connection if requested
 	if auth.Crypto != nil {
-		peerID := auth.PeerID
-		transport, _, err := beecrypt.Handshake(ctx, conn, beecrypt.RoleInitiator, auth.Crypto.Mode,
-			auth.Crypto.KeyPair, []beecrypt.KeyPairID{peerID})
+		transport, peerID, err := beecrypt.Handshake(ctx, conn, beecrypt.RoleInitiator,
+			auth.Crypto.Mode, auth.Crypto.KeyPair, auth.PeerIDs)
 		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("handshake failed: %w", err)

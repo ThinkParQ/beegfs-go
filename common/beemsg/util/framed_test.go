@@ -62,20 +62,22 @@ func testConnectTCPFramed(t *testing.T, mode beecrypt.Mode) {
 	}()
 
 	auth := ConnAuth{
-		Crypto: &ConnCrypto{KeyPair: client, Mode: mode},
-		PeerID: server.ID(),
+		Crypto:  &ConnCrypto{KeyPair: client, Mode: mode},
+		PeerIDs: []beecrypt.KeyPairID{client.ID(), server.ID()},
 	}
 
 	conn, err := ConnectTCP(ctx, []string{ln.Addr().String()}, auth, time.Second)
 	require.NoError(t, err)
 	defer conn.Close()
+	require.IsType(t, &FramedConn{}, conn)
+	assert.Equal(t, server.ID(), conn.(*FramedConn).PeerID())
 
 	in := testMsg{fieldA: 123, fieldB: make([]byte, beecrypt.MaxPlaintextLen), flags: 50000}
 	out := testMsg{}
 	require.NoError(t, WriteRead(ctx, conn, &in, &out))
 	assert.Equal(t, in, out)
 
-	auth.PeerID = client.ID()
+	auth.PeerIDs = []beecrypt.KeyPairID{client.ID()}
 	_, err = ConnectTCP(ctx, []string{ln.Addr().String()}, auth, time.Second)
 	assert.ErrorIs(t, err, beecrypt.ErrPeerMismatch)
 }

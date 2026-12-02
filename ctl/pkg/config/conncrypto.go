@@ -176,13 +176,13 @@ func EnsureKeyFile() (path string, generated bool, err error) {
 	return path, err == nil, err
 }
 
-func downloadPeerIDs(ctx context.Context, mgmtd *beegrpc.Mgmtd) (map[beegfs.LegacyId]beecrypt.KeyPairID, error) {
+func downloadPeerIDs(ctx context.Context, mgmtd *beegrpc.Mgmtd) (map[beegfs.LegacyId][]beecrypt.KeyPairID, error) {
 	resp, err := mgmtd.GetIdentities(ctx, &pm.GetIdentitiesRequest{})
 	if err != nil {
 		return nil, fmt.Errorf("downloading identities from management: %w", err)
 	}
 
-	peerIDs := make(map[beegfs.LegacyId]beecrypt.KeyPairID)
+	peerIDs := make(map[beegfs.LegacyId][]beecrypt.KeyPairID)
 	for _, key := range resp.GetKeys() {
 		legacyID := key.GetNode().GetLegacyId()
 		if legacyID == nil {
@@ -207,7 +207,8 @@ func downloadPeerIDs(ctx context.Context, mgmtd *beegrpc.Mgmtd) (map[beegfs.Lega
 		if err != nil {
 			return nil, fmt.Errorf("management sent an invalid key pair ID %q: %w", key.GetKeyId(), err)
 		}
-		peerIDs[beegfs.LegacyId{NumId: beegfs.NumId(legacyID.GetNumId()), NodeType: nodeType}] = id
+		node := beegfs.LegacyId{NumId: beegfs.NumId(legacyID.GetNumId()), NodeType: nodeType}
+		peerIDs[node] = append(peerIDs[node], id)
 	}
 
 	return peerIDs, nil
