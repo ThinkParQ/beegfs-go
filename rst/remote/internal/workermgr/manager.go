@@ -358,7 +358,15 @@ func newMinimalWorkResult(wr *flex.WorkRequest, state flex.Work_State, message s
 // running the work requests to set the new state and returns the updated
 // WorkResults and a bool indicating if all work requests were updated to the
 // requested state (true) or false if any updates failed or resulted in a
-// different state than what was requested. Historical messages for each
+// different state than what was requested.
+//
+// A cancel answered COMPLETED counts as updated, because that work is no longer running.
+//
+// The parts in a node's answer replace the recorded ones. A node reports progress only when a
+// request starts, reschedules or finishes, so remote's copy is often stale. Callers need current
+// parts to finish an upload or to tell whether an aborted download wrote to the file.
+//
+// Historical messages for each
 // work result will be retained separated by a semicolon for troubleshooting.
 // For example if initially a scheduling failure occurred but then the job
 // was cancelled, the message from the initial failure and result of the
@@ -432,9 +440,17 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 
 		workResult.Status().SetState(resp.GetStatus().GetState())
 		workResult.Status().SetMessage(workResult.Status().GetMessage() + "; " + resp.GetStatus().GetMessage())
+		if len(resp.GetParts()) > 0 {
+			// The answer comes from the node's journal, which is never behind remote's copy.
+			workResult.WorkResult.Parts = resp.GetParts()
+		}
 
-		if jobUpdate.NewState == flex.UpdateWorkRequest_CANCELLED && workResult.Status().GetState() != flex.Work_CANCELLED {
-			allUpdated = false
+		if jobUpdate.NewState == flex.UpdateWorkRequest_CANCELLED {
+			switch workResult.Status().GetState() {
+			case flex.Work_CANCELLED, flex.Work_COMPLETED:
+			default:
+				allUpdated = false
+			}
 		}
 
 		newResults[reqID] = workResult

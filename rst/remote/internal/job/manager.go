@@ -22,6 +22,7 @@ import (
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/rst"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/ctl/entry"
+	"github.com/thinkparq/beegfs-go/rst/remote/internal/worker"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/workermgr"
 	"github.com/thinkparq/beegfs-go/watch/pkg/dispatch"
 	"github.com/thinkparq/protobuf/go/beeremote"
@@ -1377,6 +1378,8 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 					return false, false, ""
 				}
 				status.SetMessage("canceling job: unable to confirm work request(s) are no longer running on worker nodes (cancelling anyway because this is a forced update)")
+			} else if allWorkCompleted(job.WorkResults) {
+				return m.finishJobCompletedBeforeCancel(job)
 			} else {
 				status.SetState(beeremote.Job_CANCELLED)
 				status.SetMessage("verified work requests are cancelled on all worker nodes")
@@ -1416,6 +1419,57 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 	}
 
 	return false, false, fmt.Sprintf("unable to update job %s, new state %s is not supported", job.Id, newState)
+}
+
+// allWorkCompleted reports whether every work request of a job is COMPLETED. A job with no work
+// requests reports false, because nothing in it completed.
+func allWorkCompleted(workResults map[string]worker.WorkResult) bool {
+	if len(workResults) == 0 {
+		return false
+	}
+	for _, workResult := range workResults {
+		if workResult.Status().GetState() != flex.Work_COMPLETED {
+			return false
+		}
+	}
+	return true
+}
+
+// finishJobCompletedBeforeCancel runs when a cancel finds that every work request of the job had
+// already completed. The nodes finished before the cancel reached them, and Remote had not yet
+// processed their final results. The job is finished the way UpdateWork finishes a completed job,
+// instead of being aborted, for two reasons:
+//
+//   - An abort cannot undo every kind of finished work. An upload made in a single request has no
+//     multipart upload to abort, so the object stays in the bucket. A download whose parts all
+//     arrived is left as it is, without the size, mtime and data state that completing it sets.
+//   - The job then reports what happened. The work is done, so the job is COMPLETED, or OFFLOADED
+//     when the request asked for a stub.
+//
+// The cancel still counts as successful, because nothing is left running. When the job cannot be
+// finished it is FAILED, as it would be in UpdateWork, and the cancel is not successful.
+func (m *Manager) finishJobCompletedBeforeCancel(job *Job) (success bool, safeToDelete bool, message string) {
+	status := job.GetStatus()
+	rstClient, ok := m.workerManager.RemoteStorageTargets[job.Request.GetRemoteStorageTarget()]
+	if !ok {
+		status.SetState(beeremote.Job_FAILED)
+		status.SetMessage(fmt.Sprintf("work requests completed before they could be cancelled, but the job cannot be completed because the RST no longer exists: %d (add it back or manually cleanup any artifacts from this job)", job.Request.GetRemoteStorageTarget()))
+		return false, false, ""
+	}
+
+	if err := m.completeJob(job, rstClient, false); err != nil {
+		status.SetState(beeremote.Job_FAILED)
+		status.SetMessage("work requests completed before they could be cancelled, but completing the job failed: " + err.Error())
+		return false, false, ""
+	}
+
+	if status.GetState() == beeremote.Job_OFFLOADED {
+		status.SetMessage("work requests completed before they could be cancelled; successfully offloaded")
+	} else {
+		status.SetState(beeremote.Job_COMPLETED)
+		status.SetMessage("work requests completed before they could be cancelled; successfully completed job")
+	}
+	return true, false, fmt.Sprintf("job ID %s completed before it could be cancelled", job.GetId())
 }
 
 // UpdateWork processes work results from worker nodes for outstanding work requests and handles

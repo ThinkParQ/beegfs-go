@@ -2909,6 +2909,13 @@ func TestWorkCounterBalance(t *testing.T) {
 // about how its work requests fare, so the worker always reports the work as scheduled.
 func newReservationManager(t *testing.T) *Manager {
 	t.Helper()
+	return newReservationManagerAnsweringCancel(t, flex.Work_Status_builder{State: flex.Work_SCHEDULED, Message: "scheduled"}.Build())
+}
+
+// newReservationManagerAnsweringCancel is newReservationManager with a worker that answers every
+// cancel with cancelAnswer.
+func newReservationManagerAnsweringCancel(t *testing.T, cancelAnswer *flex.Work_Status) *Manager {
+	t.Helper()
 	tmpPathDBPath, cleanupPathDBPath, err := tempPathForTesting(testDBBasePath)
 	require.NoError(t, err)
 	t.Cleanup(func() { cleanupPathDBPath(t) })
@@ -2928,7 +2935,7 @@ func newReservationManager(t *testing.T) *Manager {
 		MockConfig: worker.MockConfig{Expectations: []worker.MockExpectation{
 			{MethodName: "connect", ReturnArgs: []any{false, nil}},
 			{MethodName: "SubmitWork", Args: []any{mock.Anything}, ReturnArgs: []any{scheduled, nil}},
-			{MethodName: "UpdateWork", Args: []any{mock.Anything}, ReturnArgs: []any{scheduled, nil}},
+			{MethodName: "UpdateWork", Args: []any{mock.Anything}, ReturnArgs: []any{cancelAnswer, nil}},
 			{MethodName: "disconnect", ReturnArgs: []any{nil}},
 		}},
 	}}
@@ -4090,4 +4097,49 @@ func TestCancelJobAbort(t *testing.T) {
 
 		assert.Equal(t, beeremote.Job_CANCELLED, getReservationTestJob(t, m, jobId).GetStatus().GetState(), "force leaves the file as it is")
 	})
+}
+
+// TestCancelAnsweredCompleted covers a cancel that loses the race with the job's work. The sync
+// node finished the work request before the cancel reached it, so it answers COMPLETED, and Remote
+// has not yet processed the final result. The cancel must end in a defined state:
+//
+//   - Every work request completed: the job is finished, not aborted, and ends COMPLETED. An abort
+//     cannot undo every kind of finished work.
+//   - Any work request really cancelled: the job is aborted and ends CANCELLED, as before.
+//
+// Either way the cancel succeeds and the file lock no job needs is released.
+func TestCancelAnsweredCompleted(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		answer       flex.Work_State
+		wantState    beeremote.Job_State
+		wantAborts   int
+		wantResponse string
+	}{
+		{"work completed before the cancel", flex.Work_COMPLETED, beeremote.Job_COMPLETED, 0, "completed before it could be cancelled"},
+		{"work cancelled", flex.Work_CANCELLED, beeremote.Job_CANCELLED, 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newReservationManagerAnsweringCancel(t, &flex.Work_Status{State: tc.answer})
+			result, err := m.SubmitJobRequest(newReservationRequest(false, ""), "")
+			require.NoError(t, err)
+			jobId := result.GetJob().GetId()
+			recorder := recordAborts(m)
+			decisions := recordLockReleases(m)
+
+			response, err := m.UpdateJobs(beeremote.UpdateJobsRequest_builder{
+				Path:     newReservationRequest(false, "").GetPath(),
+				JobId:    new(jobId),
+				NewState: beeremote.UpdateJobsRequest_CANCELLED,
+			}.Build())
+
+			require.NoError(t, err)
+			assert.True(t, response.GetOk(), response.GetMessage())
+			assert.Contains(t, response.GetMessage(), tc.wantResponse)
+			job := getReservationTestJob(t, m, jobId)
+			assert.Equal(t, tc.wantState, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+			assert.Equal(t, tc.wantAborts, recorder.aborts)
+			assert.Equal(t, []bool{false}, decisions(), "the cancel must release the lock no job needs")
+		})
+	}
 }

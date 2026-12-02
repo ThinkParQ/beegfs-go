@@ -430,6 +430,8 @@ func TestWorkCounterUpdateJobNodeResponse(t *testing.T) {
 		{"comms_error", []any{nil, fmt.Errorf("simulated comms error")}, "unknown"},
 		// B5: node acks CANCELLED
 		{"node_acks_cancelled", []any{flex.Work_Status_builder{State: flex.Work_CANCELLED}.Build(), nil}, "cancelled"},
+		// The work request finished on the node before the cancel reached it.
+		{"node_answers_completed", []any{&flex.Work_Status{State: flex.Work_COMPLETED}, nil}, "completed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workerConfigs := []worker.Config{{
@@ -635,4 +637,94 @@ func TestUpdateWorkRequestOnNodeLeavesPoolUnlocked(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.True(t, node.poolLockFree, "the pool mutex must not be held while the node answers")
+}
+
+// TestUpdateJobCancelAnsweredCompleted covers a cancel that reaches a sync node after the work
+// request finished there, so the node answers COMPLETED:
+//
+//   - The work is no longer running, so the cancel counts as confirmed.
+//   - Remote never received the final result, so the parts in the answer replace the recorded ones.
+func TestUpdateJobCancelAnsweredCompleted(t *testing.T) {
+	mgr, _, cleanup := newWorkTestManager(t, []worker.Config{schedulingWorkerConfig()})
+	defer cleanup()
+
+	workResults, _, err := mgr.SubmitJob(JobSubmission{
+		JobID:        "job-1",
+		WorkRequests: []*flex.WorkRequest{mockWR("job-1", "req-0")},
+	})
+	require.NoError(t, err)
+
+	pool := mgr.nodePools[worker.Mock]
+	pool.nodeMap["0"] = &cancelAnswerNode{
+		Worker: pool.nodeMap["0"],
+		pool:   pool,
+		answer: &flex.Work{
+			JobId:     "job-1",
+			RequestId: "req-0",
+			Status:    &flex.Work_Status{State: flex.Work_COMPLETED, Message: "all parts of this work request are completed"},
+			Parts:     []*flex.Work_Part{{PartNumber: 1, EntityTag: "etag-1", Completed: true}},
+		},
+	}
+
+	results, confirmed := mgr.UpdateJob(JobUpdate{
+		JobID: "job-1", WorkResults: workResults,
+		NewState: flex.UpdateWorkRequest_CANCELLED, RSTID: 1,
+	})
+
+	assert.True(t, confirmed, "completed work is no longer running, which is all a cancel confirms")
+	result := results["req-0"]
+	assert.Equal(t, flex.Work_COMPLETED, result.Status().GetState())
+	require.Len(t, result.WorkResult.GetParts(), 1)
+	assert.Equal(t, "etag-1", result.WorkResult.GetParts()[0].GetEntityTag(), "the parts must come from the node's answer")
+	assert.Equal(t, "/test/file", result.WorkResult.GetPath(), "fields remote owns must be kept")
+}
+
+// TestUpdateJobCancelKeepsProgressFromAnswer covers a download cancelled while it is writing. The
+// abort that follows decides what to do with the local file from the parts' Started flags:
+//
+//   - A part started: the file was written to, so the abort replaces it with a stub.
+//   - No part started: the original contents are untouched, so the abort restores the file's size
+//     and mtime.
+//
+// Remote's copy of the parts dates from before the download began, so every part shows not
+// started. The node's answer to the cancel carries the progress from its journal. Remote must keep
+// that progress, or the abort restores the size and mtime of a file it has already partly
+// overwritten.
+func TestUpdateJobCancelKeepsProgressFromAnswer(t *testing.T) {
+	mgr, _, cleanup := newWorkTestManager(t, []worker.Config{schedulingWorkerConfig()})
+	defer cleanup()
+
+	workResults, _, err := mgr.SubmitJob(JobSubmission{
+		JobID:        "job-1",
+		WorkRequests: []*flex.WorkRequest{mockWR("job-1", "req-0")},
+	})
+	require.NoError(t, err)
+	// The parts as remote recorded them from the node's answer to the submit, before any ran.
+	recorded := workResults["req-0"]
+	recorded.WorkResult.Parts = []*flex.Work_Part{{PartNumber: 1, OffsetStart: 0, OffsetStop: 999, Started: new(false)}}
+	workResults["req-0"] = recorded
+
+	pool := mgr.nodePools[worker.Mock]
+	pool.nodeMap["0"] = &cancelAnswerNode{
+		Worker: pool.nodeMap["0"],
+		pool:   pool,
+		answer: &flex.Work{
+			JobId:     "job-1",
+			RequestId: "req-0",
+			Status:    &flex.Work_Status{State: flex.Work_CANCELLED, Message: "the work context was cancelled before all parts can be synced"},
+			// The node wrote the first 400 bytes before the cancel stopped it.
+			Parts: []*flex.Work_Part{{PartNumber: 1, OffsetStart: 400, OffsetStop: 999, Started: new(true)}},
+		},
+	}
+
+	results, confirmed := mgr.UpdateJob(JobUpdate{
+		JobID: "job-1", WorkResults: workResults,
+		NewState: flex.UpdateWorkRequest_CANCELLED, RSTID: 1,
+	})
+
+	require.True(t, confirmed)
+	result := results["req-0"]
+	assert.Equal(t, flex.Work_CANCELLED, result.Status().GetState())
+	require.Len(t, result.WorkResult.GetParts(), 1)
+	assert.True(t, result.WorkResult.GetParts()[0].GetStarted(), "the abort must see that the download wrote to the file")
 }
