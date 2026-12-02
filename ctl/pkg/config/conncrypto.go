@@ -39,10 +39,14 @@ func loadConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
 		return nil, beecrypt.KeyPairID{}, nil
 	case "plain":
 		mode = beecrypt.ModePlain
+	case "authenticated":
+		mode = beecrypt.ModeAuthenticated
 	case "encrypted":
 		mode = beecrypt.ModeEncrypted
+	case "encrypted-fips":
+		mode = beecrypt.ModeEncryptedFIPS
 	default:
-		return nil, beecrypt.KeyPairID{}, fmt.Errorf("invalid --%s %q (valid: legacy, plain, encrypted)", ProtocolKey, protocol)
+		return nil, beecrypt.KeyPairID{}, fmt.Errorf("invalid --%s %q (valid: legacy, plain, authenticated, encrypted, encrypted-fips)", ProtocolKey, protocol)
 	}
 
 	if viper.GetBool(TlsDisableKey) {
@@ -130,7 +134,7 @@ func GenerateKeyFile(path string) (string, beecrypt.KeyPairID, error) {
 		return "", beecrypt.KeyPairID{}, fmt.Errorf("creating directory for key file %q: %w", path, err)
 	}
 
-	pem, err := beecrypt.GenerateKeyPair()
+	pem, err := beecrypt.GenerateKeyPair(beecrypt.KeyTypeP256)
 	if err != nil {
 		return "", beecrypt.KeyPairID{}, fmt.Errorf("generating key pair: %w", err)
 	}

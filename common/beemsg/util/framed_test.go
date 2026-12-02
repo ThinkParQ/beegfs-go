@@ -2,6 +2,7 @@ package util
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 
 func testKeyPair(t *testing.T) *beecrypt.KeyPair {
 	t.Helper()
-	pem, err := beecrypt.GenerateKeyPair()
+	pem, err := beecrypt.GenerateKeyPair(beecrypt.KeyTypeP256)
 	require.NoError(t, err)
 	kp, err := beecrypt.LoadKeyPair(pem)
 	require.NoError(t, err)
@@ -21,6 +22,14 @@ func testKeyPair(t *testing.T) *beecrypt.KeyPair {
 }
 
 func TestConnectTCPFramed(t *testing.T) {
+	modes := []beecrypt.Mode{beecrypt.ModePlain, beecrypt.ModeAuthenticated, beecrypt.ModeEncrypted,
+		beecrypt.ModeEncryptedFIPS}
+	for _, mode := range modes {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) { testConnectTCPFramed(t, mode) })
+	}
+}
+
+func testConnectTCPFramed(t *testing.T, mode beecrypt.Mode) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -39,7 +48,7 @@ func TestConnectTCPFramed(t *testing.T) {
 			go func() {
 				defer conn.Close()
 				tp, peerID, err := beecrypt.Handshake(ctx, conn, beecrypt.RoleResponder,
-					beecrypt.ModeEncrypted, server, nil)
+					mode, server, nil)
 				if err != nil || peerID != client.ID() {
 					return
 				}
@@ -53,7 +62,7 @@ func TestConnectTCPFramed(t *testing.T) {
 	}()
 
 	auth := ConnAuth{
-		Crypto: &ConnCrypto{KeyPair: client, Mode: beecrypt.ModeEncrypted},
+		Crypto: &ConnCrypto{KeyPair: client, Mode: mode},
 		PeerID: server.ID(),
 	}
 

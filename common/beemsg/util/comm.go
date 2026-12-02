@@ -146,7 +146,7 @@ func ConnectTCP(ctx context.Context, addrs []string, auth ConnAuth, timeout time
 	if auth.Crypto != nil {
 		peerID := auth.PeerID
 		transport, _, err := beecrypt.Handshake(ctx, conn, beecrypt.RoleInitiator, auth.Crypto.Mode,
-			auth.Crypto.KeyPair, &peerID)
+			auth.Crypto.KeyPair, []beecrypt.KeyPairID{peerID})
 		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("handshake failed: %w", err)

@@ -18,7 +18,7 @@ func TestConnHint(t *testing.T) {
 		hint      string
 	}{
 		{unavailable("remote error: tls: no application protocol"), true, "uses a different connection protocol"},
-		{unavailable("remote error: tls: no application protocol"), false, "uses the plain or encrypted connection protocol"},
+		{unavailable("remote error: tls: no application protocol"), false, "uses a non-legacy connection protocol"},
 		{unavailable("The peer's key pair ID doesn't match the expected one (E_PEER_MISMATCH)"), true, "or the management uses the legacy connection protocol"},
 		{unavailable("tls: first record does not look like a TLS handshake"), true, "legacy connection protocol with TLS disabled"},
 		{unavailable("tls: first record does not look like a TLS handshake"), false, "does not use TLS, check --tls-disable"},

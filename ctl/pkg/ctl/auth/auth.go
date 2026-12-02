@@ -39,7 +39,7 @@ func GenerateKey(path string) (string, string, error) {
 
 func Register(ctx context.Context, keyFile string, name string, token string) (RegisterResult, error) {
 	if config.ProtocolIsLegacy() {
-		return RegisterResult{}, fmt.Errorf("registering an identity requires --%s plain or encrypted", config.ProtocolKey)
+		return RegisterResult{}, fmt.Errorf("registering an identity requires a --%s other than legacy", config.ProtocolKey)
 	}
 
 	if keyFile != "" {
@@ -56,7 +56,7 @@ func Register(ctx context.Context, keyFile string, name string, token string) (R
 		return RegisterResult{}, err
 	}
 	if crypto == nil {
-		return RegisterResult{}, fmt.Errorf("registering an identity requires --%s plain or encrypted", config.ProtocolKey)
+		return RegisterResult{}, fmt.Errorf("registering an identity requires a --%s other than legacy", config.ProtocolKey)
 	}
 
 	mgmtd, err := config.UncheckedManagementClient()

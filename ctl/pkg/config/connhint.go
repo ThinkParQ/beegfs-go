@@ -22,7 +22,7 @@ func connHint(err error, nonLegacy bool) error {
 	case strings.Contains(msg, "no application protocol") && nonLegacy:
 		hint = fmt.Sprintf("the management uses a different connection protocol, check --%s", ProtocolKey)
 	case strings.Contains(msg, "no application protocol"):
-		hint = fmt.Sprintf("the management uses the plain or encrypted connection protocol, set --%s and --%s", ProtocolKey, MgmtdIdKey)
+		hint = fmt.Sprintf("the management uses a non-legacy connection protocol, set --%s and --%s", ProtocolKey, MgmtdIdKey)
 	case nonLegacy && strings.Contains(msg, "key pair ID doesn't match"):
 		hint = fmt.Sprintf("the key pair ID of the management differs from --%s, or the management uses the legacy connection protocol", MgmtdIdKey)
 	case nonLegacy && strings.Contains(msg, "does not look like a TLS handshake"):
