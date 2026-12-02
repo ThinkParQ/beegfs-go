@@ -49,6 +49,10 @@ func loadConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
 		return nil, beecrypt.KeyPairID{}, fmt.Errorf("invalid --%s %q (valid: legacy, plain, authenticated, encrypted, encrypted-fips)", ProtocolKey, protocol)
 	}
 
+	if mode.Check() != nil {
+		return nil, beecrypt.KeyPairID{}, fmt.Errorf("--%s %s is not FIPS compliant and not available in FIPS mode, use encrypted-fips instead", ProtocolKey, viper.GetString(ProtocolKey))
+	}
+
 	if viper.GetBool(TlsDisableKey) {
 		return nil, beecrypt.KeyPairID{}, fmt.Errorf("--%s cannot be used with --%s %s, gRPC always uses TLS there", TlsDisableKey, ProtocolKey, viper.GetString(ProtocolKey))
 	}
