@@ -49,7 +49,7 @@ type WorkerNodeServer struct {
 }
 
 // New() creates a new WorkerNodeServer that can be used with ListenAndServe(). When authSecret is
-// not nil every call to the server must carry it. Rejected calls are logged, at most once a minute.
+// not nil every call to the server must carry it. Rejected calls are logged at debug level.
 func New(log *logger.Logger, config Config, workMgr *workmgr.Manager, buildInfo *flex.BuildInfo, features map[string]*flex.Feature, authSecret []byte) (*WorkerNodeServer, error) {
 
 	log = log.With(zap.String("component", path.Base(reflect.TypeFor[WorkerNodeServer]().PkgPath())))
