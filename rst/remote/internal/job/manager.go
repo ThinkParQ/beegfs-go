@@ -994,7 +994,8 @@ func (m *Manager) SubmitJobRequest(jr *beeremote.JobRequest, originNodeID string
 	message := status.GetMessage()
 	switch state {
 	case beeremote.Job_FAILED:
-		// All work requests are cancelled so it is safe to cancel the job.
+		// No work request is still running, so it is safe to abort the job. A request that
+		// completed before its cancel is aborted too, because the job as a whole failed.
 		if completeErr := m.completeJob(job, rstClient, true); completeErr != nil {
 			job.Status.SetMessage(appendMessage(message, "error requesting the RST abort this job (cancel the job to try again): "+completeErr.Error()))
 		} else {
@@ -1259,8 +1260,10 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 
 // updateJobState takes an already locked job and and will attempt to apply newState. The job will
 // be directly updated with the result of the operation. It is the callers responsibility to release
-// the lock on the job. It returns success only if the new state was definitively applied OR if the
-// update was forced. If it returns !success, the job state was updated (but not to the desired
+// the lock on the job. It returns success only if the new state was definitively applied, if the
+// update was forced, or if a cancel found that every work request had already completed. That last
+// job is finished and ends COMPLETED or OFFLOADED, see finishJobCompletedBeforeCancel. If it
+// returns !success, the job state was updated (but not to the desired
 // state), and the job and/or work request status messages will be updated directly. If it returns
 // !success but the job state was not updated (perhaps because the new state is invalid), it returns
 // a message that should be included in the overall UpdateJobResponse to help a user understand why
@@ -1292,9 +1295,14 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 // When the abort fails, a forced cancel still moves the job to CANCELLED and leaves the file as it
 // is. Otherwise the job is FAILED, keeps the content lock, and the cancel can be repeated.
 //
+// A cancel can lose the race with the job's work. The nodes then answer COMPLETED before Remote has
+// processed their final results. A job that is not yet terminal is then finished from those
+// answers, the way UpdateWork would finish it. A forced cancel then also runs the abort and ends
+// CANCELLED, the same as a forced cancel of a job that already completed.
+//
 // IMPORTANT: This should only be used when the state of a job's work requests need to be modified
-// on the assigned worker nodes. To update the job state in reaction to job results returned by a
-// worker node use updateJobResults().
+// on the assigned worker nodes. Results that worker nodes report on their own are handled by
+// UpdateWork().
 func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_NewState, forceUpdate bool, releaseReservation bool) (success bool, safeToDelete bool, message string) {
 	status := job.GetStatus()
 	state := status.GetState()
@@ -1378,11 +1386,19 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 					return false, false, ""
 				}
 				status.SetMessage("canceling job: unable to confirm work request(s) are no longer running on worker nodes (cancelling anyway because this is a forced update)")
-			} else if allWorkCompleted(job.WorkResults) {
-				return m.finishJobCompletedBeforeCancel(job)
+			} else if !job.InTerminalState() && allWorkCompleted(job.WorkResults) {
+				// The cancel lost the race with the work. A job already COMPLETED, OFFLOADED or
+				// CANCELLED is never finished again, as in UpdateWork.
+				finished, safeToDelete, message := m.finishJobCompletedBeforeCancel(job)
+				if !forceUpdate {
+					return finished, safeToDelete, message
+				}
+				// Forced: end the way a forced cancel of a completed job ends. The abort below
+				// finds nothing left to undo, or undoes what a failed finish left, and the job
+				// ends CANCELLED.
 			} else {
 				status.SetState(beeremote.Job_CANCELLED)
-				status.SetMessage("verified work requests are cancelled on all worker nodes")
+				status.SetMessage("verified work requests are no longer running on any worker node")
 			}
 		} else if state == beeremote.Job_RESERVED {
 			status.SetMessage("reservation cancelled before it was claimed")
@@ -1447,7 +1463,8 @@ func allWorkCompleted(workResults map[string]worker.WorkResult) bool {
 //     when the request asked for a stub.
 //
 // The cancel still counts as successful, because nothing is left running. When the job cannot be
-// finished it is FAILED, as it would be in UpdateWork, and the cancel is not successful.
+// finished it is FAILED, as it would be in UpdateWork, and the cancel is not successful. A forced
+// cancel goes on to abort the job either way, see updateJobState.
 func (m *Manager) finishJobCompletedBeforeCancel(job *Job) (success bool, safeToDelete bool, message string) {
 	status := job.GetStatus()
 	rstClient, ok := m.workerManager.RemoteStorageTargets[job.Request.GetRemoteStorageTarget()]
@@ -1828,8 +1845,9 @@ func generationChangedNothing(request *beeremote.JobRequest) bool {
 // job submitted for that path reaches a terminal state, so at teardown the job is typically
 // SCHEDULED or RUNNING with work requests already dispatched to sync nodes. Cancelling it means
 // stopping that work on the nodes, not relabelling the job, so the decision is left to
-// updateJobState(). That reports CANCELLED only once every node confirms the stop; an unconfirmed
-// stop leaves the job UNKNOWN and is returned as an error here.
+// updateJobState(). That succeeds only once every node confirms the work is no longer running. The
+// job then ends CANCELLED, or COMPLETED or OFFLOADED when every work request finished before the
+// cancel reached it. An unconfirmed stop leaves the job UNKNOWN and is returned as an error here.
 //
 // It takes the path lock itself, so no caller may hold it. A builder's own path is never absorbed
 // into a bulk operation, so a builder job cannot reach its own path entry through this.

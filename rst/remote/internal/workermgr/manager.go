@@ -212,8 +212,9 @@ func (m *Manager) Start() error {
 // error if anything goes wrong during scheduling even if the issue is potentially transient,
 // because there is no mechanism for BeeRemote to automatically retry jobs with errors later (such
 // as if all nodes in a pool are offline). This error should be returned to the user immediately to
-// let them know to retry. If all WRs were cancelled the job status is failed, and if there was an
-// issue cancelling any WRs the job status is unknown. Either way the caller must review the issue
+// let them know to retry. If no WR is still running the job status is failed, and if there was an
+// issue cancelling any WRs the job status is unknown. A WR that completed before its cancel counts
+// as no longer running. Either way the caller must review the issue
 // and clean up before the job can be submitted again.
 //
 // Note SubmitJob never reports the job as cancelled even when every WR was cancelled. Cancelling a

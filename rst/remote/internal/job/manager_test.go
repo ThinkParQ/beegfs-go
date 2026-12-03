@@ -3840,9 +3840,19 @@ type abortRecorder struct {
 	// events, when set, gets "abort" appended for every abort, so a test can order it against
 	// other calls.
 	events *[]string
+	// finishes counts the calls that complete a job instead of aborting it.
+	finishes int
+	// finishErr, when set, is what every such call returns.
+	finishErr error
 }
 
 func (r *abortRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error {
+	if !abort {
+		r.finishes++
+		if r.finishErr != nil {
+			return r.finishErr
+		}
+	}
 	if abort {
 		r.aborts++
 		if r.events != nil {
@@ -4105,19 +4115,34 @@ func TestCancelJobAbort(t *testing.T) {
 //
 //   - Every work request completed: the job is finished, not aborted, and ends COMPLETED. An abort
 //     cannot undo every kind of finished work.
+//   - Every work request completed and the cancel is forced: the job is finished, then aborted,
+//     and ends CANCELLED. That is how a forced cancel of a job that already completed ends.
+//   - The finish fails: a plain cancel leaves the job FAILED and fails. A forced cancel aborts the
+//     job and ends CANCELLED.
 //   - Any work request really cancelled: the job is aborted and ends CANCELLED, as before.
 //
-// Either way the cancel succeeds and the file lock no job needs is released.
+// Except for a failed plain cancel, the cancel succeeds and the file lock no job needs is released.
+// A failed cancel keeps the lock.
 func TestCancelAnsweredCompleted(t *testing.T) {
+	finishErr := errors.New("remote object changed")
 	for _, tc := range []struct {
 		name         string
 		answer       flex.Work_State
+		force        bool
+		finishErr    error
+		wantOk       bool
 		wantState    beeremote.Job_State
+		wantFinishes int
 		wantAborts   int
 		wantResponse string
+		// noRelease is set when the cancel fails. The job keeps its lock, so no release is tried.
+		noRelease bool
 	}{
-		{"work completed before the cancel", flex.Work_COMPLETED, beeremote.Job_COMPLETED, 0, "completed before it could be cancelled"},
-		{"work cancelled", flex.Work_CANCELLED, beeremote.Job_CANCELLED, 1, ""},
+		{name: "work completed before the cancel", answer: flex.Work_COMPLETED, wantOk: true, wantState: beeremote.Job_COMPLETED, wantFinishes: 1, wantResponse: "completed before it could be cancelled"},
+		{name: "work completed before a forced cancel", answer: flex.Work_COMPLETED, force: true, wantOk: true, wantState: beeremote.Job_CANCELLED, wantFinishes: 1, wantAborts: 1},
+		{name: "finish failed", answer: flex.Work_COMPLETED, finishErr: finishErr, wantState: beeremote.Job_FAILED, wantFinishes: 1, noRelease: true},
+		{name: "finish failed on a forced cancel", answer: flex.Work_COMPLETED, force: true, finishErr: finishErr, wantOk: true, wantState: beeremote.Job_CANCELLED, wantFinishes: 1, wantAborts: 1},
+		{name: "work cancelled", answer: flex.Work_CANCELLED, wantOk: true, wantState: beeremote.Job_CANCELLED, wantAborts: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newReservationManagerAnsweringCancel(t, &flex.Work_Status{State: tc.answer})
@@ -4125,21 +4150,68 @@ func TestCancelAnsweredCompleted(t *testing.T) {
 			require.NoError(t, err)
 			jobId := result.GetJob().GetId()
 			recorder := recordAborts(m)
+			recorder.finishErr = tc.finishErr
 			decisions := recordLockReleases(m)
 
 			response, err := m.UpdateJobs(beeremote.UpdateJobsRequest_builder{
-				Path:     newReservationRequest(false, "").GetPath(),
-				JobId:    new(jobId),
-				NewState: beeremote.UpdateJobsRequest_CANCELLED,
+				Path:        newReservationRequest(false, "").GetPath(),
+				JobId:       new(jobId),
+				NewState:    beeremote.UpdateJobsRequest_CANCELLED,
+				ForceUpdate: tc.force,
 			}.Build())
 
 			require.NoError(t, err)
-			assert.True(t, response.GetOk(), response.GetMessage())
+			assert.Equal(t, tc.wantOk, response.GetOk(), response.GetMessage())
 			assert.Contains(t, response.GetMessage(), tc.wantResponse)
 			job := getReservationTestJob(t, m, jobId)
 			assert.Equal(t, tc.wantState, job.GetStatus().GetState(), job.GetStatus().GetMessage())
-			assert.Equal(t, tc.wantAborts, recorder.aborts)
-			assert.Equal(t, []bool{false}, decisions(), "the cancel must release the lock no job needs")
+			assert.Equal(t, tc.wantFinishes, recorder.finishes, "finishes")
+			assert.Equal(t, tc.wantAborts, recorder.aborts, "aborts")
+			if tc.noRelease {
+				assert.Empty(t, decisions(), "a failed cancel must keep the lock")
+			} else {
+				assert.Equal(t, []bool{false}, decisions(), "the cancel must release the lock no job needs")
+			}
 		})
 	}
+}
+
+// TestForcedCancelNeverFinishesATerminalJob covers a forced cancel of a job that already finished,
+// while a node still answers COMPLETED for its work. That happens when the node has not yet dropped
+// the work request it reported. The job must not be finished a second time. For a CANCELLED job a
+// second finish could write a stub over a file that no lock protects any more. UpdateWork has the
+// same guard for a late result.
+func TestForcedCancelNeverFinishesATerminalJob(t *testing.T) {
+	m := newReservationManagerAnsweringCancel(t, &flex.Work_Status{State: flex.Work_COMPLETED})
+	result, err := m.SubmitJobRequest(newReservationRequest(false, ""), "")
+	require.NoError(t, err)
+	jobId := result.GetJob().GetId()
+	recorder := recordAborts(m)
+	cancel := func(force bool) {
+		t.Helper()
+		response, err := m.UpdateJobs(beeremote.UpdateJobsRequest_builder{
+			Path:        newReservationRequest(false, "").GetPath(),
+			JobId:       new(jobId),
+			NewState:    beeremote.UpdateJobsRequest_CANCELLED,
+			ForceUpdate: force,
+		}.Build())
+		require.NoError(t, err)
+		require.True(t, response.GetOk(), response.GetMessage())
+	}
+
+	cancel(false)
+	require.Equal(t, beeremote.Job_COMPLETED, getReservationTestJob(t, m, jobId).GetStatus().GetState())
+	require.Equal(t, 1, recorder.finishes)
+
+	cancel(true)
+	job := getReservationTestJob(t, m, jobId)
+	assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+	assert.Equal(t, 1, recorder.finishes, "a completed job must not be finished again")
+	assert.Equal(t, 1, recorder.aborts)
+
+	cancel(true)
+	job = getReservationTestJob(t, m, jobId)
+	assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+	assert.Equal(t, 1, recorder.finishes, "a cancelled job must not be finished again")
+	assert.Equal(t, 2, recorder.aborts)
 }
