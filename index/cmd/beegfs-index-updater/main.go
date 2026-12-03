@@ -82,6 +82,7 @@ func main() {
 	pflag.String("update.keep-artifacts", "", "Pass --keep-artifacts to gufi_incremental_update: an existing directory to keep the run's artifacts in instead of deleting them.")
 	pflag.Duration("update.every", 0, "Run an update at least this often: 0 disables the timer, otherwise at least 1m. 'beegfs index update --every' changes it until the service restarts.")
 	pflag.String("update.state", "/var/lib/beegfs/index-updater/update.json", "The file that keeps the pending repair and the highest processed sequence ID per metadata node.")
+	pflag.Bool("update.split", false, "Let a normal update walk only the deepest folder that holds every change, or one run per changed child of it, two at a time.")
 	pflag.CommandLine.SortFlags = false
 	pflag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage of %s:\n", os.Args[0])

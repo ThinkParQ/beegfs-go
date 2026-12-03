@@ -26,6 +26,7 @@ type batch struct {
 	adding    time.Duration
 	dirs      map[string]struct{}
 	links     map[string]struct{}
+	paths     map[uint64]string // set by the lookup
 	delivered map[uint32][]updater.SeqRange
 }
 

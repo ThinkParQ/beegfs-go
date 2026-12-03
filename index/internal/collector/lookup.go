@@ -58,6 +58,7 @@ type lookup struct {
 	gufiSqlite string
 	scratch    string // holds the path lists and the hard-link database of one lookup
 	threads    int
+	paths      bool // convert also sets each directory's path in the batch
 	log        *zap.Logger
 
 	// What convert is doing, for status. convert writes these fields, status reads them.
@@ -122,10 +123,11 @@ func (l *lookup) convert(ctx context.Context, b *batch) (inos []uint64, fields [
 	}
 	defer os.RemoveAll(l.scratch)
 	l.setStep("looking up inodes in the index")
-	found, files, err := l.indexInodes(ctx, l.scratch, listed, linkedDirs(listed, b.links))
+	found, paths, files, err := l.indexInodes(ctx, l.scratch, listed, linkedDirs(listed, b.links))
 	if err != nil {
 		return nil, nil, err
 	}
+	b.paths = paths
 	l.setStep("looking up the other names of hard links")
 	others, err := l.otherNames(ctx, l.scratch, files)
 	if err != nil {
@@ -252,18 +254,29 @@ func (l *lookup) indexDirs(dirs map[string]struct{}) (listed []string, dropped i
 // indexInodes returns the own inode of every listed directory, and the inode of every
 // multi-name file in the linked directories. A file the event did not name is matched too when
 // it shares a linked directory, which costs extra rebuilds but keeps file names out of the SQL.
-func (l *lookup) indexInodes(ctx context.Context, scratch string, listed, linked []string) (dirInodes, fileInodes []uint64, err error) {
-	dirInodes, err = l.queryList(ctx, filepath.Join(scratch, "dirs"), listed, "-S", "SELECT "+ownInode)
-	if err != nil || len(linked) == 0 {
-		return dirInodes, nil, err
+func (l *lookup) indexInodes(ctx context.Context, scratch string, listed, linked []string) (dirInodes []uint64, paths map[uint64]string, fileInodes []uint64, err error) {
+	sel := ownInode
+	if l.paths {
+		sel = "inode, path() FROM summary WHERE isroot = 1"
 	}
-	fileInodes, err = l.queryList(ctx, filepath.Join(scratch, "linkdirs"), linked, "-E", "SELECT inode FROM entries WHERE nlink > 1")
-	return dirInodes, fileInodes, err
+	out, err := l.queryList(ctx, filepath.Join(scratch, "dirs"), listed, "-S", "SELECT "+sel)
+	if err == nil && l.paths {
+		dirInodes, paths, err = l.inodePaths(out)
+	} else if err == nil {
+		dirInodes, err = inodes(out)
+	}
+	if err != nil || len(linked) == 0 {
+		return dirInodes, paths, nil, err
+	}
+	if out, err = l.queryList(ctx, filepath.Join(scratch, "linkdirs"), linked, "-E", "SELECT inode FROM entries WHERE nlink > 1"); err == nil {
+		fileInodes, err = inodes(out)
+	}
+	return dirInodes, paths, fileInodes, err
 }
 
 // queryList writes dirs to the path-list file list and runs one query over those directories.
 // A failed run fails the lookup, so the batch is kept rather than acknowledged incomplete.
-func (l *lookup) queryList(ctx context.Context, list string, dirs []string, sql ...string) ([]uint64, error) {
+func (l *lookup) queryList(ctx context.Context, list string, dirs []string, sql ...string) ([]byte, error) {
 	if err := os.WriteFile(list, []byte(strings.Join(dirs, "\n")+"\n"), 0o644); err != nil {
 		return nil, err
 	}
@@ -271,7 +284,25 @@ func (l *lookup) queryList(ctx context.Context, list string, dirs []string, sql 
 	if err != nil {
 		return nil, fmt.Errorf("index lookup: %w", err)
 	}
-	return inodes(out)
+	return out, nil
+}
+
+// inodePaths parses "<inode> <index>/<path>" lines into inodes and paths below the index root.
+// Only the first space splits, as a path may hold one.
+func (l *lookup) inodePaths(out []byte) ([]uint64, map[uint64]string, error) {
+	var inos []uint64
+	paths := map[uint64]string{}
+	for line := range strings.Lines(string(out)) {
+		num, p, ok := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+		ino, err := strconv.ParseUint(num, 10, 64)
+		rel, below := strings.CutPrefix(p, l.index)
+		if !ok || err != nil || !below || rel != "" && rel[0] != '/' {
+			return nil, nil, fmt.Errorf("gufi_query output: %q is not an inode and a path below the index %s", line, l.index)
+		}
+		inos = append(inos, ino)
+		paths[ino] = path.Clean(strings.TrimPrefix(rel, "/"))
+	}
+	return inos, paths, nil
 }
 
 // otherNames returns the own inode of every directory in the index that lists one of

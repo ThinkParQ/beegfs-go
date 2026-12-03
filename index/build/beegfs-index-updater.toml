@@ -53,6 +53,7 @@ max-subtrees = 0
 keep-artifacts = ""
 every = "0s"
 state = "/var/lib/beegfs/index-updater/update.json"
+split = false
 
 
 #
@@ -247,7 +248,12 @@ state = "/var/lib/beegfs/index-updater/update.json"
 # state: The file that keeps the pending repair and the highest processed sequence ID per metadata
 # node across restarts.
 
+# split: Let a normal update walk only the deepest folder that holds every changed directory. When
+# that folder did not change itself, one run walks each changed child of it, two at a time with half
+# of threads each. Repairs, and changes to a hard link with other names, walk the whole tree.
+
 # The parking lot: gufi_incremental_update parks index directories in
-# .index-updater-parking-<index name>, next to the index directory, while it runs.
+# .index-updater-parking-<index name>, next to the index directory, while it runs. The second run
+# of a split update parks in .index-updater-parking2-<index name>.
 # Stopping the service kills a running update, which can leave directories there. The next start
 # deletes them and queues a full repair, which indexes them again.

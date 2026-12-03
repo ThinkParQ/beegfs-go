@@ -166,7 +166,9 @@ It shells out to the GUFI binaries (`gufi_query`, `gufi_sqlite3`, `gufi_incremen
   starts.
 - `internal/updater/` — at the start of each run, writes the collector's inodes to one suspect
   file, then runs `gufi_incremental_update`. Runs start on a schedule, on request, at the
-  high-water mark or the inode bound. Full repairs run after Watch lost events.
+  high-water mark or the inode bound. Full repairs run after Watch lost events. With
+  `update.split` set, a normal run walks only the deepest folder that holds every change, or each
+  changed child of it, two at a time (`split.go`).
 - The CLI side is `beegfs index update` (`ctl/internal/cmd/index/update.go`). The service
   definition is `protobuf/proto/beeindex.proto`.
 

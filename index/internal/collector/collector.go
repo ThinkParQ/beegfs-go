@@ -123,7 +123,7 @@ type Collector struct {
 //   - threads is the thread count for gufi_query.
 func New(ctx context.Context, cfg Config, index, work string, threads int, up *updater.Updater, log *zap.Logger) (*Collector, error) {
 	lk := &lookup{index: index, gufiQuery: cfg.Query, gufiSqlite: cfg.Sqlite, scratch: filepath.Join(work, "lookup"),
-		threads: threads, log: log}
+		threads: threads, paths: up.Splits(), log: log}
 	if err := lk.check(ctx); err != nil {
 		return nil, fmt.Errorf("unable to check the index: %w", err)
 	}
@@ -165,7 +165,7 @@ func New(ctx context.Context, cfg Config, index, work string, threads int, up *u
 }
 
 func newHandover() updater.Handover {
-	return updater.Handover{Inodes: map[uint64]struct{}{}, Delivered: map[uint32][]updater.SeqRange{}}
+	return updater.Handover{Inodes: map[uint64]struct{}{}, Paths: map[uint64]string{}, Delivered: map[uint32][]updater.SeqRange{}}
 }
 
 // Run serves Watch and the CLI until ctx is done, then stops without draining: whatever was not
@@ -318,6 +318,7 @@ func (c *Collector) lookUp(ctx context.Context) (full bool, err error) {
 	for _, ino := range inos {
 		c.set.Inodes[ino] = struct{}{}
 	}
+	maps.Copy(c.set.Paths, b.paths)
 	appendRanges(c.set.Delivered, b.delivered)
 	c.set.Events += b.events
 	c.set.Batches++
@@ -397,6 +398,7 @@ func (c *Collector) Take() updater.Handover {
 func (c *Collector) Restore(h updater.Handover) {
 	c.setMu.Lock()
 	maps.Copy(h.Inodes, c.set.Inodes)
+	maps.Copy(h.Paths, c.set.Paths)
 	appendRanges(h.Delivered, c.set.Delivered)
 	h.Events += c.set.Events
 	h.Batches += c.set.Batches

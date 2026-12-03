@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"maps"
 	"math"
 	"os"
@@ -58,6 +59,7 @@ const MaxWorkSizeLimit = math.MaxInt64 >> 20
 // parkingPrefix starts the parking lot's name. The dot makes the beegfs CLI skip the lot when it
 // looks for the index tree beside it.
 const parkingPrefix = ".index-updater-parking-"
+const parkingPrefix2 = ".index-updater-parking2-" // the second lane of a split update
 
 type Config struct {
 	// Index is the index directory that corresponds to Mount. The tool rebuilds it, and the
@@ -83,6 +85,8 @@ type Config struct {
 	// Every is the interval at startup. SetSchedule changes it until a restart.
 	Every time.Duration `mapstructure:"every"`
 	State string        `mapstructure:"state"`
+	// Split lets a normal run walk only the changed part of the tree, see split.go.
+	Split bool `mapstructure:"split"`
 }
 
 // ValidEvery accepts 0, which disables the timer, or at least MinEvery.
@@ -126,7 +130,7 @@ type Updater struct {
 	cfg     Config
 	index   string
 	work    string
-	parking string
+	lots    []string     // the parking lot of each lane; a whole run uses the first
 	mounted func() error // reports why cfg.Mount is not a mounted BeeGFS, or nil
 	// collector holds the looked-up inodes, set before Run. See handover.
 	collector Collector
@@ -146,6 +150,8 @@ type Updater struct {
 	normalHold hold
 	repairHold hold
 	wake       chan struct{}
+
+	paths map[uint64]dirPaths // per suspect file this process wrote, while Splits
 }
 
 // Collector is what the hand-over needs from the collector, which looks up each batch of events
@@ -164,6 +170,7 @@ type Collector interface {
 // here, not in the collector, because the collector imports this package.
 type Handover struct {
 	Inodes map[uint64]struct{}
+	Paths  map[uint64]string // each inode's directory path below the index root, while Splits
 	// Delivered is every sequence ID per metadata server the events had, in delivery order.
 	Delivered map[uint32][]SeqRange
 	Events    int
@@ -209,15 +216,19 @@ func New(cfg Config, mounted func() error, log *zap.Logger) (*Updater, error) {
 	u := &Updater{
 		cfg: cfg, index: index, work: cfg.Work, mounted: mounted, log: log,
 		every: cfg.Every, normalHold: newHold(), repairHold: newHold(),
-		wake: make(chan struct{}, 1),
+		wake: make(chan struct{}, 1), paths: map[uint64]dirPaths{},
 	}
 	if err := u.load(); err != nil {
 		return nil, fmt.Errorf("state file %s: %w", cfg.State, err)
 	}
-	var err error
-	var left int
-	if u.parking, left, err = parkingLot(index, log); err != nil {
-		return nil, err
+	left := 0
+	for _, prefix := range []string{parkingPrefix, parkingPrefix2} {
+		lot, n, err := parkingLot(index, prefix, log)
+		if err != nil {
+			return nil, err
+		}
+		u.lots = append(u.lots, lot)
+		left += n
 	}
 	if left > 0 && !u.st.RepairPending {
 		u.st.RepairPending = true
@@ -299,7 +310,7 @@ func (u *Updater) load() error {
 //   - is on the index's file system, because the tool moves directories with rename(2);
 //   - is named for the index, so two updaters whose indexes share a parent never clean each
 //     other's lot.
-func parkingLot(index string, log *zap.Logger) (lot string, left int, err error) {
+func parkingLot(index, prefix string, log *zap.Logger) (lot string, left int, err error) {
 	parent := filepath.Dir(index)
 	same, err := sameFileSystem(index, parent)
 	if err != nil {
@@ -308,7 +319,7 @@ func parkingLot(index string, log *zap.Logger) (lot string, left int, err error)
 	if !same {
 		return "", 0, fmt.Errorf("the index %s is a mount point, so the parking lot beside it in %s would be on another file system", index, parent)
 	}
-	lot = filepath.Join(parent, parkingPrefix+filepath.Base(index))
+	lot = filepath.Join(parent, prefix+filepath.Base(index))
 	if entries, err := os.ReadDir(lot); err == nil && len(entries) > 0 {
 		left = len(entries)
 		log.Warn("deleting what an interrupted update left in the parking lot; a full repair indexes those directories again",
@@ -685,14 +696,20 @@ func (u *Updater) normal(ctx context.Context, r *Run, summary *beeindex.RunSumma
 		}
 		return
 	}
-	file := filepath.Join(u.work, "update-suspects")
-	if err := os.WriteFile(file, merged, 0o644); err != nil {
-		summary.Error = err.Error()
-		return
-	}
-	defer os.Remove(file)
-	if !u.tool(ctx, r, summary, "--suspect-method", "1", "--suspect-file", file) {
-		return
+	if tops := u.plan(nums); tops != nil {
+		if !u.split(ctx, r, summary, tops) {
+			return
+		}
+	} else {
+		file := filepath.Join(u.work, "update-suspects")
+		if err := os.WriteFile(file, merged, 0o644); err != nil {
+			summary.Error = err.Error()
+			return
+		}
+		defer os.Remove(file)
+		if !u.tool(ctx, r, summary, ".", u.cfg.Threads, u.lots[0], "--suspect-method", "1", "--suspect-file", file) {
+			return
+		}
 	}
 	if err := u.consume(nums); err != nil {
 		summary.Error = err.Error()
@@ -728,7 +745,7 @@ func (u *Updater) repair(ctx context.Context, r *Run, summary *beeindex.RunSumma
 		summary.Since = timestamppb.New(r.Since)
 		since = r.Since.Unix()
 	}
-	if !u.tool(ctx, r, summary, "--suspect-method", "3", "--suspect-time", strconv.FormatInt(since, 10)) {
+	if !u.tool(ctx, r, summary, ".", u.cfg.Threads, u.lots[0], "--suspect-method", "3", "--suspect-time", strconv.FormatInt(since, 10)) {
 		return
 	}
 	if r.Since.IsZero() {
@@ -789,6 +806,9 @@ func (u *Updater) handover(summary *beeindex.RunSummary) (upTo uint64, skipped b
 			u.collector.Restore(h)
 			return 0, false, fmt.Errorf("write suspect file: %w", err)
 		}
+		if u.Splits() {
+			u.paths[n] = dirPaths{byInode: h.Paths, unknown: len(h.Paths) < len(h.Inodes)}
+		}
 	}
 	wrote := time.Since(began)
 	seqs := h.Seqs()
@@ -837,6 +857,7 @@ func (u *Updater) consume(nums []uint64) error {
 		if err := os.Remove(suspectFile(u.work, n)); err != nil {
 			return fmt.Errorf("remove applied suspect file: %w", err)
 		}
+		delete(u.paths, n)
 	}
 	return nil
 }
@@ -850,14 +871,18 @@ func suspectFile(work string, n uint64) string {
 // "<inode> d" line per directory whose own index database must be rebuilt. It renames the file
 // into place and syncs the directory, because the events behind it are acknowledged next.
 func writeSuspects(dirs map[uint64]struct{}, out string) error {
-	var b []byte
-	for _, ino := range slices.Sorted(maps.Keys(dirs)) {
-		b = fmt.Appendf(b, "%d d\n", ino)
-	}
-	if err := renameio.WriteFile(out, b, 0o644); err != nil {
+	if err := renameio.WriteFile(out, suspectLines(maps.Keys(dirs)), 0o644); err != nil {
 		return err
 	}
 	return syncDir(filepath.Dir(out))
+}
+
+func suspectLines(inodes iter.Seq[uint64]) []byte {
+	var b []byte
+	for _, ino := range slices.Sorted(inodes) {
+		b = fmt.Appendf(b, "%d d\n", ino)
+	}
+	return b
 }
 
 // allocated returns the bytes dir's files take on disk. It skips a path that vanishes during the
@@ -880,15 +905,15 @@ func allocated(dir string) (int64, error) {
 	return total, err
 }
 
-// tool runs gufi_incremental_update and reports whether it exited zero. It first checks the
-// mount, because over an empty mount point the tool finds none of the index's directories in the
-// tree, and deletes every one of them.
-func (u *Updater) tool(ctx context.Context, r *Run, summary *beeindex.RunSummary, suspect ...string) bool {
+// tool runs gufi_incremental_update over top, "." for the whole tree, and reports whether it
+// exited zero. It first checks the mount, because over an empty mount point the tool finds none
+// of the index's directories in the tree, and deletes every one of them.
+func (u *Updater) tool(ctx context.Context, r *Run, summary *beeindex.RunSummary, top string, threads int, lot string, suspect ...string) bool {
 	if err := u.mounted(); err != nil {
 		summary.Error = fmt.Sprintf("not running %s: %v", filepath.Base(u.cfg.Binary), err)
 		return false
 	}
-	args := []string{"-n", strconv.Itoa(u.cfg.Threads)}
+	args := []string{"-n", strconv.Itoa(threads)}
 	if u.cfg.Plugin != "" && !u.cfg.NoBeegfsMetadata && !r.NoPlugin {
 		args = append(args, "--plugin", u.cfg.Plugin)
 	}
@@ -901,7 +926,7 @@ func (u *Updater) tool(ctx context.Context, r *Run, summary *beeindex.RunSummary
 	if u.cfg.KeepArtifacts != "" {
 		args = append(args, "--keep-artifacts", u.cfg.KeepArtifacts)
 	}
-	args = append(slices.Concat(args, suspect), u.index, u.cfg.Mount, u.parking)
+	args = append(slices.Concat(args, suspect), filepath.Join(u.index, top), filepath.Join(u.cfg.Mount, top), lot)
 	u.log.Info("running", zap.String("binary", u.cfg.Binary), zap.Strings("args", args))
 	code, errLines, err := u.run(ctx, u.cfg.Binary, args)
 	summary.ExitCode, summary.ErrorLines = int32(code), errLines
