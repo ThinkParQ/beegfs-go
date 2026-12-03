@@ -15,7 +15,6 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/thinkparq/beegfs-go/common/configmgr"
-	"github.com/thinkparq/beegfs-go/common/filesystem"
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/registry"
 	"github.com/thinkparq/beegfs-go/common/telemetry"
@@ -190,10 +189,13 @@ Using environment variables:
 	logger.Info("<=== BeeSync Initialized ===>")
 	logger.Info("start-of-day", zap.String("application", binaryName), zap.String("version", version), zap.String("commit", commit), zap.String("built", buildTime))
 	// Resolve the mount once. The client checks, connection authentication and CTL all follow its
-	// BeeGFS client. CTL is configured when Remote pushes its configuration (see SetMount).
+	// BeeGFS client. BeeGFSClient() also sets CTL's mount, which must happen here on the main
+	// goroutine: CTL sets it without a lock on the first call, and workers call BeeGFSClient() from
+	// many goroutines. The rest of CTL is configured when Remote pushes its configuration (see
+	// SetMount).
 	logger.Info("checking BeeGFS mount point")
 	// If we hang here, probably BeeGFS itself is not reachable.
-	mountPoint, err := filesystem.NewFromPath(initialCfg.MountPoint)
+	mountPoint, err := ctl.BeeGFSClient(initialCfg.MountPoint)
 	if err != nil {
 		logger.Fatal("unable to access BeeGFS mount point", zap.Error(err))
 	}

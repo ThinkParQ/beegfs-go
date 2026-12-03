@@ -16,7 +16,6 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/thinkparq/beegfs-go/common/configmgr"
-	"github.com/thinkparq/beegfs-go/common/filesystem"
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/registry"
 	"github.com/thinkparq/beegfs-go/common/rst"
@@ -232,10 +231,12 @@ Using environment variables:
 	cfgMgr.AddListener(logger)
 
 	// Resolve the mount once. Connection authentication, the management address and CTL all follow
-	// the BeeGFS client of this mount.
+	// the BeeGFS client of this mount. BeeGFSClient() also sets CTL's mount, which must happen here
+	// on the main goroutine: CTL sets it without a lock on the first call, and job requests and Watch
+	// events call BeeGFSClient() from many goroutines.
 	logger.Info("checking BeeGFS mount point")
 	// If we hang here, probably BeeGFS itself is not reachable.
-	mountPoint, err := filesystem.NewFromPath(initialCfg.MountPoint)
+	mountPoint, err := ctl.BeeGFSClient(initialCfg.MountPoint)
 	if err != nil {
 		logger.Fatal("unable to access BeeGFS mount point", zap.Error(err))
 	}
