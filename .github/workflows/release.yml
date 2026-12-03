@@ -63,8 +63,13 @@ jobs:
         with:
           # either 'goreleaser' (default) or 'goreleaser-pro'
           distribution: goreleaser
-          # goreleaser version ('latest', 'nightly', or a semver)
-          version: "~> v2"
+          # We pin to v2.18.3 because this version set packages to "provides: <version>" without an
+          # epoch, which is what the beegfs.spec "Requires" for beeond currently expects. The
+          # beegfs.spec actually uses that format to accommodate the fact Goreleaser was setting the
+          # provides incorrectly. Goreleaser v2.19.0 bundles nfpm v2.48.0 which replaces the old
+          # rpmpack backend with a new library that now sets this (correctly) as rpmbuild does, but
+          # we need to decide how we want to accommodate the now fixed behavior across the board.
+          version: "v2.18.3"
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
