@@ -1133,8 +1133,9 @@ func (m *Manager) UpdateWork(update *flex.UpdateWorkRequest) (*flex.Work, error)
 		workResult.GetStatus().SetMessage(workResult.GetStatus().GetMessage() + "; cancelled work request that had an error")
 	default:
 		// This could happen if the request was already completed, or is in a state we don't yet
-		// support. Don't change the state to force it to be added here if needed. Note responses
-		// for completed requests are always sent to BeeRemote, even if the context was cancelled.
+		// support. Don't change the state to force it to be added here if needed. The cancel ended
+		// the request's context above, which stops the worker's own report, and the journal entry is
+		// deleted above. So this answer is how Remote learns the result.
 		workResult.GetStatus().SetMessage(workResult.GetStatus().GetMessage() + "; unable to cancel work request in the current state")
 		return workResult, fmt.Errorf("unable to cancel work request in the current state: %s", workResult.GetStatus().GetState())
 	}

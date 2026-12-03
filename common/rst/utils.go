@@ -464,13 +464,16 @@ func withCancellationDelay(
 //
 // The returned context carries workCtx's values, but not its deadline or its cancellation. It ends
 // in three cases:
-//   - workCtx ends while shutdownCtx has not ended. That is a user's cancel.
+//   - workCtx ends, and shutdownCtx has still not ended when the watch on workCtx runs. That is a
+//     user's cancel.
 //   - timeout passes.
 //   - The caller calls the returned cancel function.
 //
 // It does not end when a shutdown ends workCtx. Go records a parent's error before it cancels the
 // parent's children, so by the time workCtx ends from a shutdown, shutdownCtx.Err() is already set.
-// A user's cancel that arrives after shutdown began is treated as part of the shutdown. The caller
+// The watch runs in its own goroutine after workCtx ends, and reads shutdownCtx only then. So a
+// user's cancel is treated as part of a shutdown when the shutdown begins before the watch runs.
+// The call then lasts until the timeout, which is safe. The caller
 // must always call the returned cancel function, or the watch on workCtx is never released.
 func DetachFromShutdown(workCtx context.Context, shutdownCtx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(workCtx), timeout)
