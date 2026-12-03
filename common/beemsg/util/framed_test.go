@@ -48,7 +48,7 @@ func testConnectTCPFramed(t *testing.T, mode beecrypt.Mode) {
 			go func() {
 				defer conn.Close()
 				tp, peerID, err := beecrypt.Handshake(ctx, conn, beecrypt.RoleResponder,
-					mode, server, nil)
+					mode, server, func(id beecrypt.KeyPairID) bool { return id == client.ID() })
 				if err != nil || peerID != client.ID() {
 					return
 				}

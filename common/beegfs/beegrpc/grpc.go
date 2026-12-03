@@ -158,7 +158,9 @@ func NewClientConn(address string, cOpts ...connOpt) (*grpc.ClientConn, error) {
 	// client and server TLS configuration will likely return a vague `error reading server preface:
 	// EOF`. It is up to the caller to intercept this error and display a meaningful error/hint.
 	if config.KeyPair != nil {
-		creds := credentials.NewTLS(config.KeyPair.GRPCClientTLSConfig(config.Mode, []beecrypt.KeyPairID{config.MgmtdID}))
+		creds := credentials.NewTLS(config.KeyPair.GRPCClientTLSConfig(config.Mode, func(id beecrypt.KeyPairID) bool {
+			return id == config.MgmtdID
+		}))
 		opts = append(opts, grpc.WithTransportCredentials(creds))
 	} else if config.TLSDisable {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))

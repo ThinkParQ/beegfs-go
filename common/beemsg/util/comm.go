@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/thinkparq/beegfs-crypto/go/beecrypt"
@@ -145,7 +146,9 @@ func ConnectTCP(ctx context.Context, addrs []string, auth ConnAuth, timeout time
 	// Authenticate the connection if requested
 	if auth.Crypto != nil {
 		transport, peerID, err := beecrypt.Handshake(ctx, conn, beecrypt.RoleInitiator,
-			auth.Crypto.Mode, auth.Crypto.KeyPair, auth.PeerIDs)
+			auth.Crypto.Mode, auth.Crypto.KeyPair, func(id beecrypt.KeyPairID) bool {
+				return slices.Contains(auth.PeerIDs, id)
+			})
 		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("handshake failed: %w", err)
