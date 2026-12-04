@@ -415,16 +415,29 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 			continue
 		}
 
-		// See keepRecordedCompleted.
-		recordedCompleted := jobUpdate.NewState == flex.UpdateWorkRequest_CANCELLED && oldState == flex.Work_COMPLETED
-
+		var resp *flex.Work
+		var err error
 		pool, ok := m.nodePools[workResult.AssignedPool]
-		if !ok {
-			if recordedCompleted {
-				keepRecordedCompleted(workResult, ErrNoPoolsForNodeType.Error())
-				newResults[reqID] = workResult
-				continue
+		if ok {
+			resp, err = pool.updateWorkRequestOnNode(jobUpdate.JobID, workResult, jobUpdate.NewState)
+		} else {
+			err = ErrNoPoolsForNodeType
+		}
+
+		// Every answer other than COMPLETED, including an error or a missing pool, leaves a recorded
+		// COMPLETED alone. See keepRecordedCompleted.
+		if jobUpdate.NewState == flex.UpdateWorkRequest_CANCELLED && oldState == flex.Work_COMPLETED &&
+			(err != nil || resp.GetStatus().GetState() != flex.Work_COMPLETED) {
+			answer := fmt.Sprintf("node answered %s: %s", resp.GetStatus().GetState(), resp.GetStatus().GetMessage())
+			if err != nil {
+				answer = err.Error()
 			}
+			keepRecordedCompleted(workResult, answer)
+			newResults[reqID] = workResult
+			continue
+		}
+
+		if !ok {
 			workResult.Status().SetState(flex.Work_UNKNOWN)
 			workResult.Status().SetMessage(workResult.Status().GetMessage() + "; " + ErrNoPoolsForNodeType.Error())
 			newResults[reqID] = workResult
@@ -433,13 +446,7 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 			continue
 		}
 
-		resp, err := pool.updateWorkRequestOnNode(jobUpdate.JobID, workResult, jobUpdate.NewState)
 		if err != nil {
-			if recordedCompleted {
-				keepRecordedCompleted(workResult, err.Error())
-				newResults[reqID] = workResult
-				continue
-			}
 			if errors.Is(err, worker.ErrWorkRequestNotFound) {
 				workResult.Status().SetState(flex.Work_CANCELLED)
 				workResult.Status().SetMessage(workResult.Status().GetMessage() + "; " + err.Error())
@@ -450,12 +457,6 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 			}
 			newResults[reqID] = workResult
 			m.RecordWorkTransition(oldState, workResult.Status().GetState(), jobUpdate.RSTID)
-			continue
-		}
-
-		if recordedCompleted && resp.GetStatus().GetState() != flex.Work_COMPLETED {
-			keepRecordedCompleted(workResult, fmt.Sprintf("node answered %s: %s", resp.GetStatus().GetState(), resp.GetStatus().GetMessage()))
-			newResults[reqID] = workResult
 			continue
 		}
 
