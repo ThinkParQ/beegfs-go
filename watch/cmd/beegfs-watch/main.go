@@ -230,7 +230,11 @@ Using environment variables:
 	<-ctx.Done() // Block here and wait for a signal to shutdown.
 	logger.Info("shutdown signal received, no longer accepting events from the metadata service and waiting for outstanding events to be sent to subscribers before exiting (send another SIGINT or SIGTERM to shutdown immediately)")
 	metaCancel() // When shutting down first stop adding events to the metadata buffers.
-	metaWG.Wait()
+	metaStopped := make(chan struct{})
+	go func() {
+		metaWG.Wait()
+		close(metaStopped)
+	}()
 
 shutdownLoop:
 	for {
@@ -246,9 +250,13 @@ shutdownLoop:
 			// (e.g., stream is established but they haven't ack'd the last event they saw), then
 			// shutdown will hang until they reconnect and receive all events. We might want to
 			// change this so disconnected/partially connected subscribers don't block shutdown.
-			if metaMgr.AllEventsAcknowledged() {
-				subscribersCancel()
-				break shutdownLoop
+			select {
+			case <-metaStopped:
+				if metaMgr.AllEventsAcknowledged() {
+					subscribersCancel()
+					break shutdownLoop
+				}
+			default:
 			}
 		}
 	}
