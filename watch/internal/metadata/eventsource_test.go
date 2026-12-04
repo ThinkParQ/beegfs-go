@@ -9,6 +9,8 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -329,6 +331,39 @@ func withReplyTimeout(timeout time.Duration) func(*Manager) {
 
 func withConnCloseDelay(delay time.Duration) func(*Manager) {
 	return func(m *Manager) { m.connCloseDelay = delay }
+}
+
+func withAcceptRetryDelay(delay time.Duration) func(*Manager) {
+	return func(m *Manager) { m.acceptRetryDelay = delay }
+}
+
+type failingListener struct {
+	net.Listener
+	accepts *atomic.Int64
+	closed  chan struct{}
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	l.accepts.Add(1)
+	select {
+	case <-l.closed:
+		return nil, net.ErrClosed
+	default:
+		return nil, &net.OpError{Op: "accept", Net: "unixpacket", Err: syscall.EMFILE}
+	}
+}
+
+func (l *failingListener) Close() error {
+	close(l.closed)
+	return l.Listener.Close()
+}
+
+func withEveryAcceptFailing(accepts *atomic.Int64) func(*Manager) {
+	return func(m *Manager) {
+		listener := &failingListener{Listener: m.socket, accepts: accepts, closed: make(chan struct{})}
+		m.socket = listener
+		m.closeSocket = sync.OnceValue(listener.Close)
+	}
 }
 
 func startManager(t *testing.T, addEventBuffer func(*types.MultiCursorRingBuffer), adjustments ...func(*Manager)) *runningManager {
@@ -764,6 +799,26 @@ func TestShutdownClosesAConnectionWaitingOutTheCloseDelay(t *testing.T) {
 	require.True(t, m.stopReturnsWithin(testTimeout), "Serve waited out the close delay after its context was cancelled")
 
 	assert.ErrorIs(t, meta.awaitClose(), io.EOF)
+}
+
+func TestFailingAcceptIsRetriedAtMostOncePerRetryDelay(t *testing.T) {
+	const retryDelay = 50 * time.Millisecond
+	const window = 500 * time.Millisecond
+	var accepts atomic.Int64
+	startManager(t, newFakeSubscriberManager().AddEventBuffer, withAcceptRetryDelay(retryDelay), withEveryAcceptFailing(&accepts))
+
+	time.Sleep(window)
+
+	assert.LessOrEqual(t, accepts.Load(), int64(window/retryDelay)+1)
+}
+
+func TestShutdownIsNotDelayedByTheAcceptRetryDelay(t *testing.T) {
+	var accepts atomic.Int64
+	m := startManager(t, newFakeSubscriberManager().AddEventBuffer, withAcceptRetryDelay(2*testTimeout), withEveryAcceptFailing(&accepts))
+	waitFor(t, func() bool { return accepts.Load() >= 1 },
+		func() string { return "watch never called Accept" })
+
+	assert.True(t, m.stopReturnsWithin(testTimeout), "Serve waited out the accept retry delay after its context was cancelled")
 }
 
 func TestConnectionThatNeverAnswersTheHandshakeIsClosedAfterTheReplyTimeout(t *testing.T) {

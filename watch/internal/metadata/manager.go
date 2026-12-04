@@ -30,9 +30,10 @@ const (
 )
 
 const (
-	defaultReplyTimeout   = 30 * time.Second
-	defaultConnCloseDelay = 2 * time.Second
-	rejectLogInterval     = time.Minute
+	defaultReplyTimeout     = 30 * time.Second
+	defaultConnCloseDelay   = 2 * time.Second
+	defaultAcceptRetryDelay = time.Second
+	rejectLogInterval       = time.Minute
 )
 
 type Manager struct {
@@ -45,6 +46,7 @@ type Manager struct {
 	bufferGCFrequency int
 	replyTimeout      time.Duration
 	connCloseDelay    time.Duration
+	acceptRetryDelay  time.Duration
 
 	addSourceToSubscribers func(*types.MultiCursorRingBuffer)
 
@@ -158,6 +160,7 @@ func New(ctx context.Context, log *logger.Logger, metaConfigs []Config) (*Manage
 		bufferGCFrequency: config.EventBufferGCFrequency,
 		replyTimeout:      defaultReplyTimeout,
 		connCloseDelay:    defaultConnCloseDelay,
+		acceptRetryDelay:  defaultAcceptRetryDelay,
 		sources:           make(map[uint32]*eventSource),
 		rejectLoggedAt:    make(map[uint32]time.Time),
 	}, cleanup, nil
@@ -189,6 +192,10 @@ func (m *Manager) acceptLoop(conns *sync.WaitGroup) {
 		}
 		if err != nil {
 			m.log.Error("failed to accept metadata connection", zap.Error(err))
+			select {
+			case <-m.ctx.Done():
+			case <-time.After(m.acceptRetryDelay):
+			}
 			continue
 		}
 		m.log.Debug("accepted metadata connection")
