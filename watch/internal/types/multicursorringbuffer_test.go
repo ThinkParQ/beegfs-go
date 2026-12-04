@@ -109,6 +109,60 @@ func TestAllEventsAcknowledged(t *testing.T) {
 	}
 }
 
+func TestAllEventsAcknowledgedCountsEventPushedAfterIdleAck(t *testing.T) {
+	rb := NewMultiCursorRingBuffer(10, 100)
+	rb.AddCursor(1)
+	rb.Push(&pb.Event{SeqId: 1})
+	_, err := rb.GetEvent(1)
+	assert.NoError(t, err)
+	assert.NoError(t, rb.AckEvent(1, 1))
+
+	rb.AckEvent(1, 1)
+	rb.Push(&pb.Event{SeqId: 2})
+
+	assert.False(t, rb.AllEventsAcknowledged())
+}
+
+func TestAllEventsAcknowledgedCountsUnsentEventAfterIdleAckOnCollectedEvent(t *testing.T) {
+	rb := NewMultiCursorRingBuffer(10, 1)
+	rb.AddCursor(1)
+	rb.Push(&pb.Event{SeqId: 1})
+	_, err := rb.GetEvent(1)
+	assert.NoError(t, err)
+	assert.NoError(t, rb.AckEvent(1, 1))
+	rb.Push(&pb.Event{SeqId: 2})
+	assert.Nil(t, rb.buffer[0].Load())
+
+	rb.AckEvent(1, 1)
+
+	assert.False(t, rb.AllEventsAcknowledged())
+}
+
+func TestAllEventsAcknowledgedIgnoresSubscriberAheadOfSentEvents(t *testing.T) {
+	rb := NewMultiCursorRingBuffer(10, 100)
+	rb.AddCursor(1)
+	rb.AckEvent(1, 7)
+	for seqID := uint64(1); seqID <= 3; seqID++ {
+		rb.Push(&pb.Event{SeqId: seqID})
+	}
+	_, err := rb.GetEvent(1)
+	assert.NoError(t, err)
+
+	assert.Error(t, rb.AckEvent(1, 7))
+	assert.True(t, rb.AllEventsAcknowledged())
+}
+
+func TestAllEventsAcknowledgedIgnoresSubscriberAckingBeforeAnyEventIsSent(t *testing.T) {
+	rb := NewMultiCursorRingBuffer(10, 100)
+	rb.AddCursor(1)
+	for seqID := uint64(1); seqID <= 3; seqID++ {
+		rb.Push(&pb.Event{SeqId: seqID})
+	}
+
+	assert.Error(t, rb.AckEvent(1, 7))
+	assert.True(t, rb.AllEventsAcknowledged())
+}
+
 func TestPush(t *testing.T) {
 	rb := NewMultiCursorRingBuffer(7, 10)
 	rb.AddCursor(1)

@@ -482,9 +482,7 @@ func (b *MultiCursorRingBuffer) AckEvent(subscriberID int, seqIDToAck uint64) er
 	// ackError should always be set back to false and only set to true if an error occurs.
 	c.ackError = false
 
-	// This should only happen if the subscriber calls AckEvent before any events were actually sent (and the buffer is empty).
 	if b.buffer[c.ackCursor].Load() == nil {
-		c.ackError = true
 		return fmt.Errorf("subscriber tried to acknowledge an event but the next event to acknowledge is nil: is the buffer empty? are there no new events for this subscriber? (subscriber: %d, seqID %d)", subscriberID, seqIDToAck)
 	}
 
@@ -498,7 +496,7 @@ func (b *MultiCursorRingBuffer) AckEvent(subscriberID int, seqIDToAck uint64) er
 	if b.buffer[lastSentIndex].Load() == nil {
 		// This should typically only happen immediately after startup if the subscriber tries to
 		// ack an event before the buffer is refilled.
-		c.ackError = true
+		c.ackError = seqIDToAck >= b.buffer[c.ackCursor].Load().Meta.SeqId
 		return fmt.Errorf("subscriber tried to acknowledge an event but the last sent event is nil: have any events been sent yet? (subscriber: %d, seqID %d)", subscriberID, seqIDToAck)
 	}
 
