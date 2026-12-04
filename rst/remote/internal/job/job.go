@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -327,12 +328,53 @@ func (j *Job) GenerateSubmission(ctx context.Context, lastSyncedJob *Job, rstCli
 // example completing or aborting a multipart upload for a sync job to an S3 target. Note this is
 // largely just a wrapper around the rst.Client CompleteRequests method to handle converting between
 // data types used by the Job and the RST packages.
+//
+// The RST gets a full result for every request, see workResultsForRST.
 func (j *Job) Complete(ctx context.Context, client rst.Provider, abort bool) error {
-	workResults := make([]*flex.Work, 0, len(j.WorkResults))
-	for _, r := range j.WorkResults {
-		workResults = append(workResults, r.WorkResult)
+	return client.CompleteWorkRequests(ctx, j.Get(), j.workResultsForRST(), abort)
+}
+
+// workResultsForRST returns one result per request of the job, each with its parts. A request's ID
+// is the index of its segment. A node lists every part in its first answer, so a result without
+// parts never ran. Such a result is returned as a copy, and a missing one as a CREATED result, with
+// parts from rst.NewWorkParts. Other results are returned as they are. The recorded results never
+// change.
+func (j *Job) workResultsForRST() []*flex.Work {
+	workResults := make([]*flex.Work, 0, max(len(j.Segments), len(j.WorkResults)))
+	hasSegment := make(map[string]bool, len(j.Segments))
+	for i, segment := range j.GetSegments() {
+		requestID := strconv.Itoa(i)
+		hasSegment[requestID] = true
+		recorded := j.WorkResults[requestID].WorkResult
+		if len(recorded.GetParts()) > 0 {
+			workResults = append(workResults, recorded)
+			continue
+		}
+
+		var filled *flex.Work
+		if recorded != nil {
+			filled = proto.Clone(recorded).(*flex.Work)
+		} else {
+			filled = &flex.Work{
+				Path:      j.GetRequest().GetPath(),
+				JobId:     j.GetId(),
+				RequestId: requestID,
+				Status: &flex.Work_Status{
+					State:   flex.Work_CREATED,
+					Message: "no work result was recorded for this request",
+				},
+			}
+		}
+		filled.Parts = rst.NewWorkParts(segment)
+		workResults = append(workResults, filled)
 	}
-	return client.CompleteWorkRequests(ctx, j.Get(), workResults, abort)
+
+	for requestID, recorded := range j.WorkResults {
+		if !hasSegment[requestID] {
+			workResults = append(workResults, recorded.WorkResult)
+		}
+	}
+	return workResults
 }
 
 func (j *Job) CompleteBuilder(ctx context.Context, client rst.Provider, abort bool, cancelReservation rst.CancelRequestFn) error {

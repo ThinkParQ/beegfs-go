@@ -9,6 +9,7 @@ import (
 	"path"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,7 +23,6 @@ import (
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/rst"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/ctl/entry"
-	"github.com/thinkparq/beegfs-go/rst/remote/internal/worker"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/workermgr"
 	"github.com/thinkparq/beegfs-go/watch/pkg/dispatch"
 	"github.com/thinkparq/protobuf/go/beeremote"
@@ -994,8 +994,9 @@ func (m *Manager) SubmitJobRequest(jr *beeremote.JobRequest, originNodeID string
 	message := status.GetMessage()
 	switch state {
 	case beeremote.Job_FAILED:
-		// No work request is still running, so it is safe to abort the job. A request that
-		// completed before its cancel is aborted too, because the job as a whole failed.
+		// No work request is still running, so it is safe to abort the job. A request that never ran
+		// counts as not started (see Job.workResultsForRST), so a partly written download is
+		// replaced with a stub.
 		if completeErr := m.completeJob(job, rstClient, true); completeErr != nil {
 			job.Status.SetMessage(appendMessage(message, "error requesting the RST abort this job (cancel the job to try again): "+completeErr.Error()))
 		} else {
@@ -1295,10 +1296,10 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 // When the abort fails, a forced cancel still moves the job to CANCELLED and leaves the file as it
 // is. Otherwise the job is FAILED, keeps the content lock, and the cancel can be repeated.
 //
-// A cancel can lose the race with the job's work. The nodes then answer COMPLETED before Remote has
-// processed their final results. A job that is not yet terminal is then finished from those
-// answers, the way UpdateWork would finish it. A forced cancel then also runs the abort and ends
-// CANCELLED, the same as a forced cancel of a job that already completed.
+// A cancel can lose the race with the job's work: a node answers COMPLETED before Remote has its
+// final result. If every request is then COMPLETED and the job's outcome is not yet decided (see
+// finishNotAttempted), the job is finished as UpdateWork would finish it. A forced cancel then also
+// aborts it and ends CANCELLED, as it would for a job that already completed.
 //
 // IMPORTANT: This should only be used when the state of a job's work requests need to be modified
 // on the assigned worker nodes. Results that worker nodes report on their own are handled by
@@ -1386,9 +1387,8 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 					return false, false, ""
 				}
 				status.SetMessage("canceling job: unable to confirm work request(s) are no longer running on worker nodes (cancelling anyway because this is a forced update)")
-			} else if !job.InTerminalState() && allWorkCompleted(job.WorkResults) {
-				// The cancel lost the race with the work. A job already COMPLETED, OFFLOADED or
-				// CANCELLED is never finished again, as in UpdateWork.
+			} else if finishNotAttempted(state) && allWorkCompleted(job) {
+				// The cancel lost the race with the work.
 				finished, safeToDelete, message := m.finishJobCompletedBeforeCancel(job)
 				if !forceUpdate {
 					return finished, safeToDelete, message
@@ -1437,14 +1437,27 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 	return false, false, fmt.Sprintf("unable to update job %s, new state %s is not supported", job.Id, newState)
 }
 
-// allWorkCompleted reports whether every work request of a job is COMPLETED. A job with no work
-// requests reports false, because nothing in it completed.
-func allWorkCompleted(workResults map[string]worker.WorkResult) bool {
-	if len(workResults) == 0 {
+// finishNotAttempted reports whether a job in state has no decided outcome yet, so a cancel may finish
+// it. That holds for SCHEDULED, RUNNING and ERROR, and for UNKNOWN after an unconfirmed cancel. Every
+// other state was already finished, aborted or failed, or has no work.
+func finishNotAttempted(state beeremote.Job_State) bool {
+	switch state {
+	case beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_ERROR, beeremote.Job_UNKNOWN:
+		return true
+	}
+	return false
+}
+
+// allWorkCompleted reports whether every request named by the job's segments has a COMPLETED result.
+// A missing result counts as not completed. A job without requests reports false.
+func allWorkCompleted(job *Job) bool {
+	if len(job.Segments) == 0 {
 		return false
 	}
-	for _, workResult := range workResults {
-		if workResult.Status().GetState() != flex.Work_COMPLETED {
+	for i := range job.Segments {
+		requestId := strconv.Itoa(i)
+		workResult, ok := job.WorkResults[requestId]
+		if !ok || workResult.Status().GetState() != flex.Work_COMPLETED {
 			return false
 		}
 	}

@@ -650,6 +650,14 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		{"a download that began", []*flex.Work{{Parts: []*flex.Work_Part{{Started: new(false)}, {Started: new(true), Completed: true}}}}},
 		// Parts predating the Started field. Whether bytes were written is unknowable.
 		{"a download of unknown progress", []*flex.Work{{Parts: []*flex.Work_Part{{Started: nil}}}}},
+		// The second request never ran, so the file is only partly written.
+		{"a split download whose other request never ran", []*flex.Work{{Parts: []*flex.Work_Part{{Started: new(true), Completed: true}}}, {}}},
+		// Remote fills in parts for a request no node accepted. This is the shape it sends after a
+		// submit that failed partway, see the job package's TestFailedSubmitAbortsWithPartsForEveryRequest.
+		{"a split download whose other request was never accepted", []*flex.Work{
+			{Status: &flex.Work_Status{State: flex.Work_COMPLETED}, Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}}},
+			{Status: &flex.Work_Status{State: flex.Work_CANCELLED}, Parts: NewWorkParts(&flex.WorkRequest_Segment{OffsetStart: 250, OffsetStop: 499, PartsStart: 2, PartsStop: 2})},
+		}},
 	} {
 		t.Run(tc.name+" but did not finish is replaced with a stub", func(t *testing.T) {
 			fs := newAbortFS()

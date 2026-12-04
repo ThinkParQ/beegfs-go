@@ -2,6 +2,7 @@ package workermgr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -591,12 +592,13 @@ func TestRecordWorkTransitionTerminalGuard(t *testing.T) {
 	}
 }
 
-// cancelAnswerNode stands in for a sync node answering a cancel. It answers with a fixed result,
-// and records whether the pool mutex was free while the call ran.
+// cancelAnswerNode stands in for a sync node answering a cancel. It answers with a fixed result and
+// error, and records whether the pool mutex was free while the call ran.
 type cancelAnswerNode struct {
 	worker.Worker
 	pool         *Pool
 	answer       *flex.Work
+	err          error
 	poolLockFree bool
 }
 
@@ -605,7 +607,7 @@ func (n *cancelAnswerNode) UpdateWork(request *flex.UpdateWorkRequest) (*flex.Wo
 		n.poolLockFree = true
 		n.pool.mu.Unlock()
 	}
-	return n.answer, nil
+	return n.answer, n.err
 }
 
 // TestUpdateWorkRequestOnNodeLeavesPoolUnlocked checks that the pool mutex is free while a node
@@ -727,4 +729,58 @@ func TestUpdateJobCancelKeepsProgressFromAnswer(t *testing.T) {
 	assert.Equal(t, flex.Work_CANCELLED, result.Status().GetState())
 	require.Len(t, result.WorkResult.GetParts(), 1)
 	assert.True(t, result.WorkResult.GetParts()[0].GetStarted(), "the abort must see that the download wrote to the file")
+}
+
+// TestUpdateJobCancelKeepsRecordedCompleted checks that an answer without state (NotFound, no answer,
+// an error, a missing pool) keeps a recorded COMPLETED and counts as stopped. For a request not
+// recorded COMPLETED, an empty answer still fails the cancel.
+func TestUpdateJobCancelKeepsRecordedCompleted(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		recorded      flex.Work_State
+		err           error
+		noPool        bool
+		wantState     flex.Work_State
+		wantConfirmed bool
+	}{
+		{name: "not found", recorded: flex.Work_COMPLETED, err: fmt.Errorf("node 0: %w", worker.ErrWorkRequestNotFound), wantState: flex.Work_COMPLETED, wantConfirmed: true},
+		{name: "no answer", recorded: flex.Work_COMPLETED, wantState: flex.Work_COMPLETED, wantConfirmed: true},
+		{name: "communication error", recorded: flex.Work_COMPLETED, err: errors.New("connection refused"), wantState: flex.Work_COMPLETED, wantConfirmed: true},
+		{name: "missing pool", recorded: flex.Work_COMPLETED, noPool: true, wantState: flex.Work_COMPLETED, wantConfirmed: true},
+		{name: "no answer for running work", recorded: flex.Work_RUNNING, wantState: flex.Work_UNSPECIFIED, wantConfirmed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _, cleanup := newWorkTestManager(t, []worker.Config{schedulingWorkerConfig()})
+			defer cleanup()
+
+			workResults, _, err := mgr.SubmitJob(JobSubmission{
+				JobID:        "job-1",
+				WorkRequests: []*flex.WorkRequest{mockWR("job-1", "req-0")},
+			})
+			require.NoError(t, err)
+			recorded := workResults["req-0"]
+			recorded.Status().SetState(tc.recorded)
+			recorded.WorkResult.Parts = []*flex.Work_Part{{PartNumber: 1, EntityTag: "etag-1", Started: new(true), Completed: true}}
+			if tc.noPool {
+				recorded.AssignedPool = worker.Type("removed")
+			}
+			workResults["req-0"] = recorded
+
+			pool := mgr.nodePools[worker.Mock]
+			pool.nodeMap["0"] = &cancelAnswerNode{Worker: pool.nodeMap["0"], pool: pool, err: tc.err}
+
+			results, confirmed := mgr.UpdateJob(JobUpdate{
+				JobID: "job-1", WorkResults: workResults,
+				NewState: flex.UpdateWorkRequest_CANCELLED, RSTID: 1,
+			})
+
+			assert.Equal(t, tc.wantConfirmed, confirmed)
+			result := results["req-0"]
+			assert.Equal(t, tc.wantState, result.Status().GetState(), result.Status().GetMessage())
+			if tc.wantState == flex.Work_COMPLETED {
+				require.Len(t, result.WorkResult.GetParts(), 1)
+				assert.Equal(t, "etag-1", result.WorkResult.GetParts()[0].GetEntityTag(), "the recorded parts must be kept")
+			}
+		})
+	}
 }

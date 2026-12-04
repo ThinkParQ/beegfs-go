@@ -542,3 +542,45 @@ func TestNewCleansPath(t *testing.T) {
 		assert.Equal(t, want, job.GetRequest().GetPath(), "given %q", given)
 	}
 }
+
+// TestWorkResultsForRST checks that Complete hands the RST a result with parts for every request,
+// and that the recorded results do not change.
+func TestWorkResultsForRST(t *testing.T) {
+	segments := []*flex.WorkRequest_Segment{
+		{OffsetStart: 0, OffsetStop: 9, PartsStart: 1, PartsStop: 1},
+		{OffsetStart: 10, OffsetStop: 19, PartsStart: 2, PartsStop: 2},
+		{OffsetStart: 20, OffsetStop: 29, PartsStart: 3, PartsStop: 3},
+	}
+	job := &Job{
+		Job: &beeremote.Job{Id: "job-1", Request: &beeremote.JobRequest{Path: "/file"}},
+		WorkResults: map[string]worker.WorkResult{
+			"0": {WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_COMPLETED},
+				Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}}}},
+			"1": {WorkResult: &flex.Work{RequestId: "1", Status: &flex.Work_Status{State: flex.Work_CANCELLED}}},
+		},
+	}
+	for _, s := range segments {
+		job.Segments = append(job.Segments, &Segment{segment: s})
+	}
+
+	results := job.workResultsForRST()
+
+	require.Len(t, results, 3)
+	byID := map[string]*flex.Work{}
+	for _, r := range results {
+		byID[r.GetRequestId()] = r
+	}
+	assert.Same(t, job.WorkResults["0"].WorkResult, byID["0"], "a result with parts is passed as it is")
+
+	require.Len(t, byID["1"].GetParts(), 1)
+	assert.Equal(t, int32(2), byID["1"].GetParts()[0].GetPartNumber())
+	assert.False(t, byID["1"].GetParts()[0].GetStarted())
+	assert.False(t, byID["1"].GetParts()[0].GetCompleted())
+	assert.Equal(t, flex.Work_CANCELLED, byID["1"].GetStatus().GetState(), "the recorded state is kept")
+	assert.Empty(t, job.WorkResults["1"].WorkResult.GetParts(), "the recorded result must not change")
+
+	require.Len(t, byID["2"].GetParts(), 1)
+	assert.Equal(t, int32(3), byID["2"].GetParts()[0].GetPartNumber())
+	assert.Equal(t, flex.Work_CREATED, byID["2"].GetStatus().GetState())
+	assert.Equal(t, "job-1", byID["2"].GetJobId())
+}
