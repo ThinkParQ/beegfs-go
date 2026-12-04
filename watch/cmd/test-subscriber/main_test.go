@@ -167,14 +167,12 @@ func TestMetaFirstSeenDuringASampleLogsNoEventsForThatSample(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	storeSeqID(sampled, 2, 1000)
 	deadline := time.Now().Add(testTimeout)
-	for len(loggedRates(logs, 1)) < 2 {
-		require.True(t, time.Now().Before(deadline), "meta 1 did not log two samples")
+	for len(loggedRates(logs, 2)) == 0 {
+		require.True(t, time.Now().Before(deadline), "meta 2 logged no rate in any sample after it was first seen")
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	for _, rate := range loggedRates(logs, 2) {
-		assert.Zero(t, rate, "meta 2 logged events it already had when it was first seen")
-	}
+	assert.Zero(t, loggedRates(logs, 2)[0], "meta 2 logged events it already had when it was first seen")
 }
 
 func TestInitialResponseIsSentWithoutWaitingForAnAckTick(t *testing.T) {

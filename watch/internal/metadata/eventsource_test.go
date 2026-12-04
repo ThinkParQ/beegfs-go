@@ -803,13 +803,17 @@ func TestShutdownClosesAConnectionWaitingOutTheCloseDelay(t *testing.T) {
 
 func TestFailingAcceptIsRetriedAtMostOncePerRetryDelay(t *testing.T) {
 	const retryDelay = 50 * time.Millisecond
-	const window = 500 * time.Millisecond
+	const attempts = 5
 	var accepts atomic.Int64
+	started := time.Now()
 	startManager(t, newFakeSubscriberManager().AddEventBuffer, withAcceptRetryDelay(retryDelay), withEveryAcceptFailing(&accepts))
 
-	time.Sleep(window)
+	waitFor(t, func() bool { return accepts.Load() >= attempts },
+		func() string {
+			return fmt.Sprintf("watch stopped calling Accept after %d failed attempts", accepts.Load())
+		})
 
-	assert.LessOrEqual(t, accepts.Load(), int64(window/retryDelay)+1)
+	assert.GreaterOrEqual(t, time.Since(started), (attempts-1)*retryDelay)
 }
 
 func TestShutdownIsNotDelayedByTheAcceptRetryDelay(t *testing.T) {
