@@ -34,7 +34,7 @@ const (
 	watchForAbsenceFor         = 200 * time.Millisecond
 	pauseUntilNextSampleStarts = 50 * time.Millisecond
 	duplicateRejectLog         = "rejecting connection from metadata node 1 because it is already connected to this watch " +
-		"(a restarted meta reconnects within a second; otherwise check that no two metadata services share node ID 1)"
+		"(a restarted meta reconnects within a few seconds; otherwise check that no two metadata services share node ID 1)"
 )
 
 func (m *HandshakeRequest) Deserialize(d *Deserializer) error {

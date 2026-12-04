@@ -255,7 +255,7 @@ func (m *Manager) attach(metaID uint32, log *zap.Logger) (source *eventSource, c
 	source, found := m.sources[metaID]
 	if found && source.attached {
 		if m.rejectLogDue(metaID) {
-			log.Warn(fmt.Sprintf("rejecting connection from metadata node %d because it is already connected to this watch (a restarted meta reconnects within a second; otherwise check that no two metadata services share node ID %d)", metaID, metaID))
+			log.Warn(fmt.Sprintf("rejecting connection from metadata node %d because it is already connected to this watch (a restarted meta reconnects within a few seconds; otherwise check that no two metadata services share node ID %d)", metaID, metaID))
 		} else {
 			log.Debug("rejecting another connection from an attached metadata node")
 		}
