@@ -37,8 +37,9 @@ import (
 
 const (
 	testDBBasePath = "/tmp"
-	// splitJobPath is the file the split job tests transfer. getReservationTestJob reads it too.
-	splitJobPath = "/test/bulkfile"
+	// testJobPath is the file newScriptedManager creates. newReservationRequest and
+	// getReservationTestJob use the same path.
+	testJobPath = "/test/bulkfile"
 )
 
 // counterKey identifies a job counter dimension (state label + RST ID).
@@ -2912,12 +2913,13 @@ func TestWorkCounterBalance(t *testing.T) {
 // about how its work requests fare, so the worker always reports the work as scheduled.
 func newReservationManager(t *testing.T) *Manager {
 	t.Helper()
-	return newReservationManagerAnsweringCancel(t, flex.Work_Status_builder{State: flex.Work_SCHEDULED, Message: "scheduled"}.Build())
+	return newScriptedManager(t, 1, nil, answerState(flex.Work_SCHEDULED, "scheduled"))
 }
 
-// newReservationManagerAnsweringCancel is newReservationManager with a worker that answers every
-// cancel with cancelAnswer.
-func newReservationManagerAnsweringCancel(t *testing.T, cancelAnswer *flex.Work_Status) *Manager {
+// newScriptedManager builds a job manager with one mock RST and nodeCount mock sync nodes. Each node
+// answers SubmitWork with submit, or with SCHEDULED when submit is nil, and UpdateWork with answer.
+// With two nodes, request "0" runs on node 0 and "1" on node 1.
+func newScriptedManager(t *testing.T, nodeCount int, submit worker.MockSubmitWorkFn, answer worker.MockUpdateWorkFn) *Manager {
 	t.Helper()
 	tmpPathDBPath, cleanupPathDBPath, err := tempPathForTesting(testDBBasePath)
 	require.NoError(t, err)
@@ -2927,21 +2929,27 @@ func newReservationManagerAnsweringCancel(t *testing.T, cancelAnswer *flex.Work_
 	require.NoError(t, err)
 
 	mountPoint := filesystem.NewMockFS()
-	mountPoint.CreateWriteClose("/test/bulkfile", make([]byte, 30), 0644, false)
+	mountPoint.CreateWriteClose(testJobPath, make([]byte, 30), 0644, false)
 
-	scheduled := flex.Work_Status_builder{State: flex.Work_SCHEDULED, Message: "scheduled"}.Build()
-	workerConfigs := []worker.Config{{
-		ID:                  "0",
-		Name:                "test-node-0",
-		Type:                worker.Mock,
-		MaxReconnectBackOff: 5,
-		MockConfig: worker.MockConfig{Expectations: []worker.MockExpectation{
-			{MethodName: "connect", ReturnArgs: []any{false, nil}},
-			{MethodName: "SubmitWork", Args: []any{mock.Anything}, ReturnArgs: []any{scheduled, nil}},
-			{MethodName: "UpdateWork", Args: []any{mock.Anything}, ReturnArgs: []any{cancelAnswer, nil}},
-			{MethodName: "disconnect", ReturnArgs: []any{nil}},
-		}},
-	}}
+	submitReturns := []any{flex.Work_Status_builder{State: flex.Work_SCHEDULED, Message: "scheduled"}.Build(), nil}
+	if submit != nil {
+		submitReturns = []any{submit}
+	}
+	workerConfigs := make([]worker.Config, 0, nodeCount)
+	for i := range nodeCount {
+		workerConfigs = append(workerConfigs, worker.Config{
+			ID:                  strconv.Itoa(i),
+			Name:                fmt.Sprintf("test-node-%d", i),
+			Type:                worker.Mock,
+			MaxReconnectBackOff: 5,
+			MockConfig: worker.MockConfig{Expectations: []worker.MockExpectation{
+				{MethodName: "connect", ReturnArgs: []any{false, nil}},
+				{MethodName: "SubmitWork", Args: []any{mock.Anything}, ReturnArgs: submitReturns},
+				{MethodName: "UpdateWork", Args: []any{mock.Anything}, ReturnArgs: []any{answer}},
+				{MethodName: "disconnect", ReturnArgs: []any{nil}},
+			}},
+		})
+	}
 
 	remoteStorageTargets := []*flex.RemoteStorageTarget{flex.RemoteStorageTarget_builder{Id: 1, Mock: new("test")}.Build()}
 	workerManager, err := workermgr.NewManager(context.Background(), log, workermgr.Config{}, workerConfigs, remoteStorageTargets, &flex.BeeRemoteNode{}, mountPoint, map[string]*flex.Feature{}, rst.DefaultStateRoot)
@@ -2951,6 +2959,17 @@ func newReservationManagerAnsweringCancel(t *testing.T, cancelAnswer *flex.Work_
 	jobManager := NewManager(log, Config{PathDBPath: tmpPathDBPath}, workerManager, withIgnoreReleaseUnusedFileLockFn())
 	require.NoError(t, jobManager.Start())
 	return jobManager
+}
+
+// answerState answers every UpdateWork call with state and message.
+func answerState(state flex.Work_State, message string) worker.MockUpdateWorkFn {
+	return func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+		return &flex.Work{
+			JobId:     request.GetJobId(),
+			RequestId: request.GetRequestId(),
+			Status:    &flex.Work_Status{State: state, Message: message},
+		}, nil
+	}
 }
 
 // newReservationRequest builds the request the builder sends for a path a bulk operation handles.
@@ -4151,7 +4170,7 @@ func TestCancelAnsweredCompleted(t *testing.T) {
 		{name: "work cancelled", answer: flex.Work_CANCELLED, wantOk: true, wantState: beeremote.Job_CANCELLED, wantAborts: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := newReservationManagerAnsweringCancel(t, &flex.Work_Status{State: tc.answer})
+			m := newScriptedManager(t, 1, nil, answerState(tc.answer, ""))
 			result, err := m.SubmitJobRequest(newReservationRequest(false, ""), "")
 			require.NoError(t, err)
 			jobId := result.GetJob().GetId()
@@ -4188,7 +4207,7 @@ func TestCancelAnsweredCompleted(t *testing.T) {
 // second finish could write a stub over a file that no lock protects any more. UpdateWork has the
 // same guard for a late result.
 func TestForcedCancelNeverFinishesATerminalJob(t *testing.T) {
-	m := newReservationManagerAnsweringCancel(t, &flex.Work_Status{State: flex.Work_COMPLETED})
+	m := newScriptedManager(t, 1, nil, answerState(flex.Work_COMPLETED, ""))
 	result, err := m.SubmitJobRequest(newReservationRequest(false, ""), "")
 	require.NoError(t, err)
 	jobId := result.GetJob().GetId()
@@ -4222,52 +4241,11 @@ func TestForcedCancelNeverFinishesATerminalJob(t *testing.T) {
 	assert.Equal(t, 2, recorder.aborts)
 }
 
-// newSplitJobManager returns a manager with nodeCount mock sync nodes, which accept work and answer
-// every cancel with answer. With two nodes, request "0" runs on node 0 and "1" on node 1.
-func newSplitJobManager(t *testing.T, nodeCount int, answer worker.MockUpdateWorkFn) *Manager {
-	t.Helper()
-	tmpPathDBPath, cleanupPathDBPath, err := tempPathForTesting(testDBBasePath)
-	require.NoError(t, err)
-	t.Cleanup(func() { cleanupPathDBPath(t) })
-
-	log, err := logger.New(logger.Config{Type: "stdout", Level: 3}, nil)
-	require.NoError(t, err)
-
-	mountPoint := filesystem.NewMockFS()
-	mountPoint.CreateWriteClose(splitJobPath, make([]byte, 30), 0644, false)
-
-	scheduled := flex.Work_Status_builder{State: flex.Work_SCHEDULED, Message: "scheduled"}.Build()
-	workerConfigs := make([]worker.Config, 0, nodeCount)
-	for i := range nodeCount {
-		workerConfigs = append(workerConfigs, worker.Config{
-			ID:                  strconv.Itoa(i),
-			Name:                fmt.Sprintf("test-node-%d", i),
-			Type:                worker.Mock,
-			MaxReconnectBackOff: 5,
-			MockConfig: worker.MockConfig{Expectations: []worker.MockExpectation{
-				{MethodName: "connect", ReturnArgs: []any{false, nil}},
-				{MethodName: "SubmitWork", Args: []any{mock.Anything}, ReturnArgs: []any{scheduled, nil}},
-				{MethodName: "UpdateWork", Args: []any{mock.Anything}, ReturnArgs: []any{answer}},
-				{MethodName: "disconnect", ReturnArgs: []any{nil}},
-			}},
-		})
-	}
-
-	remoteStorageTargets := []*flex.RemoteStorageTarget{flex.RemoteStorageTarget_builder{Id: 1, Mock: new("test")}.Build()}
-	workerManager, err := workermgr.NewManager(context.Background(), log, workermgr.Config{}, workerConfigs, remoteStorageTargets, &flex.BeeRemoteNode{}, mountPoint, map[string]*flex.Feature{}, rst.DefaultStateRoot)
-	require.NoError(t, err)
-	require.NoError(t, workerManager.Start())
-
-	jobManager := NewManager(log, Config{PathDBPath: tmpPathDBPath}, workerManager, withIgnoreReleaseUnusedFileLockFn())
-	require.NoError(t, jobManager.Start())
-	return jobManager
-}
-
 // submitSplitJob submits a job with two requests and returns its ID.
 func submitSplitJob(t *testing.T, m *Manager) string {
 	t.Helper()
 	result, err := m.SubmitJobRequest(beeremote.JobRequest_builder{
-		Path:                splitJobPath,
+		Path:                testJobPath,
 		Name:                "split job",
 		RemoteStorageTarget: 1,
 		Mock:                flex.MockJob_builder{NumTestSegments: 2}.Build(),
@@ -4280,7 +4258,7 @@ func submitSplitJob(t *testing.T, m *Manager) string {
 // completedWork is the result a node reports, or answers a cancel with, once requestID finished.
 func completedWork(jobId string, requestID string) *flex.Work {
 	return &flex.Work{
-		Path:      splitJobPath,
+		Path:      testJobPath,
 		JobId:     jobId,
 		RequestId: requestID,
 		Status:    &flex.Work_Status{State: flex.Work_COMPLETED, Message: "all parts of this work request are completed"},
@@ -4298,7 +4276,7 @@ func reportCompleted(t *testing.T, m *Manager, jobId string, requestID string) {
 func cancelJob(t *testing.T, m *Manager, jobId string, force bool) *beeremote.UpdateJobsResponse {
 	t.Helper()
 	response, err := m.UpdateJobs(beeremote.UpdateJobsRequest_builder{
-		Path:        splitJobPath,
+		Path:        testJobPath,
 		JobId:       new(jobId),
 		NewState:    beeremote.UpdateJobsRequest_CANCELLED,
 		ForceUpdate: force,
@@ -4346,7 +4324,7 @@ func TestCancelRacesLastSegment(t *testing.T) {
 		{name: "unreachable node forced", nodes: 2, answer0: answerUnreachable, force: true, wantState: beeremote.Job_CANCELLED, wantAbort: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := newSplitJobManager(t, tc.nodes, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+			m := newScriptedManager(t, tc.nodes, nil, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
 				if request.GetRequestId() == "0" {
 					return tc.answer0(request)
 				}
@@ -4373,7 +4351,7 @@ func TestCancelRacesLastSegment(t *testing.T) {
 // leaves the job UNKNOWN and untouched, and that a retry once the node answers finishes the job.
 func TestCancelRetryAfterUnreachableNode(t *testing.T) {
 	var reachable atomic.Bool
-	m := newSplitJobManager(t, 2, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+	m := newScriptedManager(t, 2, nil, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
 		if request.GetRequestId() == "0" {
 			return answerNotFound(request)
 		}
@@ -4406,7 +4384,7 @@ func TestCancelRetryAfterUnreachableNode(t *testing.T) {
 // TestForcedCancelNeverFinishesAFailedJob checks that a forced cancel aborts a job left FAILED by a
 // failed finish, although its recorded COMPLETED results survive the cancel.
 func TestForcedCancelNeverFinishesAFailedJob(t *testing.T) {
-	m := newSplitJobManager(t, 2, answerNotFound)
+	m := newScriptedManager(t, 2, nil, answerNotFound)
 	jobId := submitSplitJob(t, m)
 	recorder := recordAborts(m)
 	recorder.finishErr = errors.New("remote object changed")
@@ -4429,7 +4407,7 @@ func TestForcedCancelNeverFinishesAFailedJob(t *testing.T) {
 // results wait for the user's next cancel, which aborts the job.
 func TestLateReportAfterUnconfirmedCancel(t *testing.T) {
 	t.Run("both requests completed", func(t *testing.T) {
-		m := newSplitJobManager(t, 2, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+		m := newScriptedManager(t, 2, nil, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
 			if request.GetRequestId() == "0" {
 				return answerNotFound(request)
 			}
@@ -4451,7 +4429,7 @@ func TestLateReportAfterUnconfirmedCancel(t *testing.T) {
 
 	t.Run("one request cancelled", func(t *testing.T) {
 		var secondCancel atomic.Bool
-		m := newSplitJobManager(t, 2, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+		m := newScriptedManager(t, 2, nil, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
 			switch {
 			case request.GetRequestId() == "1" && !secondCancel.Load():
 				return answerUnreachable(request)
@@ -4492,16 +4470,8 @@ func TestLateReportAfterUnconfirmedCancel(t *testing.T) {
 // completed parts and treats a partly written download as finished. See the matching case in
 // common/rst's TestCompleteSyncWorkRequestsDownloadAbort for what the abort does with these results.
 func TestFailedSubmitAbortsWithPartsForEveryRequest(t *testing.T) {
-	tmpPathDBPath, cleanupPathDBPath, err := tempPathForTesting(testDBBasePath)
-	require.NoError(t, err)
-	t.Cleanup(func() { cleanupPathDBPath(t) })
-	log, err := logger.New(logger.Config{Type: "stdout", Level: 3}, nil)
-	require.NoError(t, err)
-	mountPoint := filesystem.NewMockFS()
-	mountPoint.CreateWriteClose(splitJobPath, make([]byte, 30), 0644, false)
-
 	// Like sync, the node lists every part when it accepts a request.
-	accept := worker.MockSubmitWorkFn(func(request *flex.WorkRequest) (*flex.Work, error) {
+	accept := func(request *flex.WorkRequest) (*flex.Work, error) {
 		if request.GetRequestId() == "1" {
 			return nil, errors.New("connection reset")
 		}
@@ -4512,32 +4482,12 @@ func TestFailedSubmitAbortsWithPartsForEveryRequest(t *testing.T) {
 			Status:    &flex.Work_Status{State: flex.Work_SCHEDULED},
 			Parts:     rst.NewWorkParts(request.GetSegment()),
 		}, nil
-	})
-	answerCompletedWithParts := worker.MockUpdateWorkFn(func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
-		return completedWork(request.GetJobId(), request.GetRequestId()), nil
-	})
-	workerConfigs := []worker.Config{{
-		ID:                  "0",
-		Name:                "test-node-0",
-		Type:                worker.Mock,
-		MaxReconnectBackOff: 5,
-		MockConfig: worker.MockConfig{Expectations: []worker.MockExpectation{
-			{MethodName: "connect", ReturnArgs: []any{false, nil}},
-			{MethodName: "SubmitWork", Args: []any{mock.Anything}, ReturnArgs: []any{accept}},
-			{MethodName: "UpdateWork", Args: []any{mock.Anything}, ReturnArgs: []any{answerCompletedWithParts}},
-			{MethodName: "disconnect", ReturnArgs: []any{nil}},
-		}},
-	}}
-	remoteStorageTargets := []*flex.RemoteStorageTarget{flex.RemoteStorageTarget_builder{Id: 1, Mock: new("test")}.Build()}
-	workerManager, err := workermgr.NewManager(context.Background(), log, workermgr.Config{}, workerConfigs, remoteStorageTargets, &flex.BeeRemoteNode{}, mountPoint, map[string]*flex.Feature{}, rst.DefaultStateRoot)
-	require.NoError(t, err)
-	require.NoError(t, workerManager.Start())
-	m := NewManager(log, Config{PathDBPath: tmpPathDBPath}, workerManager, withIgnoreReleaseUnusedFileLockFn())
-	require.NoError(t, m.Start())
+	}
+	m := newScriptedManager(t, 1, accept, answerCompleted)
 	recorder := recordAborts(m)
 
 	result, err := m.SubmitJobRequest(beeremote.JobRequest_builder{
-		Path:                splitJobPath,
+		Path:                testJobPath,
 		Name:                "split job",
 		RemoteStorageTarget: 1,
 		Mock:                flex.MockJob_builder{NumTestSegments: 2}.Build(),
