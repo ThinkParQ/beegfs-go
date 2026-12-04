@@ -357,7 +357,11 @@ func (db *MockDB) Sample() {
 			duration := time.Since(startTime).Seconds()
 
 			for metaID, seqIDs := range end {
-				eventsReceived := seqIDs.lastSeqID - start[metaID].lastSeqID
+				startSeqIDs, seenAtStart := start[metaID]
+				if !seenAtStart {
+					continue
+				}
+				eventsReceived := seqIDs.lastSeqID - startSeqIDs.lastSeqID
 				db.log.Info("events per second", zap.Uint32("metaID", metaID), zap.Any("EPS", float64(eventsReceived)/duration))
 			}
 		}

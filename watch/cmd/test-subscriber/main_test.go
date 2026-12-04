@@ -15,6 +15,7 @@ import (
 	"github.com/thinkparq/beegfs-go/common/beegfs/beegrpc"
 	bw "github.com/thinkparq/protobuf/go/beewatch"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 )
 
@@ -138,6 +139,41 @@ func (s *watchStream) assertNoAckFor(t *testing.T, period time.Duration) {
 	case ack := <-s.acks:
 		assert.Failf(t, "unexpected ack", "meta %d's stream was acked with %d before it sent an event", s.metaID, ack)
 	case <-time.After(period):
+	}
+}
+
+func storeSeqID(db *MockDB, metaID uint32, seqID uint64) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.seqIDs[metaID] = metaSeqIDs{lastSeqID: seqID}
+}
+
+func loggedRates(logs *observer.ObservedLogs, metaID uint32) []float64 {
+	var rates []float64
+	for _, entry := range logs.FilterMessage("events per second").FilterField(zap.Uint32("metaID", metaID)).All() {
+		rates = append(rates, entry.ContextMap()["EPS"].(float64))
+	}
+	return rates
+}
+
+func TestMetaFirstSeenDuringASampleLogsNoEventsForThatSample(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	sampled := &MockDB{ctx: ctx, log: zap.New(core), seqIDs: make(map[uint32]metaSeqIDs)}
+	storeSeqID(sampled, 1, 5)
+	go sampled.Sample()
+
+	time.Sleep(200 * time.Millisecond)
+	storeSeqID(sampled, 2, 1000)
+	deadline := time.Now().Add(testTimeout)
+	for len(loggedRates(logs, 1)) < 2 {
+		require.True(t, time.Now().Before(deadline), "meta 1 did not log two samples")
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	for _, rate := range loggedRates(logs, 2) {
+		assert.Zero(t, rate, "meta 2 logged events it already had when it was first seen")
 	}
 }
 
