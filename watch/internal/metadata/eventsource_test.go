@@ -29,6 +29,7 @@ const (
 	testTimeout                = 5 * time.Second
 	testSubscriberID           = 1
 	metaProtocolMajor          = uint16(2)
+	metaProtocolMinor          = uint16(0)
 	mirroredEventFlag          = uint32(1)
 	shortReplyTimeout          = 200 * time.Millisecond
 	watchForAbsenceFor         = 200 * time.Millisecond
@@ -120,11 +121,31 @@ func (f *fakeMeta) awaitClose() error {
 	return err
 }
 
-func (f *fakeMeta) answerHandshake(metaID uint32, mirrorID uint16) error {
-	if err := f.recv(&HandshakeRequest{}); err != nil {
+func (f *fakeMeta) handshake(metaID uint32, mirrorID uint16) error {
+	if err := f.send(&HandshakeResponse{Major: metaProtocolMajor, Minor: metaProtocolMinor, MetaID: metaID, MetaMirrorID: mirrorID}); err != nil {
 		return err
 	}
-	return f.send(&HandshakeResponse{Major: metaProtocolMajor, MetaID: metaID, MetaMirrorID: mirrorID})
+	return f.receiveSupportedHandshakeRequest()
+}
+
+func (f *fakeMeta) receiveSupportedHandshakeRequest() error {
+	request := &HandshakeRequest{}
+	if err := f.recv(request); err != nil {
+		return err
+	}
+	if *request != (HandshakeRequest{Major: metaProtocolMajor, Minor: metaProtocolMinor}) {
+		return fmt.Errorf("watch requested event protocol %d.%d but meta supports only %d.%d",
+			request.Major, request.Minor, metaProtocolMajor, metaProtocolMinor)
+	}
+	return nil
+}
+
+func (f *fakeMeta) readUntilClosed() error {
+	for {
+		if err := f.awaitClose(); err != nil {
+			return err
+		}
+	}
 }
 
 func (f *fakeMeta) answerRangeRequest(held heldEvents) (requestedStart uint64, err error) {
@@ -189,7 +210,7 @@ func attachMetaInMirrorGroup(t *testing.T, socketPath string, metaID uint32, mir
 	var err error
 	waitFor(t, func() bool {
 		meta = dialMeta(t, socketPath)
-		if err = meta.answerHandshake(metaID, mirrorID); err == nil {
+		if err = meta.handshake(metaID, mirrorID); err == nil {
 			if requestedStart, err = meta.answerRangeRequest(held); err == nil {
 				return true
 			}
@@ -203,7 +224,7 @@ func attachMetaInMirrorGroup(t *testing.T, socketPath string, metaID uint32, mir
 func connectRejectedDuplicate(t *testing.T, socketPath string, metaID uint32) {
 	t.Helper()
 	duplicate := dialMeta(t, socketPath)
-	require.NoError(t, duplicate.answerHandshake(metaID, 0))
+	require.NoError(t, duplicate.handshake(metaID, 0))
 	require.ErrorIs(t, duplicate.awaitClose(), io.EOF, "watch must close the duplicate connection of meta %d", metaID)
 }
 
@@ -212,18 +233,17 @@ func handshakeAtOnce(t *testing.T, socketPath string, metaID uint32, connections
 	metas := make([]*fakeMeta, connections)
 	for i := range metas {
 		metas[i] = dialMeta(t, socketPath)
-		require.NoError(t, metas[i].recv(&HandshakeRequest{}))
 	}
 	release := make(chan struct{})
-	var answered sync.WaitGroup
+	var handshaken sync.WaitGroup
 	for _, meta := range metas {
-		answered.Go(func() {
+		handshaken.Go(func() {
 			<-release
-			assert.NoError(t, meta.send(&HandshakeResponse{Major: metaProtocolMajor, MetaID: metaID}))
+			assert.NoError(t, meta.handshake(metaID, 0))
 		})
 	}
 	close(release)
-	answered.Wait()
+	handshaken.Wait()
 	return metas
 }
 
@@ -242,6 +262,7 @@ type fakeSubscriberManager struct {
 	mu         sync.Mutex
 	buffers    map[uint32]*types.MultiCursorRingBuffer
 	timesAdded map[uint32]int
+	addCalls   int
 }
 
 func newFakeSubscriberManager() *fakeSubscriberManager {
@@ -252,10 +273,14 @@ func newFakeSubscriberManager() *fakeSubscriberManager {
 }
 
 func (s *fakeSubscriberManager) AddEventBuffer(buf *types.MultiCursorRingBuffer) {
-	buf.AddCursor(testSubscriberID)
 	metaID := uint32(buf.GetRingID())
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.addCalls++
+	if metaID == 0 {
+		return
+	}
+	buf.AddCursor(testSubscriberID)
 	s.buffers[metaID] = buf
 	s.timesAdded[metaID]++
 }
@@ -264,6 +289,12 @@ func (s *fakeSubscriberManager) addedCount(metaID uint32) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.timesAdded[metaID]
+}
+
+func (s *fakeSubscriberManager) addCallCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addCalls
 }
 
 func (s *fakeSubscriberManager) bufferOf(t *testing.T, metaID uint32) *types.MultiCursorRingBuffer {
@@ -410,6 +441,15 @@ func (m *runningManager) stopReturnsWithin(timeout time.Duration) bool {
 	}
 }
 
+func (m *runningManager) connectPeerThatSendsNothing(t *testing.T) *fakeMeta {
+	t.Helper()
+	acceptedBefore := m.logCount("accepted metadata connection")
+	peer := dialMeta(t, m.socketPath)
+	waitFor(t, func() bool { return m.logCount("accepted metadata connection") > acceptedBefore },
+		func() string { return "watch did not accept the peer's connection" })
+	return peer
+}
+
 func (m *runningManager) logCount(message string, fields ...zapcore.Field) int {
 	matching := m.logs.FilterMessage(message)
 	for _, field := range fields {
@@ -500,11 +540,10 @@ func TestEachMetaStampsItsOwnMirrorID(t *testing.T) {
 	assert.Equal(t, []eventSummary{{seqID: 0, metaID: 20, mirrorID: metaMirrorID(7), path: "/twenty"}}, subscribers.readEvents(t, 20, 1))
 }
 
-func TestConnectionThatNeverAnswersTheHandshakeDoesNotBlockOtherMetas(t *testing.T) {
+func TestPeerThatSendsNothingDoesNotBlockOtherMetas(t *testing.T) {
 	subscribers := newFakeSubscriberManager()
 	m := startManager(t, subscribers.AddEventBuffer)
-	silent := dialMeta(t, m.socketPath)
-	require.NoError(t, silent.recv(&HandshakeRequest{}))
+	m.connectPeerThatSendsNothing(t)
 
 	meta20, _ := attachMeta(t, m.socketPath, 20, heldEvents{oldest: 0, next: 1})
 	meta20.sendEvent(t, 0, "/twenty")
@@ -586,7 +625,7 @@ func TestSecondConnectionOfAnAttachedMetaIsClosed(t *testing.T) {
 	attachMeta(t, m.socketPath, 1, heldEvents{oldest: 0, next: 1})
 
 	duplicate := dialMeta(t, m.socketPath)
-	require.NoError(t, duplicate.answerHandshake(1, 0))
+	require.NoError(t, duplicate.handshake(1, 0))
 
 	assert.ErrorIs(t, duplicate.awaitClose(), io.EOF)
 }
@@ -676,7 +715,7 @@ func TestNewBufferReachesSubscribersBeforeTheStreamStarts(t *testing.T) {
 	streamStartRequested := make(chan error, 1)
 	meta := dialMeta(t, m.socketPath)
 	go func() {
-		if err := meta.answerHandshake(1, 0); err != nil {
+		if err := meta.handshake(1, 0); err != nil {
 			streamStartRequested <- err
 			return
 		}
@@ -731,13 +770,12 @@ func TestAllEventsAcknowledgedOnlyOnceEveryMetaIsAcknowledged(t *testing.T) {
 func TestShutdownClosesEveryConnection(t *testing.T) {
 	m := startManager(t, newFakeSubscriberManager().AddEventBuffer)
 	attached, _ := attachMeta(t, m.socketPath, 1, heldEvents{oldest: 0, next: 1})
-	inHandshake := dialMeta(t, m.socketPath)
-	require.NoError(t, inHandshake.recv(&HandshakeRequest{}))
+	inHandshake := m.connectPeerThatSendsNothing(t)
 
 	require.True(t, m.stopReturnsWithin(testTimeout), "Serve did not return after its context was cancelled")
 
 	assert.ErrorIs(t, attached.awaitClose(), io.EOF, "the attached connection")
-	assert.ErrorIs(t, inHandshake.awaitClose(), io.EOF, "the connection in its handshake")
+	assert.ErrorIs(t, inHandshake.readUntilClosed(), io.EOF, "the connection in its handshake")
 }
 
 func TestShutdownRefusesNewConnections(t *testing.T) {
@@ -767,10 +805,10 @@ func TestHandshakeWithMetaIDZeroIsClosedWithoutABuffer(t *testing.T) {
 	m := startManager(t, subscribers.AddEventBuffer)
 	meta := dialMeta(t, m.socketPath)
 
-	require.NoError(t, meta.answerHandshake(0, 0))
+	require.NoError(t, meta.handshake(0, 0))
 
-	assert.ErrorIs(t, meta.awaitClose(), io.EOF)
-	assert.Equal(t, 0, subscribers.addedCount(0))
+	assert.ErrorIs(t, meta.awaitClose(), io.EOF, "watch must close the connection without requesting the event range")
+	assert.Equal(t, 0, subscribers.addCallCount(), "watch handed the subscribers a buffer")
 }
 
 func TestFailingMetaReconnectsAtMostOncePerCloseDelay(t *testing.T) {
@@ -781,7 +819,7 @@ func TestFailingMetaReconnectsAtMostOncePerCloseDelay(t *testing.T) {
 	connections := 0
 	for end := time.Now().Add(window); time.Now().Before(end); connections++ {
 		meta := dialMeta(t, m.socketPath)
-		require.NoError(t, meta.answerHandshake(0, 0))
+		require.NoError(t, meta.handshake(0, 0))
 		require.ErrorIs(t, meta.awaitClose(), io.EOF)
 		meta.conn.Close()
 	}
@@ -792,7 +830,7 @@ func TestFailingMetaReconnectsAtMostOncePerCloseDelay(t *testing.T) {
 func TestShutdownClosesAConnectionWaitingOutTheCloseDelay(t *testing.T) {
 	m := startManager(t, newFakeSubscriberManager().AddEventBuffer, withConnCloseDelay(2*testTimeout))
 	meta := dialMeta(t, m.socketPath)
-	require.NoError(t, meta.answerHandshake(0, 0))
+	require.NoError(t, meta.handshake(0, 0))
 	waitFor(t, func() bool { return m.logs.FilterMessageSnippet("sent node ID 0").Len() == 1 },
 		func() string { return "watch did not reject meta ID 0" })
 
@@ -825,18 +863,17 @@ func TestShutdownIsNotDelayedByTheAcceptRetryDelay(t *testing.T) {
 	assert.True(t, m.stopReturnsWithin(testTimeout), "Serve waited out the accept retry delay after its context was cancelled")
 }
 
-func TestConnectionThatNeverAnswersTheHandshakeIsClosedAfterTheReplyTimeout(t *testing.T) {
+func TestPeerThatSendsNothingIsClosedAfterTheReplyTimeout(t *testing.T) {
 	m := startManager(t, newFakeSubscriberManager().AddEventBuffer, withReplyTimeout(shortReplyTimeout))
-	silent := dialMeta(t, m.socketPath)
-	require.NoError(t, silent.recv(&HandshakeRequest{}))
+	silent := m.connectPeerThatSendsNothing(t)
 
-	assert.ErrorIs(t, silent.awaitClose(), io.EOF)
+	assert.ErrorIs(t, silent.readUntilClosed(), io.EOF)
 }
 
 func TestConnectionThatNeverAnswersTheRangeRequestFreesItsMeta(t *testing.T) {
 	m := startManager(t, newFakeSubscriberManager().AddEventBuffer, withReplyTimeout(shortReplyTimeout))
 	silent := dialMeta(t, m.socketPath)
-	require.NoError(t, silent.answerHandshake(1, 0))
+	require.NoError(t, silent.handshake(1, 0))
 	require.NoError(t, silent.recv(&RequestMessageRange{}))
 	require.ErrorIs(t, silent.awaitClose(), io.EOF)
 

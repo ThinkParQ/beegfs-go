@@ -109,6 +109,13 @@ func TestAllEventsAcknowledged(t *testing.T) {
 	}
 }
 
+func TestAllEventsAcknowledgedWithoutSubscribers(t *testing.T) {
+	rb := NewMultiCursorRingBuffer(10, 100)
+	rb.Push(&pb.Event{SeqId: 1})
+
+	assert.True(t, rb.AllEventsAcknowledged())
+}
+
 func TestAllEventsAcknowledgedCountsEventPushedAfterIdleAck(t *testing.T) {
 	rb := NewMultiCursorRingBuffer(10, 100)
 	rb.AddCursor(1)
