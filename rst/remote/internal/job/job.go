@@ -329,52 +329,48 @@ func (j *Job) GenerateSubmission(ctx context.Context, lastSyncedJob *Job, rstCli
 // largely just a wrapper around the rst.Client CompleteRequests method to handle converting between
 // data types used by the Job and the RST packages.
 //
-// The RST gets a full result for every request, see workResultsForRST.
+// The RST gets a full result for every request, see workResultsForRST. When the recorded results do
+// not match the job's requests, Complete returns an error without calling the RST.
 func (j *Job) Complete(ctx context.Context, client rst.Provider, abort bool) error {
-	return client.CompleteWorkRequests(ctx, j.Get(), j.workResultsForRST(), abort)
+	workResults, err := j.workResultsForRST()
+	if err != nil {
+		return err
+	}
+	return client.CompleteWorkRequests(ctx, j.Get(), workResults, abort)
 }
 
 // workResultsForRST returns one result per request of the job, each with its parts. A request's ID
-// is the index of its segment. A node lists every part in its first answer, so a result without
-// parts never ran. Such a result is returned as a copy, and a missing one as a CREATED result, with
-// parts from rst.NewWorkParts. Other results are returned as they are. The recorded results never
-// change.
-func (j *Job) workResultsForRST() []*flex.Work {
-	workResults := make([]*flex.Work, 0, max(len(j.Segments), len(j.WorkResults)))
-	hasSegment := make(map[string]bool, len(j.Segments))
-	for i, segment := range j.GetSegments() {
+// is the index of its segment. SubmitJob records exactly one result per request, so a missing or
+// extra result is an error. A node lists every part in its first answer, so a result without parts
+// never ran. It is returned as a copy with parts from rst.NewWorkParts. A result with a different
+// number of parts than its segment is an error. The recorded results never change.
+func (j *Job) workResultsForRST() ([]*flex.Work, error) {
+	segments := j.GetSegments()
+	if len(j.WorkResults) != len(segments) {
+		return nil, fmt.Errorf("job %s has %d work results for %d work requests (this is a bug)", j.GetId(), len(j.WorkResults), len(segments))
+	}
+	workResults := make([]*flex.Work, 0, len(segments))
+	for i, segment := range segments {
 		requestID := strconv.Itoa(i)
-		hasSegment[requestID] = true
 		recorded := j.WorkResults[requestID].WorkResult
+		if recorded == nil {
+			return nil, fmt.Errorf("job %s has no work result for request %s (this is a bug)", j.GetId(), requestID)
+		}
+
+		originalParts := rst.NewWorkParts(segment)
 		if len(recorded.GetParts()) > 0 {
+			if len(recorded.GetParts()) != len(originalParts) {
+				return nil, fmt.Errorf("job %s work request is missing some of its expected parts (this is a bug)", j.GetId())
+			}
 			workResults = append(workResults, recorded)
 			continue
 		}
 
-		var filled *flex.Work
-		if recorded != nil {
-			filled = proto.Clone(recorded).(*flex.Work)
-		} else {
-			filled = &flex.Work{
-				Path:      j.GetRequest().GetPath(),
-				JobId:     j.GetId(),
-				RequestId: requestID,
-				Status: &flex.Work_Status{
-					State:   flex.Work_CREATED,
-					Message: "no work result was recorded for this request",
-				},
-			}
-		}
-		filled.Parts = rst.NewWorkParts(segment)
+		filled := proto.Clone(recorded).(*flex.Work)
+		filled.Parts = originalParts
 		workResults = append(workResults, filled)
 	}
-
-	for requestID, recorded := range j.WorkResults {
-		if !hasSegment[requestID] {
-			workResults = append(workResults, recorded.WorkResult)
-		}
-	}
-	return workResults
+	return workResults, nil
 }
 
 func (j *Job) CompleteBuilder(ctx context.Context, client rst.Provider, abort bool, cancelReservation rst.CancelRequestFn) error {

@@ -544,43 +544,52 @@ func TestNewCleansPath(t *testing.T) {
 }
 
 // TestWorkResultsForRST checks that Complete hands the RST a result with parts for every request,
-// and that the recorded results do not change.
+// that the recorded results do not change, and that results that do not match the requests are an
+// error.
 func TestWorkResultsForRST(t *testing.T) {
-	segments := []*flex.WorkRequest_Segment{
-		{OffsetStart: 0, OffsetStop: 9, PartsStart: 1, PartsStop: 1},
-		{OffsetStart: 10, OffsetStop: 19, PartsStart: 2, PartsStop: 2},
-		{OffsetStart: 20, OffsetStop: 29, PartsStart: 3, PartsStop: 3},
+	newJob := func(results map[string]worker.WorkResult) *Job {
+		job := &Job{Job: &beeremote.Job{Id: "job-1"}, WorkResults: results}
+		for i := range 2 {
+			job.Segments = append(job.Segments, &Segment{segment: &flex.WorkRequest_Segment{
+				OffsetStart: int64(i * 10), OffsetStop: int64(i*10 + 9), PartsStart: int32(i + 1), PartsStop: int32(i + 1),
+			}})
+		}
+		return job
 	}
-	job := &Job{
-		Job: &beeremote.Job{Id: "job-1", Request: &beeremote.JobRequest{Path: "/file"}},
-		WorkResults: map[string]worker.WorkResult{
-			"0": {WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_COMPLETED},
-				Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}}}},
-			"1": {WorkResult: &flex.Work{RequestId: "1", Status: &flex.Work_Status{State: flex.Work_CANCELLED}}},
-		},
-	}
-	for _, s := range segments {
-		job.Segments = append(job.Segments, &Segment{segment: s})
-	}
+	completed := worker.WorkResult{WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_COMPLETED},
+		Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}}}}
+	neverSent := worker.WorkResult{WorkResult: &flex.Work{RequestId: "1", Status: &flex.Work_Status{State: flex.Work_CANCELLED}}}
 
-	results := job.workResultsForRST()
+	t.Run("every request gets its parts", func(t *testing.T) {
+		job := newJob(map[string]worker.WorkResult{"0": completed, "1": neverSent})
 
-	require.Len(t, results, 3)
-	byID := map[string]*flex.Work{}
-	for _, r := range results {
-		byID[r.GetRequestId()] = r
-	}
-	assert.Same(t, job.WorkResults["0"].WorkResult, byID["0"], "a result with parts is passed as it is")
+		results, err := job.workResultsForRST()
 
-	require.Len(t, byID["1"].GetParts(), 1)
-	assert.Equal(t, int32(2), byID["1"].GetParts()[0].GetPartNumber())
-	assert.False(t, byID["1"].GetParts()[0].GetStarted())
-	assert.False(t, byID["1"].GetParts()[0].GetCompleted())
-	assert.Equal(t, flex.Work_CANCELLED, byID["1"].GetStatus().GetState(), "the recorded state is kept")
-	assert.Empty(t, job.WorkResults["1"].WorkResult.GetParts(), "the recorded result must not change")
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		assert.Same(t, completed.WorkResult, results[0], "a result with parts is passed as it is")
+		require.Len(t, results[1].GetParts(), 1)
+		assert.Equal(t, int32(2), results[1].GetParts()[0].GetPartNumber())
+		assert.False(t, results[1].GetParts()[0].GetStarted())
+		assert.False(t, results[1].GetParts()[0].GetCompleted())
+		assert.Equal(t, flex.Work_CANCELLED, results[1].GetStatus().GetState(), "the recorded state is kept")
+		assert.Empty(t, neverSent.WorkResult.GetParts(), "the recorded result must not change")
+	})
 
-	require.Len(t, byID["2"].GetParts(), 1)
-	assert.Equal(t, int32(3), byID["2"].GetParts()[0].GetPartNumber())
-	assert.Equal(t, flex.Work_CREATED, byID["2"].GetStatus().GetState())
-	assert.Equal(t, "job-1", byID["2"].GetJobId())
+	t.Run("a missing result is an error", func(t *testing.T) {
+		_, err := newJob(map[string]worker.WorkResult{"0": completed}).workResultsForRST()
+		assert.ErrorContains(t, err, "1 work results for 2 work requests")
+	})
+
+	t.Run("a result for an unknown request is an error", func(t *testing.T) {
+		_, err := newJob(map[string]worker.WorkResult{"0": completed, "7": neverSent}).workResultsForRST()
+		assert.ErrorContains(t, err, "no work result for request 1")
+	})
+
+	t.Run("a result whose part count differs from its segment is an error", func(t *testing.T) {
+		extraPart := worker.WorkResult{WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_COMPLETED},
+			Parts: []*flex.Work_Part{{PartNumber: 1, Completed: true}, {PartNumber: 2, Completed: true}}}}
+		_, err := newJob(map[string]worker.WorkResult{"0": extraPart, "1": neverSent}).workResultsForRST()
+		assert.ErrorContains(t, err, "expected parts")
+	})
 }
