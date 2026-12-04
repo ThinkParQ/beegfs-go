@@ -1189,10 +1189,14 @@ func (r *S3Client) abortDownload(ctx context.Context, job *beeremote.Job, workRe
 	return
 }
 
-// isWorkCompleted reports whether workResults hold at least one part and every part completed.
+// isWorkCompleted reports whether workResults hold at least one part and every part completed. A
+// result without parts never ran, so it counts as not completed.
 func isWorkCompleted(workResults []*flex.Work) bool {
 	parts := 0
 	for _, result := range workResults {
+		if len(result.GetParts()) == 0 {
+			return false
+		}
 		for _, part := range result.GetParts() {
 			if !part.GetCompleted() {
 				return false

@@ -65,6 +65,7 @@ Because jobs can exist for paths that no longer exist in BeeGFS, recursive updat
 	This attempts to be as thorough as possible and will ignore errors it encounters along the way to complete the following:
 	(a) Always attempts to verify worker nodes are no longer running work requests even if they were already cancelled.
 	(b) Aborts outstanding external transfers (such as multipart uploads), even if some work requests could not be definitely cancelled.
+	    A job whose work requests all completed before the cancel reached them is finished first, so its transfers are kept.
 	(c) Updates the job state to cancelled so it can be cleaned up (deleted).
 	WARNING: If a worker node cannot be reached, its work requests are cancelled without confirmation. If that node later rejoins
 	with its work journal intact, it resumes those work requests, which can overwrite newer data for the same path. Only force cancel
