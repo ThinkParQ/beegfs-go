@@ -14,7 +14,7 @@ import (
 
 func testKeyPair(t *testing.T) *beecrypt.KeyPair {
 	t.Helper()
-	pem, err := beecrypt.GenerateKeyPair(beecrypt.KeyTypeP256)
+	pem, err := beecrypt.GenerateKeyPair(beecrypt.KeyTypeP384)
 	require.NoError(t, err)
 	kp, err := beecrypt.LoadKeyPair(pem)
 	require.NoError(t, err)

@@ -138,7 +138,7 @@ func GenerateKeyFile(path string) (string, beecrypt.KeyPairID, error) {
 		return "", beecrypt.KeyPairID{}, fmt.Errorf("creating directory for key file %q: %w", path, err)
 	}
 
-	pem, err := beecrypt.GenerateKeyPair(beecrypt.KeyTypeP256)
+	pem, err := beecrypt.GenerateKeyPair(beecrypt.KeyTypeP384)
 	if err != nil {
 		return "", beecrypt.KeyPairID{}, fmt.Errorf("generating key pair: %w", err)
 	}
