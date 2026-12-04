@@ -542,6 +542,10 @@ func (w *worker) processBuilder(shutdownCtx context.Context, work workAssignment
 //     lock on the request's path, and it needs that same lock to accept this result. Remote's
 //     cancel also waits for this worker to release the journal entry. Letting the attempt run
 //     would only stall both sides until UpdateWorkRequestTimeout.
+//
+// A request already sent still runs on remote once the path lock is free, because remote ignores
+// the call's context. Remote ignores it if the cancel ended the job, or uses it to settle a job the
+// cancel left UNKNOWN.
 func (w *worker) sendWorkResult(shutdownCtx context.Context, work workAssignment, workResult *flex.Work) sendOutcome {
 	log := w.log.With(zap.Any("jobID", work.jobID), zap.Any("requestID", work.workRequestID), zap.Any("submissionID", work.submissionID))
 
