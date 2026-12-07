@@ -99,7 +99,7 @@ func recvResponse(conn *net.UDPConn, buf []byte) <-chan error {
 
 type ConnCrypto struct {
 	KeyPair *beecrypt.KeyPair
-	Mode    beecrypt.Mode
+	Mode    beecrypt.TransportMode
 }
 
 type ConnAuth struct {

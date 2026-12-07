@@ -33,18 +33,18 @@ func ConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
 }
 
 func loadConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
-	var mode beecrypt.Mode
+	var mode beecrypt.TransportMode
 	switch protocol := strings.ToLower(viper.GetString(ProtocolKey)); protocol {
 	case "", ProtocolLegacy:
 		return nil, beecrypt.KeyPairID{}, nil
 	case "plain":
-		mode = beecrypt.ModePlain
+		mode = beecrypt.TransportModePlain
 	case "authenticated":
-		mode = beecrypt.ModeAuthenticated
+		mode = beecrypt.TransportModeAuthenticated
 	case "encrypted":
-		mode = beecrypt.ModeEncrypted
+		mode = beecrypt.TransportModeEncrypted
 	case "encrypted-fips":
-		mode = beecrypt.ModeEncryptedFIPS
+		mode = beecrypt.TransportModeEncryptedFIPS
 	default:
 		return nil, beecrypt.KeyPairID{}, fmt.Errorf("invalid --%s %q (valid: legacy, plain, authenticated, encrypted, encrypted-fips)", ProtocolKey, protocol)
 	}

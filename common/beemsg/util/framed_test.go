@@ -22,14 +22,14 @@ func testKeyPair(t *testing.T) *beecrypt.KeyPair {
 }
 
 func TestConnectTCPFramed(t *testing.T) {
-	modes := []beecrypt.Mode{beecrypt.ModePlain, beecrypt.ModeAuthenticated, beecrypt.ModeEncrypted,
-		beecrypt.ModeEncryptedFIPS}
+	modes := []beecrypt.TransportMode{beecrypt.TransportModePlain, beecrypt.TransportModeAuthenticated, beecrypt.TransportModeEncrypted,
+		beecrypt.TransportModeEncryptedFIPS}
 	for _, mode := range modes {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) { testConnectTCPFramed(t, mode) })
 	}
 }
 
-func testConnectTCPFramed(t *testing.T, mode beecrypt.Mode) {
+func testConnectTCPFramed(t *testing.T, mode beecrypt.TransportMode) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

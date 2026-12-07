@@ -27,7 +27,7 @@ type connOpts struct {
 	AuthSecret []byte
 	NodeID     *beegfs.LegacyId
 	KeyPair    *beecrypt.KeyPair
-	Mode       beecrypt.Mode
+	Mode       beecrypt.TransportMode
 	MgmtdID    beecrypt.KeyPairID
 	// extraDialOpts are appended verbatim to the grpc.DialOption slice passed to grpc.NewClient.
 	extraDialOpts []grpc.DialOption
@@ -76,7 +76,7 @@ func WithAuthSecret(secret []byte) connOpt {
 	}
 }
 
-func WithKeyPair(keyPair *beecrypt.KeyPair, mode beecrypt.Mode, mgmtdID beecrypt.KeyPairID) connOpt {
+func WithKeyPair(keyPair *beecrypt.KeyPair, mode beecrypt.TransportMode, mgmtdID beecrypt.KeyPairID) connOpt {
 	return func(co *connOpts) {
 		co.KeyPair = keyPair
 		co.Mode = mode
