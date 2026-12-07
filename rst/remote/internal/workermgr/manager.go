@@ -12,6 +12,7 @@ import (
 	"github.com/thinkparq/beegfs-go/common/filesystem"
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/rst"
+	"github.com/thinkparq/beegfs-go/rst/internal/connauth"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/worker"
 	"github.com/thinkparq/protobuf/go/beeremote"
 	"github.com/thinkparq/protobuf/go/flex"
@@ -90,12 +91,14 @@ type JobUpdate struct {
 // NewManager() is also responsible for setting up RST clients. As this can involve network
 // operations it accepts a context that can be cancelled if it should stop trying to configure the
 // manager. It does not (nor should it) use this context for anything else, and Stop() must be
-// called to shutdown worker nodes.
+// called to shutdown worker nodes. authState comes from connauth.FromMount. Every worker node sends
+// the hash of its secret on each call, or nothing when connection authentication is off.
 func NewManager(
 	ctx context.Context,
 	log *logger.Logger,
 	managerConfig Config,
 	workerConfigs []worker.Config,
+	authState connauth.State,
 	rstConfigs []*flex.RemoteStorageTarget,
 	beeRmtConfig *flex.BeeRemoteNode,
 	mountPoint filesystem.Provider,
@@ -135,7 +138,7 @@ func NewManager(
 	rstMap[rst.JobBuilderRstId] = rst.NewJobBuilderClient(ctx, rstMap, mountPoint, stateRoot)
 
 	nodePools := make(map[worker.Type]*Pool, 0)
-	nodes, err := worker.NewWorkerNodesFromConfig(log.Logger, workerConfigs)
+	nodes, err := worker.NewWorkerNodesFromConfig(log.Logger, workerConfigs, authState.Secret)
 	if err != nil {
 		log.Warn("encountered one or more errors configuring workers", zap.Error(err))
 	}

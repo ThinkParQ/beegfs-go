@@ -252,3 +252,101 @@ func TestStringToProtoEnumHookOptionalEnum(t *testing.T) {
 	require.NotNil(t, target.Operation)
 	assert.Equal(t, flex.RemoteStorageTarget_XtreemStore_BulkOperation_EFFICIENT_RETRIEVE, *target.Operation)
 }
+
+// TestAuthSettingsDecode checks that the [auth] settings decode to their zero values when absent,
+// and to the given values from the configuration file, the environment and the command line. The
+// flags match those registered in main. connauth treats the zero values as unset.
+func TestAuthSettingsDecode(t *testing.T) {
+	const baseCfg = `
+[job]
+path-db = "/var/lib/beegfs/remote/path.badger"
+min-job-entries-per-rst = 2
+max-job-entries-per-rst = 4
+`
+	loadCfg := func(t *testing.T, body string, args ...string) *AppConfig {
+		t.Helper()
+		cfgFile := filepath.Join(t.TempDir(), "beegfs-remote.toml")
+		require.NoError(t, os.WriteFile(cfgFile, []byte(body), 0644))
+		flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+		flags.String(configmgr.FlagConfigFile, cfgFile, "")
+		flags.String("auth.auth-file", "", "")
+		flags.Bool("auth.auth-disable", false, "")
+		require.NoError(t, flags.Parse(args))
+		cfgMgr, err := configmgr.New(flags, "BEEREMOTE_", &AppConfig{}, SetRSTTypeHook())
+		require.NoError(t, err)
+		cfg, ok := cfgMgr.Get().(*AppConfig)
+		require.True(t, ok)
+		return cfg
+	}
+
+	t.Run("absent keys decode to zero values", func(t *testing.T) {
+		cfg := loadCfg(t, baseCfg)
+		assert.Empty(t, cfg.Auth.AuthFile)
+		assert.False(t, cfg.Auth.AuthDisable)
+	})
+
+	t.Run("keys in the config file decode to set values", func(t *testing.T) {
+		cfg := loadCfg(t, baseCfg+"[auth]\nauth-file = \"/run/secrets/conn.auth\"\n")
+		assert.Equal(t, "/run/secrets/conn.auth", cfg.Auth.AuthFile)
+		assert.False(t, cfg.Auth.AuthDisable)
+	})
+
+	t.Run("environment variables decode to set values", func(t *testing.T) {
+		t.Setenv("BEEREMOTE_AUTH__AUTH_DISABLE", "true")
+		cfg := loadCfg(t, baseCfg)
+		assert.True(t, cfg.Auth.AuthDisable)
+		assert.Empty(t, cfg.Auth.AuthFile)
+	})
+
+	t.Run("flags decode to set values and override the config file", func(t *testing.T) {
+		cfg := loadCfg(t, baseCfg+"[auth]\nauth-file = \"/run/secrets/conn.auth\"\n", "--auth.auth-file=/run/secrets/flag.auth")
+		assert.Equal(t, "/run/secrets/flag.auth", cfg.Auth.AuthFile)
+		cfg = loadCfg(t, baseCfg, "--auth.auth-disable")
+		assert.True(t, cfg.Auth.AuthDisable)
+	})
+}
+
+// TestDeprecatedMgmtdAuthStillParses checks that a configuration file written for an earlier version
+// still loads. Earlier versions read management.auth-file and management.auth-disable. Both are now
+// ignored, but a file that sets them must not stop Remote from starting. The flags match those
+// registered in main. Remote warns when either setting is not its zero value, so absent keys must
+// decode to zero values.
+func TestDeprecatedMgmtdAuthStillParses(t *testing.T) {
+	const jobCfg = `
+[job]
+path-db = "/var/lib/beegfs/remote/path.badger"
+min-job-entries-per-rst = 2
+max-job-entries-per-rst = 4
+`
+	loadCfg := func(t *testing.T, body string) *AppConfig {
+		t.Helper()
+		cfgFile := filepath.Join(t.TempDir(), "beegfs-remote.toml")
+		require.NoError(t, os.WriteFile(cfgFile, []byte(body), 0644))
+		flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+		flags.String(configmgr.FlagConfigFile, cfgFile, "")
+		flags.String("management.auth-file", "", "")
+		flags.Bool("management.auth-disable", false, "")
+		require.NoError(t, flags.Parse(nil))
+		cfgMgr, err := configmgr.New(flags, "BEEREMOTE_", &AppConfig{}, SetRSTTypeHook())
+		require.NoError(t, err)
+		cfg, ok := cfgMgr.Get().(*AppConfig)
+		require.True(t, ok)
+		return cfg
+	}
+
+	t.Run("set keys decode and do not fill in [auth]", func(t *testing.T) {
+		cfg := loadCfg(t, "[management]\nauth-file = \"/etc/beegfs/old.auth\"\nauth-disable = true\n"+jobCfg)
+		authFile, authDisable := cfg.Management.AuthFile, cfg.Management.AuthDisable
+		assert.Equal(t, "/etc/beegfs/old.auth", authFile)
+		assert.True(t, authDisable)
+		assert.Empty(t, cfg.Auth.AuthFile, "the deprecated settings must not fill in [auth]")
+		assert.False(t, cfg.Auth.AuthDisable, "the deprecated settings must not fill in [auth]")
+	})
+
+	t.Run("absent keys decode to zero values", func(t *testing.T) {
+		cfg := loadCfg(t, jobCfg)
+		authFile, authDisable := cfg.Management.AuthFile, cfg.Management.AuthDisable
+		assert.Empty(t, authFile)
+		assert.False(t, authDisable)
+	})
+}

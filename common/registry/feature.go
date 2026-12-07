@@ -23,4 +23,9 @@ const (
 	//     would count a path it submitted as refused.
 	//   - An older remote does not undo a refused claim, so the claim's changes would stay.
 	FeatureReserveBeforeLock = "reserve-before-lock"
+	// FeatureConnAuth covers connection authentication between Remote and Sync. Each sends the hash
+	// of its client's auth file on every call, and each can require it. Remote refuses a sync node
+	// without the feature, because an older sync node never sends the hash. Its calls to Remote
+	// would fail as unauthenticated, and the error would blame the secret, not the version.
+	FeatureConnAuth = "conn-auth"
 )
