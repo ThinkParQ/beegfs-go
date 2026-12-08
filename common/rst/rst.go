@@ -123,7 +123,15 @@ type Provider interface {
 	// job.StopMtime should be set.
 	//
 	// CompleteWorkRequests should evaluate the workResults status and update the job status.
-	CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error
+	//
+	// contentLock is the caller's reading of the content lock on the job's file. It applies only to
+	// job types that lock a file, which today is sync. Other jobs get the zero value. For a job
+	// that locks a file:
+	//   - A finish is called only while the lock is held.
+	//   - An abort changes the file only while the lock is held, and returns an error instead when
+	//     contentLock.Err is set. Work at the provider, such as a multipart upload, is released
+	//     either way.
+	CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock ContentLock) error
 	// ExecuteJobBuilderRequest is for providers that need to submit additional job requests. Hand
 	// any new requests to submitRequest. Set SchedulingResult.Reschedule when there's more work
 	// (e.g. this round reached its own submission limit and stopped the walk, or a bulk operation
@@ -1335,25 +1343,34 @@ func prepareUpdateFileRstPattern(cfg *flex.JobRequestCfg) applyFn {
 	}
 }
 
-// isContentLockedFn reports whether the file at path holds the content lock.
-type isContentLockedFn func(ctx context.Context, path string) (bool, error)
+// ContentLock is remote's reading of the content lock on a job's file, taken before it finishes or
+// aborts the job. See ReadContentLock. At most one field is set.
+type ContentLock struct {
+	// Held is true when the file holds the lock.
+	Held bool
+	// Missing is true when nothing exists at the job's path, or at one of its parent directories.
+	Missing bool
+	// Err is set when the lock could not be read.
+	Err error
+}
 
-// IsContentLocked reports whether the file at path holds the content lock. A path that does not
-// exist is not locked. Remote and its builders lock a file only for a job recorded on its path, and
-// that job refuses every conflicting job there. So a locked file at a path that had no file when
-// its job was planned was created for that job.
-func IsContentLocked(ctx context.Context, path string) (bool, error) {
+// ReadContentLock reads the content lock of the file at path with one entry lookup. That lookup
+// already fails with fs.ErrNotExist for a missing path, so Missing costs no extra call. Remote and
+// its builders lock a file only for a job recorded on its path, and that job refuses every
+// conflicting job there. So a locked file at a path that had no file when its job was planned was
+// created for that job.
+func ReadContentLock(ctx context.Context, path string) ContentLock {
 	entryInfo, err := entry.GetEntry(ctx, nil, entry.GetEntriesCfg{Verbose: false}, path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return ContentLock{Missing: true}
 		}
-		return false, err
+		return ContentLock{Err: err}
 	}
 	if entryInfo.Entry.Details == nil {
-		return false, fmt.Errorf("entry details unavailable for %s (%s)", path, entryInfo.Entry.EntryInfoPopulated)
+		return ContentLock{Err: fmt.Errorf("entry details unavailable for %s (%s)", path, entryInfo.Entry.EntryInfoPopulated)}
 	}
-	return entryInfo.Entry.Details.FileState.IsReadWriteLocked(), nil
+	return ContentLock{Held: entryInfo.Entry.Details.FileState.IsReadWriteLocked()}
 }
 
 type PathStateMode int

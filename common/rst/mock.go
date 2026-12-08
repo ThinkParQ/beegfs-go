@@ -187,7 +187,8 @@ func (m *MockClient) OpenBulkOperation(ctx context.Context, stateMountPath strin
 	}, nil
 }
 
-func (m *MockClient) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error {
+// CompleteWorkRequests does not record contentLock, so existing expectations keep matching.
+func (m *MockClient) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock ContentLock) error {
 	if !abort {
 		switch GetWorkResultsState(workResults) {
 		case flex.Work_CANCELLED, flex.Work_COMPLETED:

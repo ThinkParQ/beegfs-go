@@ -276,7 +276,7 @@ func TestXtreemstoreProviderCompleteWorkRequests(t *testing.T) {
 	t.Run("non-sync request is rejected", func(t *testing.T) {
 		x := &xtreemstoreS3Provider{}
 		job := &beeremote.Job{Request: &beeremote.JobRequest{Type: &beeremote.JobRequest_Mock{Mock: &flex.MockJob{}}}}
-		err := x.CompleteWorkRequests(context.Background(), job, nil, false)
+		err := x.CompleteWorkRequests(context.Background(), job, nil, false, ContentLock{Held: true})
 		assert.ErrorIs(t, err, ErrReqAndRSTTypeMismatch)
 	})
 
@@ -301,7 +301,7 @@ func TestXtreemstoreProviderCompleteWorkRequests(t *testing.T) {
 		}}
 		mockProvider.On("CompleteWorkRequests", job, mock.Anything, false).Return(nil)
 
-		err := x.CompleteWorkRequests(context.Background(), job, completedWorkResults(), false)
+		err := x.CompleteWorkRequests(context.Background(), job, completedWorkResults(), false, ContentLock{Held: true})
 		require.NoError(t, err)
 		mockProvider.AssertExpectations(t)
 
@@ -332,7 +332,7 @@ func TestXtreemstoreProviderCompleteWorkRequests(t *testing.T) {
 		}}
 		mockProvider.On("CompleteWorkRequests", job, mock.Anything, false).Return(assert.AnError)
 
-		err := x.CompleteWorkRequests(context.Background(), job, completedWorkResults(), false)
+		err := x.CompleteWorkRequests(context.Background(), job, completedWorkResults(), false, ContentLock{Held: true})
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "failed to mark bulk request complete")
 		assert.ErrorIs(t, err, assert.AnError)
@@ -362,7 +362,7 @@ func TestXtreemstoreProviderCompleteWorkRequests(t *testing.T) {
 
 		// Aborting a FAILED job is what a cancel does, and it must be allowed to succeed.
 		mockProvider.On("CompleteWorkRequests", job, mock.Anything, true).Return(nil)
-		require.NoError(t, x.CompleteWorkRequests(context.Background(), job, nil, true))
+		require.NoError(t, x.CompleteWorkRequests(context.Background(), job, nil, true, ContentLock{}))
 
 		// A retry reruns the job's work requests, and a part that fails again marks the request
 		// complete. The part must report only its own error, not a failure to reach the state.

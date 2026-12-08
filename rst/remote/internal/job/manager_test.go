@@ -3871,9 +3871,11 @@ type abortRecorder struct {
 	finishErr error
 	// abortResults holds the work results the last abort was given.
 	abortResults []*flex.Work
+	// abortContentLock holds the content lock the last abort was given.
+	abortContentLock rst.ContentLock
 }
 
-func (r *abortRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error {
+func (r *abortRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock rst.ContentLock) error {
 	if !abort {
 		r.finishes++
 		if r.finishErr != nil {
@@ -3883,6 +3885,7 @@ func (r *abortRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote
 	if abort {
 		r.aborts++
 		r.abortResults = workResults
+		r.abortContentLock = contentLock
 		if r.events != nil {
 			*r.events = append(*r.events, "abort")
 		}
@@ -3890,7 +3893,7 @@ func (r *abortRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote
 			return r.err
 		}
 	}
-	return r.Provider.CompleteWorkRequests(ctx, job, workResults, abort)
+	return r.Provider.CompleteWorkRequests(ctx, job, workResults, abort, contentLock)
 }
 
 // recordAborts replaces RST 1 of m with an abortRecorder and returns it.
@@ -4543,7 +4546,7 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 	// newManager stores a scheduled upload split into segments, one request per mock node.
 	newManager := func(t *testing.T) (*Manager, *abortRecorder) {
 		m := newScriptedManager(t, 2, nil, answerState(flex.Work_CANCELLED, "cancelled"))
-		m.isContentLocked = func(context.Context, string) (bool, error) { return true, nil }
+		m.readContentLock = func(context.Context, string) rst.ContentLock { return rst.ContentLock{Held: true} }
 		// The mock RST answers mock jobs on its own and asks its expectations for any other job.
 		m.workerManager.RemoteStorageTargets[1].(*rst.MockClient).On("CompleteWorkRequests", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		recorder := recordAborts(m)
