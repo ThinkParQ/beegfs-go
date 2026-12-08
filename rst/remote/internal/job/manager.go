@@ -33,6 +33,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -1537,6 +1538,15 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 			zap.String("jobState", job.GetStatus().GetState().String()),
 			zap.String("workState", workResult.GetStatus().GetState().String()))
 		if entryToUpdate, ok := job.WorkResults[workResult.GetRequestId()]; ok {
+			// A forced cancel runs the RST abort from the recorded results, so they must keep
+			// matching the job's segments.
+			if job.Request.HasSync() {
+				if mismatch := job.checkPartsMatchSegment(workResult.GetRequestId(), workResult.GetParts()); mismatch != nil {
+					m.log.Warn("not recording a work result for a finished job because its parts do not match the job's segments",
+						zap.String("jobID", workResult.GetJobId()), zap.String("requestID", workResult.GetRequestId()), zap.Error(mismatch))
+					return nil
+				}
+			}
 			entryToUpdate.WorkResult = workResult
 			job.WorkResults[workResult.GetRequestId()] = entryToUpdate
 		}
@@ -1547,6 +1557,13 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 	entryToUpdate, ok := job.WorkResults[workResult.GetRequestId()]
 	if !ok {
 		return status.Errorf(codes.NotFound, "received a work response for an unknown work request: %s", workResult)
+	}
+	// Only sync jobs are checked. Mock nodes in tests report no parts.
+	if job.Request.HasSync() {
+		if mismatch := job.checkPartsMatchSegment(workResult.GetRequestId(), workResult.GetParts()); mismatch != nil {
+			m.refuseMismatchedWorkResult(job, workResult, mismatch)
+			return status.Errorf(codes.FailedPrecondition, "refusing the work result for job %s request %s because it does not match the job's segments (cancel the job): %s", workResult.GetJobId(), workResult.GetRequestId(), mismatch)
+		}
 	}
 	oldWorkState := entryToUpdate.WorkResult.GetStatus().GetState()
 	entryToUpdate.WorkResult = workResult
@@ -1706,6 +1723,55 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 	}
 	m.log.Debug("job result", zap.Any("job", job))
 	return nil
+}
+
+// refuseMismatchedWorkResult runs when UpdateWork gets a report whose parts do not match the
+// segment of its request (see checkPartsMatchSegment). That happens when a node runs a copy of the
+// request built from other segments, for example one remote adopted when the node answered
+// AlreadyExists. The report is not recorded, so the job's results keep matching its segments.
+// Instead:
+//   - The request's recorded result becomes UNKNOWN, with its recorded parts. UpdateWork never
+//     finishes a job while one of its results is UNKNOWN. So reports from the other requests can
+//     not finish the job with the wrong parts.
+//   - The job becomes UNKNOWN, so the user sees why it stopped. A cancel of an UNKNOWN job stops the
+//     work on the nodes before the RST abort. A cancel of a FAILED job would skip the nodes.
+//
+// A later report from another request may set the job back to RUNNING. The UNKNOWN result still
+// keeps it from finishing. UpdateWork answers with an error code that a node retries for its final
+// report, which sets the job UNKNOWN again. The node keeps the copy's journal entry until a cancel
+// reaches the copy, or until the job ends CANCELLED or COMPLETED and UpdateWork drops the report.
+//
+// A later matching report for the same request replaces the UNKNOWN result as usual.
+func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismatch error) {
+	requestID := report.GetRequestId()
+	rstID := job.Request.GetRemoteStorageTarget()
+	m.log.Warn("refusing a work result whose parts do not match the job's segments",
+		zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", job.Request.GetPath()), zap.Error(mismatch))
+
+	entry := job.WorkResults[requestID]
+	before := entry.WorkResult.GetStatus().GetState()
+	recorded := &flex.Work{Path: job.Request.GetPath(), JobId: job.GetId(), RequestId: requestID}
+	if entry.WorkResult != nil {
+		recorded = proto.Clone(entry.WorkResult).(*flex.Work)
+	}
+	recorded.Status = &flex.Work_Status{
+		State:   flex.Work_UNKNOWN,
+		Message: "a node reported parts that do not match this request's segment, so it may run a copy of the request from before a remote restart: " + mismatch.Error(),
+	}
+	entry.WorkResult = recorded
+	job.WorkResults[requestID] = entry
+	if before != flex.Work_UNKNOWN {
+		m.workerManager.RecordWorkTransition(before, flex.Work_UNKNOWN, rstID)
+	}
+
+	status := job.GetStatus()
+	initialState := status.GetState()
+	status.SetState(beeremote.Job_UNKNOWN)
+	status.SetMessage(fmt.Sprintf("job cannot finish because a node reported work for request %s that does not match the job's segments (cancel the job to stop its work and abort it): %s", requestID, mismatch))
+	status.SetUpdated(timestamppb.Now())
+	if !isTerminalState(initialState) {
+		m.recordJobTerminal(job, jobStateString(beeremote.Job_UNKNOWN))
+	}
 }
 
 func (m *Manager) completeJob(job *Job, client rst.Provider, abort bool) error {

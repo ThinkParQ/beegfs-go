@@ -366,8 +366,8 @@ type isContentLockedFn func(ctx context.Context, path string) (bool, error)
 // SubmitJob records exactly one result per request, and a node splits a segment into the same parts
 // as remote. So a result that is missing, or whose parts do not match its segment, can only follow a
 // bug. One such bug exists: when a node answers AlreadyExists, remote keeps the node's copy of the
-// request, and that copy may come from other segments of the same job. Remote records the parts the
-// copy reports, unchecked.
+// request, and that copy may come from other segments of the same job. UpdateWork refuses its
+// reports, but a cancel records the parts each node answers with, unchecked.
 //
 // The rules, per request:
 //   - A result whose parts match its segment is returned as it is. checkPartsMatchSegment decides
@@ -445,9 +445,9 @@ func (j *Job) workResultsForRST(abort bool) ([]*flex.Work, error) {
 	return workResults, nil
 }
 
-// checkPartsMatchSegment runs when remote reads the parts a node recorded for one request, before
-// Complete calls the RST. It returns nil when the parts are the parts of the request's segment, and
-// an error that says how they differ otherwise.
+// checkPartsMatchSegment runs when remote reads the parts a node recorded for one request: when a
+// node reports on it, and before Complete calls the RST. It returns nil when the parts are the parts
+// of the request's segment, and an error that says how they differ otherwise.
 //
 // A node splits its copy of a segment into parts with rst.NewWorkParts when it accepts the request,
 // and every report lists all of them. So parts that differ mean the node runs a copy built from

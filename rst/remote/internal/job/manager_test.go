@@ -32,6 +32,8 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -4514,4 +4516,117 @@ func TestFailedSubmitAbortsWithPartsForEveryRequest(t *testing.T) {
 		assert.False(t, part.GetStarted())
 		assert.False(t, part.GetCompleted())
 	}
+}
+
+// TestUpdateWorkRefusesPartsFromOtherSegments covers a node that runs a copy of a request built from
+// other segments. Remote adopts such a copy when a replayed claim generates new segments and the
+// node answers AlreadyExists, because it still holds the request from the first claim. The copy
+// reports the same number of parts over other byte ranges. Remote must not record its reports, and
+// must not finish the job while the copy may still run. A cancel then stops the work and aborts.
+func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
+	segments := []*flex.WorkRequest_Segment{
+		{OffsetStart: 0, OffsetStop: 9, PartsStart: 1, PartsStop: 2},
+		{OffsetStart: 10, OffsetStop: 19, PartsStart: 3, PartsStop: 4},
+	}
+	// staleSegment is request "0" as the first claim cut it, when the file got one segment.
+	staleSegment := &flex.WorkRequest_Segment{OffsetStart: 0, OffsetStop: 19, PartsStart: 1, PartsStop: 2}
+	const jobId = "sync-job"
+
+	report := func(requestID string, state flex.Work_State, segment *flex.WorkRequest_Segment) *flex.Work {
+		parts := rst.NewWorkParts(segment)
+		for _, part := range parts {
+			part.Started = new(state == flex.Work_COMPLETED)
+			part.Completed = state == flex.Work_COMPLETED
+		}
+		return &flex.Work{Path: testJobPath, JobId: jobId, RequestId: requestID, Status: &flex.Work_Status{State: state}, Parts: parts}
+	}
+	// newManager stores a scheduled upload split into segments, one request per mock node.
+	newManager := func(t *testing.T) (*Manager, *abortRecorder) {
+		m := newScriptedManager(t, 2, nil, answerState(flex.Work_CANCELLED, "cancelled"))
+		m.isContentLocked = func(context.Context, string) (bool, error) { return true, nil }
+		// The mock RST answers mock jobs on its own and asks its expectations for any other job.
+		m.workerManager.RemoteStorageTargets[1].(*rst.MockClient).On("CompleteWorkRequests", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		recorder := recordAborts(m)
+		// The job is stored directly instead of submitted, so nothing else waits for the nodes to
+		// connect before a cancel reaches them.
+		require.Eventually(t, func() bool { return m.workerManager.AvailableWorkers(worker.Mock) == 2*worker.AssumedNumWorkers },
+			10*time.Second, 10*time.Millisecond, "the mock nodes never came online")
+
+		job := &Job{
+			Job: &beeremote.Job{
+				Id: jobId,
+				Request: &beeremote.JobRequest{Path: testJobPath, RemoteStorageTarget: 1,
+					Type: &beeremote.JobRequest_Sync{Sync: &flex.SyncJob{Operation: flex.SyncJob_UPLOAD}}},
+				Status: &beeremote.Job_Status{State: beeremote.Job_SCHEDULED},
+			},
+			WorkResults: map[string]worker.WorkResult{},
+		}
+		for i, segment := range segments {
+			requestID := strconv.Itoa(i)
+			job.Segments = append(job.Segments, &Segment{segment: segment})
+			job.WorkResults[requestID] = worker.WorkResult{AssignedNode: requestID, AssignedPool: worker.Mock, WorkResult: report(requestID, flex.Work_SCHEDULED, segment)}
+		}
+		_, entry, commit, err := m.pathStore.CreateAndLockEntry(testJobPath)
+		require.NoError(t, err)
+		entry.Value = map[string]*Job{jobId: job}
+		require.NoError(t, commit())
+		return m, recorder
+	}
+	getJob := func(t *testing.T, m *Manager) *Job {
+		t.Helper()
+		entry, release, err := m.pathStore.GetAndLockEntry(testJobPath)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, release()) }()
+		return entry.Value[jobId]
+	}
+
+	t.Run("a report from other segments is refused and keeps the job from finishing", func(t *testing.T) {
+		m, recorder := newManager(t)
+
+		err := m.UpdateWork(report("0", flex.Work_COMPLETED, staleSegment))
+
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "a node retries this code, so the copy stays reachable by a cancel: %v", err)
+		job := getJob(t, m)
+		assert.Equal(t, beeremote.Job_UNKNOWN, job.GetStatus().GetState())
+		assert.Contains(t, job.GetStatus().GetMessage(), "does not match the job's segments")
+		recorded := job.WorkResults["0"].WorkResult
+		assert.Equal(t, flex.Work_UNKNOWN, recorded.GetStatus().GetState())
+		assert.NoError(t, job.checkPartsMatchSegment("0", recorded.GetParts()), "the recorded parts must stay those of the segment")
+
+		require.NoError(t, m.UpdateWork(report("1", flex.Work_COMPLETED, segments[1])))
+		assert.Equal(t, beeremote.Job_UNKNOWN, getJob(t, m).GetStatus().GetState(), "the other request finishing must not finish the job")
+		assert.Zero(t, recorder.finishes)
+		assert.Zero(t, recorder.aborts)
+
+		response := cancelJob(t, m, jobId, false)
+
+		assert.True(t, response.GetOk(), response.GetMessage())
+		assert.Equal(t, beeremote.Job_CANCELLED, getJob(t, m).GetStatus().GetState(), getJob(t, m).GetStatus().GetMessage())
+		assert.Zero(t, recorder.finishes)
+		assert.Equal(t, 1, recorder.aborts)
+	})
+
+	t.Run("a matching report replaces the refused one and the job finishes", func(t *testing.T) {
+		m, recorder := newManager(t)
+
+		require.Error(t, m.UpdateWork(report("0", flex.Work_RUNNING, staleSegment)))
+		require.NoError(t, m.UpdateWork(report("0", flex.Work_COMPLETED, segments[0])))
+		require.NoError(t, m.UpdateWork(report("1", flex.Work_COMPLETED, segments[1])))
+
+		job := getJob(t, m)
+		assert.Equal(t, beeremote.Job_COMPLETED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		assert.Equal(t, 1, recorder.finishes)
+	})
+
+	t.Run("a finished job does not record a report from other segments", func(t *testing.T) {
+		m, _ := newManager(t)
+		require.NoError(t, m.UpdateWork(report("0", flex.Work_COMPLETED, segments[0])))
+		require.NoError(t, m.UpdateWork(report("1", flex.Work_COMPLETED, segments[1])))
+		require.Equal(t, beeremote.Job_COMPLETED, getJob(t, m).GetStatus().GetState())
+
+		require.NoError(t, m.UpdateWork(report("0", flex.Work_COMPLETED, staleSegment)), "a node drops a report remote answers without an error")
+
+		job := getJob(t, m)
+		assert.NoError(t, job.checkPartsMatchSegment("0", job.WorkResults["0"].WorkResult.GetParts()))
+	})
 }
