@@ -366,8 +366,8 @@ type isContentLockedFn func(ctx context.Context, path string) (bool, error)
 // SubmitJob records exactly one result per request, and a node splits a segment into the same parts
 // as remote. So a result that is missing, or whose parts do not match its segment, can only follow a
 // bug. One such bug exists: when a node answers AlreadyExists, remote keeps the node's copy of the
-// request, and that copy may come from other segments of the same job. Remote records the parts the
-// copy reports, unchecked.
+// request, and that copy may come from other segments of the same job. UpdateWork refuses its
+// reports, but a cancel records the parts each node answers with, unchecked.
 //
 // The rules, per request:
 //   - A result whose parts match its segment is returned as it is. checkPartsMatchSegment decides
