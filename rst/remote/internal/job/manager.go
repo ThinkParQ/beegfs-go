@@ -142,6 +142,7 @@ type Manager struct {
 	workerManager *workermgr.Manager
 	// function to release the file's access locks when no longer needed.
 	releaseUnusedFileLockFn releaseUnusedFileLockFn
+	isContentLocked         isContentLockedFn
 	metrics                 managerMetrics
 	// pendingSync holds files that received V2Event_LAST_WRITER_CLOSED and are waiting out their
 	// per-entry cooldown before an UPLOAD job is submitted.
@@ -220,6 +221,7 @@ func NewManager(log *logger.Logger, config Config, workerManager *workermgr.Mana
 		config:                  config,
 		workerManager:           workerManager,
 		releaseUnusedFileLockFn: cfg.releaseUnusedFileLockFn,
+		isContentLocked:         rst.IsContentLocked,
 		metrics: managerMetrics{
 			jobRequests:     jobRequests,
 			jobTerminal:     jobTerminal,
@@ -1710,7 +1712,7 @@ func (m *Manager) completeJob(job *Job, client rst.Provider, abort bool) error {
 	if job.GetRequest().HasBuilder() {
 		return job.CompleteBuilder(m.ctx, client, abort, m.cancelReservedRequest)
 	}
-	return job.Complete(m.ctx, client, abort)
+	return job.Complete(m.ctx, client, abort, m.isContentLocked)
 }
 
 // recordSubmitResponseStatus stores the response status of the submission that recorded job, so a

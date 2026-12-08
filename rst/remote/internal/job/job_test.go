@@ -2,8 +2,10 @@ package job
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -591,5 +593,108 @@ func TestWorkResultsForRST(t *testing.T) {
 			Parts: []*flex.Work_Part{{PartNumber: 1, Completed: true}, {PartNumber: 2, Completed: true}}}}
 		_, err := newJob(map[string]worker.WorkResult{"0": extraPart, "1": neverSent}).workResultsForRST()
 		assert.ErrorContains(t, err, "expected parts")
+	})
+}
+
+// completeRecorder is an RST that counts the finishes and aborts Complete asks it for. The embedded
+// Provider is nil, so any other call panics.
+type completeRecorder struct {
+	rst.Provider
+	finishes int
+	aborts   int
+}
+
+func (r *completeRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error {
+	if abort {
+		r.aborts++
+		return nil
+	}
+	r.finishes++
+	return nil
+}
+
+// TestCompleteRequiresContentLock checks that a sync job is finished only while its file holds the
+// content lock, whatever state its work ended in. Otherwise the RST is not called, so the user
+// decides.
+func TestCompleteRequiresContentLock(t *testing.T) {
+	newJob := func(state flex.Work_State, sync bool) *Job {
+		request := &beeremote.JobRequest{Path: "/file", RemoteStorageTarget: 1}
+		if sync {
+			request.Type = &beeremote.JobRequest_Sync{Sync: &flex.SyncJob{Operation: flex.SyncJob_DOWNLOAD}}
+		} else {
+			request.Type = &beeremote.JobRequest_Mock{Mock: &flex.MockJob{}}
+		}
+		return &Job{
+			Job:      &beeremote.Job{Id: "job-1", Request: request},
+			Segments: []*Segment{{segment: &flex.WorkRequest_Segment{OffsetStop: 9, PartsStart: 1, PartsStop: 1}}},
+			WorkResults: map[string]worker.WorkResult{"0": {WorkResult: &flex.Work{RequestId: "0",
+				Status: &flex.Work_Status{State: state}}}},
+		}
+	}
+	lockCheck := func(locked bool, err error) (isContentLockedFn, *int) {
+		calls := 0
+		return func(context.Context, string) (bool, error) {
+			calls++
+			return locked, err
+		}, &calls
+	}
+
+	t.Run("a locked file is finished", func(t *testing.T) {
+		client := &completeRecorder{}
+		check, _ := lockCheck(true, nil)
+
+		require.NoError(t, newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check))
+
+		assert.Equal(t, 1, client.finishes)
+		assert.Zero(t, client.aborts)
+	})
+
+	t.Run("an unlocked file neither finishes nor aborts", func(t *testing.T) {
+		client := &completeRecorder{}
+		check, _ := lockCheck(false, nil)
+
+		err := newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check)
+
+		require.ErrorContains(t, err, "no longer locked")
+		assert.Zero(t, client.finishes)
+		assert.Zero(t, client.aborts)
+	})
+
+	t.Run("a lock check that fails neither finishes nor aborts", func(t *testing.T) {
+		client := &completeRecorder{}
+		check, _ := lockCheck(false, errors.New("meta unreachable"))
+
+		err := newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check)
+
+		require.ErrorContains(t, err, "meta unreachable")
+		assert.Zero(t, client.finishes)
+		assert.Zero(t, client.aborts)
+	})
+
+	t.Run("a finish of work that did not complete also needs the lock", func(t *testing.T) {
+		for _, state := range []flex.Work_State{flex.Work_FAILED, flex.Work_CANCELLED, flex.Work_UNKNOWN} {
+			client := &completeRecorder{}
+			check, calls := lockCheck(false, nil)
+
+			err := newJob(state, true).Complete(context.Background(), client, false, check)
+
+			require.ErrorContains(t, err, "no longer locked", state.String())
+			assert.Equal(t, 1, *calls, state.String())
+			assert.Zero(t, client.finishes, state.String())
+		}
+	})
+
+	t.Run("the lock is not checked when the job is not finished", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			job   *Job
+			abort bool
+		}{
+			"abort":                  {job: newJob(flex.Work_COMPLETED, true), abort: true},
+			"a job that is not sync": {job: newJob(flex.Work_COMPLETED, false)},
+		} {
+			check, calls := lockCheck(false, nil)
+			require.NoError(t, tc.job.Complete(context.Background(), &completeRecorder{}, tc.abort, check), name)
+			assert.Zero(t, *calls, name)
+		}
 	})
 }

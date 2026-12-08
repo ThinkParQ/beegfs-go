@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -331,13 +332,31 @@ func (j *Job) GenerateSubmission(ctx context.Context, lastSyncedJob *Job, rstCli
 //
 // The RST gets a full result for every request, see workResultsForRST. When the recorded results do
 // not match the job's requests, Complete returns an error without calling the RST.
-func (j *Job) Complete(ctx context.Context, client rst.Provider, abort bool) error {
+//
+// A sync job is finished only while its file holds the content lock. The lock blocks opens only, so
+// the file may since have been removed or replaced, or the lock cleared by hand. Without the lock,
+// Complete returns an error without calling the RST, and the user decides what to do next. Every
+// finish is checked, not only one whose work all completed. A finish may change the file, and which
+// results a provider refuses to finish from is up to that provider.
+func (j *Job) Complete(ctx context.Context, client rst.Provider, abort bool, isContentLocked isContentLockedFn) error {
 	workResults, err := j.workResultsForRST()
 	if err != nil {
 		return err
 	}
+	if !abort && j.Request.HasSync() {
+		locked, err := isContentLocked(ctx, j.Request.GetPath())
+		if err != nil {
+			return fmt.Errorf("unable to determine whether the file is still locked for this job: %w", err)
+		}
+		if !locked {
+			return errors.New("the file is no longer locked for this job, so it was left unchanged (the file was removed or replaced, or the lock was cleared by hand)")
+		}
+	}
 	return client.CompleteWorkRequests(ctx, j.Get(), workResults, abort)
 }
+
+// isContentLockedFn reports whether the file at path holds the content lock.
+type isContentLockedFn func(ctx context.Context, path string) (bool, error)
 
 // workResultsForRST returns one result per request of the job, each with its parts. A request's ID
 // is the index of its segment. SubmitJob records exactly one result per request, so a missing or
