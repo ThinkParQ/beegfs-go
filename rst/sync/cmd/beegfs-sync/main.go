@@ -20,6 +20,7 @@ import (
 	"github.com/thinkparq/beegfs-go/common/telemetry"
 	ctl "github.com/thinkparq/beegfs-go/ctl/pkg/config"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/ctl/procfs"
+	"github.com/thinkparq/beegfs-go/rst/internal/connauth"
 	"github.com/thinkparq/beegfs-go/rst/sync/internal/beeremote"
 	"github.com/thinkparq/beegfs-go/rst/sync/internal/config"
 	"github.com/thinkparq/beegfs-go/rst/sync/internal/server"
@@ -43,12 +44,18 @@ var (
 var capabilities = map[string]*flex.Feature{
 	registry.FeatureFilterFiles:              nil,
 	registry.FeatureRestorePolicyAndCooldown: nil,
+	registry.FeatureSyncDrain:                nil,
+	registry.FeatureRemoteLockRelease:        nil,
+	registry.FeatureReserveBeforeLock:        nil,
+	registry.FeatureConnAuth:                 nil,
 }
 
 func main() {
 	pflag.Bool("version", false, "Print the version then exit.")
 	pflag.String("cfg-file", "", "The path to the a configuration file (can be omitted to set all configuration using flags and/or environment variables).")
 	pflag.String("mount-point", "", "The path where BeeGFS is mounted.")
+	pflag.String("auth.auth-file", "", "Read the connection authentication secret from this file instead of the file the BeeGFS client of mount-point reports. Only needed when the client's settings or its auth file cannot be read, such as in a container.")
+	pflag.Bool("auth.auth-disable", false, "Run without connection authentication when the settings of the BeeGFS client of mount-point cannot be read. Only for file systems that do not use connection authentication.")
 	pflag.String("service-name", "beegfs-sync", "Service name used in telemetry resource attributes.")
 	pflag.String("log.type", "stderr", "Where log messages should be sent ('stderr', 'stdout', 'syslog', 'logfile').")
 	pflag.String("log.file", "/var/log/beegfs/beegfs-sync.log", "The path to the desired log file when logType is 'log.file' (if needed the directory and all parent directories will be created).")
@@ -91,6 +98,10 @@ func main() {
 	pflag.CommandLine.MarkHidden("remote.use-http-proxy")
 	pflag.Int("developer.perf-profiling-port", 0, "Specify a port where performance profiles will be made available on the localhost via pprof (0 disables performance profiling).")
 	pflag.CommandLine.MarkHidden("developer.perf-profiling-port")
+	pflag.Int("developer.block-profile-rate", 0, "Sample one goroutine blocking event per this many nanoseconds spent blocked and make the results available via pprof (0 disables block profiling). Requires developer.perf-profiling-port to read the results. Try 10000 to start.")
+	pflag.CommandLine.MarkHidden("developer.block-profile-rate")
+	pflag.Int("developer.mutex-profile-fraction", 0, "Report one out of this many mutex contention events and make the results available via pprof (0 disables mutex profiling). Requires developer.perf-profiling-port to read the results. Try 100 to start.")
+	pflag.CommandLine.MarkHidden("developer.mutex-profile-fraction")
 	pflag.Bool("developer.dump-config", false, "Dump the full configuration and immediately exit.")
 	pflag.CommandLine.MarkHidden("developer.dump-config")
 
@@ -146,6 +157,12 @@ Using environment variables:
 			http.ListenAndServe(fmt.Sprintf(":%d", initialCfg.Developer.PerfProfilingPort), nil)
 		}()
 	}
+	if initialCfg.Developer.BlockProfileRate != 0 {
+		runtime.SetBlockProfileRate(initialCfg.Developer.BlockProfileRate)
+	}
+	if initialCfg.Developer.MutexProfileFraction != 0 {
+		runtime.SetMutexProfileFraction(initialCfg.Developer.MutexProfileFraction)
+	}
 
 	logger, err := logger.New(initialCfg.Log, &initialCfg.Telemetry,
 		telemetry.WithServiceName(initialCfg.ServiceName),
@@ -171,9 +188,11 @@ Using environment variables:
 
 	logger.Info("<=== BeeSync Initialized ===>")
 	logger.Info("start-of-day", zap.String("application", binaryName), zap.String("version", version), zap.String("commit", commit), zap.String("built", buildTime))
-	// Initialize and fetch the global CTL mount point. This ensures ctl.BeeGFSClient() can be used
-	// with absolute or relative paths from anywhere in the application. We pass the mountPoint
-	// directly to some components for legacy reasons (this can be refactored later if needed).
+	// Resolve the mount once. The client checks, connection authentication and CTL all follow its
+	// BeeGFS client. BeeGFSClient() also sets CTL's mount, which must happen here on the main
+	// goroutine: CTL sets it without a lock on the first call, and workers call BeeGFSClient() from
+	// many goroutines. The rest of CTL is configured when Remote pushes its configuration (see
+	// SetMount).
 	logger.Info("checking BeeGFS mount point")
 	// If we hang here, probably BeeGFS itself is not reachable.
 	mountPoint, err := ctl.BeeGFSClient(initialCfg.MountPoint)
@@ -197,8 +216,9 @@ Using environment variables:
 
 	// Sanity check mount point config. This was only added in 8.1 and we want Sync to be
 	// backwards compatible, so it is only enforced if the parameter exists and is set incorrectly.
-	if procFsClients, err := procfs.GetBeeGFSClients(ctx, procfs.GetBeeGFSClientsConfig{FilterByMounts: []string{mountPoint.GetMountPath()}}, logger); err != nil {
-		logger.Warn("unable to verify BeeGFS client configuration: unable to fetch configuration from /proc/fs/beegfs (ignoring)", zap.Error(err))
+	procFsClients, procFsErr := procfs.GetBeeGFSClients(ctx, procfs.GetBeeGFSClientsConfig{FilterByMounts: []string{mountPoint.GetMountPath()}}, logger)
+	if procFsErr != nil {
+		logger.Warn("unable to verify BeeGFS client configuration: unable to fetch configuration from /proc/fs/beegfs (ignoring)", zap.Error(procFsErr))
 	} else if len(procFsClients) != 1 {
 		logger.Warn("unable to verify BeeGFS client configuration: expected exactly one entry in /proc/fs/beegfs for this mount point (ignoring)", zap.String("mountPoint", mountPoint.GetMountPath()))
 	} else {
@@ -211,6 +231,19 @@ Using environment variables:
 			logger.Warn("the BeeGFS client version does not appear to support file locking: parameter 'sysBypassFileAccessCheckOnMeta' was not found in the client configuration (ignoring)")
 		}
 	}
+	clientFound := procFsErr == nil && len(procFsClients) == 1
+
+	// Connection authentication follows this node's BeeGFS client, with [auth] only as a fallback.
+	// Remote never decides it (see package connauth).
+	authState, err := connauth.FromMount(ctx, mountPoint.GetMountPath(), initialCfg.Auth, logger)
+	if err != nil {
+		logger.Fatal("unable to determine BeeGFS connection authentication", zap.Error(err))
+	}
+	if err := beeremote.RemoveLegacyAuthFile(authState.AuthFile); err != nil {
+		logger.Warn("unable to remove the copy of the auth secret written by an earlier version", zap.Error(err))
+	}
+	initialCfg.BeeRemote.SetAuth(authState.Secret, authState.AuthFile)
+	initialCfg.BeeRemote.SetMount(mountPoint.GetMountPath(), clientFound, logger)
 
 	beeRemoteClient, err := beeremote.New(initialCfg.BeeRemote)
 	if err != nil {
@@ -223,7 +256,7 @@ Using environment variables:
 	}
 
 	buildInfo := &flex.BuildInfo{BinaryName: binaryName, Version: version, Commit: commit, BuildTime: buildTime}
-	jobServer, err := server.New(logger, initialCfg.Server, workMgr, buildInfo, capabilities)
+	jobServer, err := server.New(logger, initialCfg.Server, workMgr, buildInfo, capabilities, authState.Secret)
 	if err != nil {
 		logger.Fatal("failed to initialize Sync gRPC server", zap.Error(err))
 	}
@@ -240,9 +273,16 @@ Using environment variables:
 	case <-ctx.Done():
 		logger.Info("shutdown signal received")
 	}
-	jobServer.Stop()
+
+	// Shutdown is ordered so this node is never unreachable while it still has work to finish.
+	// Draining stops Remote from assigning new work but leaves the server listening, so Remote can
+	// still cancel or update what is already assigned here and is told this node is draining rather
+	// than inferring it from a refused connection. Only once the work manager has drained is the
+	// server actually stopped, and the Remote client is closed last because workers use it to report
+	// results and submit job requests right up until they return.
+	jobServer.Drain()
 	workMgr.Stop()
+	jobServer.Stop()
 	beeRemoteClient.Disconnect()
 	logger.Info("shutdown all components, exiting")
-
 }

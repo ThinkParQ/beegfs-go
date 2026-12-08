@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thinkparq/beegfs-go/common/beegfs/beegrpc"
 	"github.com/thinkparq/beegfs-go/common/kvstore"
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/registry"
-	"github.com/thinkparq/beegfs-go/common/rst"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/job"
 	"github.com/thinkparq/protobuf/go/beeremote"
 	"github.com/thinkparq/protobuf/go/flex"
@@ -47,8 +47,10 @@ type BeeRemoteServer struct {
 }
 
 // New() creates a new BeeRemoteServer that can be used with ListenAndServe().
-// It requires a channel where it can send job requests to JobMgr.
-func New(log *logger.Logger, config Config, jobMgr *job.Manager, buildInfo *flex.BuildInfo, features map[string]*flex.Feature) (*BeeRemoteServer, error) {
+// It requires a channel where it can send job requests to JobMgr. When authSecret is not nil every
+// call to the server must carry it, including calls to services attached later through
+// GetGRPCServer(). Rejected calls are logged at debug level.
+func New(log *logger.Logger, config Config, jobMgr *job.Manager, buildInfo *flex.BuildInfo, features map[string]*flex.Feature, authSecret []byte) (*BeeRemoteServer, error) {
 
 	log = log.With(zap.String("component", path.Base(reflect.TypeFor[BeeRemoteServer]().PkgPath())))
 
@@ -71,6 +73,7 @@ func New(log *logger.Logger, config Config, jobMgr *job.Manager, buildInfo *flex
 	} else {
 		s.log.Warn("not using TLS because it was explicitly disabled or a certificate and/or key were not specified")
 	}
+	grpcServerOpts = append(grpcServerOpts, beegrpc.AuthServerOptions(authSecret, s.log.Logger)...)
 	s.grpcServer = grpc.NewServer(grpcServerOpts...)
 	beeremote.RegisterBeeRemoteServer(s.grpcServer, &s)
 
@@ -114,22 +117,10 @@ func (s *BeeRemoteServer) SubmitJob(ctx context.Context, request *beeremote.Subm
 	s.wg.Add(1)
 	defer s.wg.Done()
 
-	var status beeremote.SubmitJobResponse_ResponseStatus = beeremote.SubmitJobResponse_CREATED
-	result, err := s.jobMgr.SubmitJobRequest(request.GetRequest())
-	if err != nil {
-		if errors.Is(err, rst.ErrJobAlreadyComplete) {
-			status = beeremote.SubmitJobResponse_ALREADY_COMPLETE
-		} else if errors.Is(err, rst.ErrJobAlreadyOffloaded) {
-			status = beeremote.SubmitJobResponse_ALREADY_OFFLOADED
-		} else if errors.Is(err, rst.ErrJobAlreadyExists) {
-			status = beeremote.SubmitJobResponse_EXISTING
-		} else if errors.Is(err, rst.ErrJobFailedPrecondition) {
-			status = beeremote.SubmitJobResponse_FAILED_PRECONDITION
-		} else if errors.Is(err, rst.ErrJobNotAllowed) {
-			status = beeremote.SubmitJobResponse_NOT_ALLOWED
-		} else {
-			return nil, err
-		}
+	result, err := s.jobMgr.SubmitJobRequest(request.GetRequest(), request.GetOriginNodeId())
+	status, ok := job.SubmitResponseStatus(err)
+	if !ok {
+		return nil, err
 	}
 	return beeremote.SubmitJobResponse_builder{
 		Result: result,
@@ -141,24 +132,33 @@ func (s *BeeRemoteServer) GetJobs(request *beeremote.GetJobsRequest, stream beer
 	s.wg.Add(1)
 	defer s.wg.Done()
 
+	streamCtx := stream.Context()
 	responses := make(chan *beeremote.GetJobsResponse, 1024)
+
 	wg := sync.WaitGroup{}
 	wg.Go(func() {
 	sendResponses:
-		for {
-			resp, ok := <-responses
-			if !ok {
-				break sendResponses
+		for streamCtx.Err() == nil {
+			select {
+			case <-streamCtx.Done():
+			case resp, ok := <-responses:
+				if !ok {
+					break sendResponses
+				}
+				// No reason to check the error because even if the stream breaks we need to continue
+				// reading from the channel until it is closed. Otherwise the sender side may become
+				// blocked permanently trying to send with no receiver if the channel is full and will
+				// never get a chance to check if the context is cancelled.
+				stream.Send(resp)
 			}
-			// No reason to check the error because even if the stream breaks we need to continue
-			// reading from the channel until it is closed. Otherwise the sender side may become
-			// blocked permanently trying to send with no receiver if the channel is full and will
-			// never get a chance to check if the context is cancelled.
-			stream.Send(resp)
+		}
+
+		// Drain any remaining responses so sender is never blocked
+		for range responses {
 		}
 	})
 
-	err := s.jobMgr.GetJobs(stream.Context(), request, responses)
+	err := s.jobMgr.GetJobs(streamCtx, request, responses)
 	wg.Wait()
 	if err != nil {
 		if errors.Is(err, kvstore.ErrEntryNotInDB) {
@@ -173,14 +173,15 @@ func (s *BeeRemoteServer) UpdatePaths(request *beeremote.UpdatePathsRequest, str
 	s.wg.Add(1)
 	defer s.wg.Done()
 
+	streamCtx := stream.Context()
 	responses := make(chan *beeremote.UpdatePathsResponse, 1024)
+
 	wg := sync.WaitGroup{}
 	wg.Go(func() {
 	sendResponses:
-		for {
+		for streamCtx.Err() == nil {
 			select {
-			case <-stream.Context().Done():
-				return
+			case <-streamCtx.Done():
 			case resp, ok := <-responses:
 				if !ok {
 					break sendResponses
@@ -188,9 +189,13 @@ func (s *BeeRemoteServer) UpdatePaths(request *beeremote.UpdatePathsRequest, str
 				stream.Send(resp)
 			}
 		}
+
+		// Drain any remaining responses so sender is never blocked
+		for range responses {
+		}
 	})
 
-	err := s.jobMgr.UpdatePaths(stream.Context(), request, responses)
+	err := s.jobMgr.UpdatePaths(streamCtx, request, responses)
 	wg.Wait()
 	if err != nil {
 		return err
@@ -232,6 +237,8 @@ func (s *BeeRemoteServer) UpdateWork(ctx context.Context, request *beeremote.Upd
 }
 
 func (s *BeeRemoteServer) GetStubContents(ctx context.Context, request *beeremote.GetStubContentsRequest) (*beeremote.GetStubContentsResponse, error) {
+	s.wg.Add(1)
+	defer s.wg.Done()
 	id, url, err := s.jobMgr.GetStubContents(request.Path)
 	if err != nil {
 		return &beeremote.GetStubContentsResponse{}, err
@@ -240,6 +247,8 @@ func (s *BeeRemoteServer) GetStubContents(ctx context.Context, request *beeremot
 }
 
 func (s *BeeRemoteServer) GetCapabilities(ctx context.Context, request *flex.GetCapabilitiesRequest) (*flex.GetCapabilitiesResponse, error) {
+	s.wg.Add(1)
+	defer s.wg.Done()
 	return &flex.GetCapabilitiesResponse{
 		BuildInfo:      s.registry.GetBuildInfo(),
 		Features:       s.registry.GetCapabilities(),

@@ -48,6 +48,10 @@ type Config struct {
 
 // Configuration specific to BeeSync nodes.
 type BeeSyncConfig struct {
+	// authSecret is the content of Remote's auth file, or nil for none. Remote sends only its hash,
+	// in the metadata of every call to this node. It is never pushed to the node, which reads its
+	// own secret from its client mount. NewWorkerNodesFromConfig sets it, never the config file.
+	authSecret []byte
 }
 
 // Mock worker nodes represent simulated worker nodes. They are configured just
@@ -76,13 +80,13 @@ type MockExpectation struct {
 // It is up to the caller to decide to act on the configuration if an error is
 // returned. For example the caller could choose to move forward with whatever
 // good Nodes were returned and log a warning about the misconfigured nodes.
-func NewWorkerNodesFromConfig(log *zap.Logger, configs []Config) ([]Worker, error) {
+func NewWorkerNodesFromConfig(log *zap.Logger, configs []Config, authSecret []byte) ([]Worker, error) {
 
 	var newWorkers []Worker
 	var multiErr types.MultiError
 
 	for _, config := range configs {
-		w, err := newWorkerNodeFromConfig(log, config)
+		w, err := newWorkerNodeFromConfig(log, config, authSecret)
 		if err != nil {
 			multiErr.Errors = append(multiErr.Errors, err)
 			continue
@@ -100,7 +104,8 @@ func NewWorkerNodesFromConfig(log *zap.Logger, configs []Config) ([]Worker, erro
 // newWorkerNodeFromConfig() is intended to be used with newWorkerNodesFromConfig().
 // It accepts a single worker node configuration and returns either an
 // initialized worker node or an error.
-func newWorkerNodeFromConfig(log *zap.Logger, config Config) (Worker, error) {
+func newWorkerNodeFromConfig(log *zap.Logger, config Config, authSecret []byte) (Worker, error) {
+	config.authSecret = authSecret
 
 	log = log.With(zap.String("nodeID", config.ID), zap.String("nodeName", config.Name))
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
@@ -133,7 +138,7 @@ func newWorkerNodeFromConfig(log *zap.Logger, config Config) (Worker, error) {
 
 	baseNode := &baseNode{
 		config:     config,
-		State:      OFFLINE,
+		State:      UNKNOWN,
 		nodeCtx:    nodeCtx,
 		nodeCancel: nodeCancel,
 		rpcWG:      &sync.WaitGroup{},
