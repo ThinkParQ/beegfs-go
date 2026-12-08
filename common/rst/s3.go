@@ -139,9 +139,6 @@ type S3Client struct {
 	storageClasses                 map[types.StorageClass]S3StorageClass
 	isListStartAfterKeySupported   *bool
 	isListStartAfterKeySupportedMu sync.Mutex
-	// isContentLocked reports whether the file at a path holds the content lock. It is
-	// IsContentLocked outside tests.
-	isContentLocked isContentLockedFn
 }
 
 var _ Provider = &S3Client{}
@@ -161,25 +158,13 @@ func newS3(ctx context.Context, rstConfig *flex.RemoteStorageTarget, mountPoint 
 
 type s3ProviderOption func(*s3ProviderBuildCfg)
 type s3ProviderBuildCfg struct {
-	apiClient       func(base s3ApiClient) s3ApiClient
-	s3Options       []func(*s3.Options)
-	isContentLocked isContentLockedFn
+	apiClient func(base s3ApiClient) s3ApiClient
+	s3Options []func(*s3.Options)
 }
 
 func defaultS3ProviderBuildCfg() s3ProviderBuildCfg {
 	return s3ProviderBuildCfg{
-		apiClient:       func(base s3ApiClient) s3ApiClient { return base },
-		isContentLocked: IsContentLocked,
-	}
-}
-
-// withContentLockCheck replaces the check the client uses to learn whether a file holds the
-// content lock. Tests use it, because the default check needs a BeeGFS mount.
-func withContentLockCheck(fn isContentLockedFn) s3ProviderOption {
-	return func(cfg *s3ProviderBuildCfg) {
-		if fn != nil {
-			cfg.isContentLocked = fn
-		}
+		apiClient: func(base s3ApiClient) s3ApiClient { return base },
 	}
 }
 
@@ -270,7 +255,6 @@ func newS3WithOptions(ctx context.Context, rstConfig *flex.RemoteStorageTarget, 
 		mountPoint:                     mountPoint,
 		storageClasses:                 make(map[types.StorageClass]S3StorageClass),
 		isListStartAfterKeySupportedMu: sync.Mutex{},
-		isContentLocked:                buildCfg.isContentLocked,
 	}
 
 	for _, class := range s3Config.StorageClass {
@@ -615,10 +599,15 @@ func (r *S3Client) ExecuteWorkRequestPart(shutdownCtx context.Context, workCtx c
 	return nil
 }
 
-func (r *S3Client) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error {
+// CompleteWorkRequests finishes or aborts a sync job. A finish changes the local file, so one
+// without the content lock is refused as a bug.
+func (r *S3Client) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock ContentLock) error {
 	request := job.GetRequest()
 	if !request.HasSync() {
 		return ErrReqAndRSTTypeMismatch
+	}
+	if !abort && !contentLock.Held {
+		return fmt.Errorf("refusing to finish job %s because its file does not hold the content lock (this is a bug)", job.GetId())
 	}
 
 	sync := request.GetSync()
@@ -626,7 +615,7 @@ func (r *S3Client) CompleteWorkRequests(ctx context.Context, job *beeremote.Job,
 	case flex.SyncJob_UPLOAD:
 		return r.completeSyncWorkRequests_Upload(ctx, job, workResults, abort)
 	case flex.SyncJob_DOWNLOAD:
-		return r.completeSyncWorkRequests_Download(ctx, job, workResults, abort)
+		return r.completeSyncWorkRequests_Download(ctx, job, workResults, abort, contentLock)
 	default:
 		return ErrUnsupportedOpForRST
 	}
@@ -999,7 +988,7 @@ func (r *S3Client) completeSyncWorkRequests_Upload(ctx context.Context, job *bee
 	return nil
 }
 
-func (r *S3Client) completeSyncWorkRequests_Download(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error {
+func (r *S3Client) completeSyncWorkRequests_Download(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock ContentLock) error {
 	if !abort {
 		switch GetWorkResultsState(workResults) {
 		case flex.Work_CANCELLED, flex.Work_COMPLETED:
@@ -1014,7 +1003,7 @@ func (r *S3Client) completeSyncWorkRequests_Download(ctx context.Context, job *b
 	defer cancel()
 
 	if abort {
-		return r.abortDownload(ctx, job, workResults)
+		return r.abortDownload(ctx, job, workResults, contentLock)
 	}
 
 	request := job.GetRequest()
@@ -1076,7 +1065,7 @@ func (r *S3Client) completeSyncWorkRequests_Download(ctx context.Context, job *b
 //     restored, and a stub leaves the file offloaded so a later download can fetch it.
 //
 // A part from a sync that predates the Started field counts as started.
-func (r *S3Client) abortDownload(ctx context.Context, job *beeremote.Job, workResults []*flex.Work) (err error) {
+func (r *S3Client) abortDownload(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, contentLock ContentLock) (err error) {
 	request := job.GetRequest()
 	sync := request.GetSync()
 	lockedInfo := sync.GetLockedInfo()
@@ -1097,11 +1086,10 @@ func (r *S3Client) abortDownload(ctx context.Context, job *beeremote.Job, workRe
 
 	// The job's lock tells its file apart from one a user put at the path after the lock was
 	// released or cleared by hand.
-	locked, lockedErr := r.isContentLocked(ctx, request.Path)
-	if lockedErr != nil {
-		return fmt.Errorf("unable to determine whether the file is still locked for this job: %w", lockedErr)
+	if contentLock.Err != nil {
+		return fmt.Errorf("unable to determine whether the file is still locked for this job: %w", contentLock.Err)
 	}
-	if !locked {
+	if !contentLock.Held {
 		// A missing file is never locked, so this also keeps the abort from recreating a file that
 		// was removed.
 		return

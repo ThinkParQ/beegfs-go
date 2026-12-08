@@ -633,15 +633,17 @@ func TestWorkResultsForRST(t *testing.T) {
 	})
 }
 
-// completeRecorder is an RST that counts the finishes and aborts Complete asks it for. The embedded
-// Provider is nil, so any other call panics.
+// completeRecorder is an RST that counts the finishes and aborts Complete asks it for, and keeps the
+// content lock of the last call. The embedded Provider is nil, so any other call panics.
 type completeRecorder struct {
 	rst.Provider
-	finishes int
-	aborts   int
+	finishes    int
+	aborts      int
+	contentLock rst.ContentLock
 }
 
-func (r *completeRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error {
+func (r *completeRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock rst.ContentLock) error {
+	r.contentLock = contentLock
 	if abort {
 		r.aborts++
 		return nil
@@ -652,7 +654,7 @@ func (r *completeRecorder) CompleteWorkRequests(ctx context.Context, job *beerem
 
 // TestCompleteRequiresContentLock checks that a sync job is finished only while its file holds the
 // content lock, whatever state its work ended in. Otherwise the RST is not called, so the user
-// decides.
+// decides. An abort always reaches the RST, with the lock as Complete read it.
 func TestCompleteRequiresContentLock(t *testing.T) {
 	newJob := func(state flex.Work_State, sync bool) *Job {
 		request := &beeremote.JobRequest{Path: "/file", RemoteStorageTarget: 1}
@@ -668,17 +670,17 @@ func TestCompleteRequiresContentLock(t *testing.T) {
 				Status: &flex.Work_Status{State: state}}}},
 		}
 	}
-	lockCheck := func(locked bool, err error) (isContentLockedFn, *int) {
+	lockCheck := func(contentLock rst.ContentLock) (readContentLockFn, *int) {
 		calls := 0
-		return func(context.Context, string) (bool, error) {
+		return func(context.Context, string) rst.ContentLock {
 			calls++
-			return locked, err
+			return contentLock
 		}, &calls
 	}
 
 	t.Run("a locked file is finished", func(t *testing.T) {
 		client := &completeRecorder{}
-		check, _ := lockCheck(true, nil)
+		check, _ := lockCheck(rst.ContentLock{Held: true})
 
 		require.NoError(t, newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check))
 
@@ -688,7 +690,7 @@ func TestCompleteRequiresContentLock(t *testing.T) {
 
 	t.Run("an unlocked file neither finishes nor aborts", func(t *testing.T) {
 		client := &completeRecorder{}
-		check, _ := lockCheck(false, nil)
+		check, _ := lockCheck(rst.ContentLock{})
 
 		err := newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check)
 
@@ -697,9 +699,20 @@ func TestCompleteRequiresContentLock(t *testing.T) {
 		assert.Zero(t, client.aborts)
 	})
 
+	t.Run("a missing file neither finishes nor aborts", func(t *testing.T) {
+		client := &completeRecorder{}
+		check, _ := lockCheck(rst.ContentLock{Missing: true})
+
+		err := newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check)
+
+		require.ErrorContains(t, err, "no longer exists")
+		assert.Zero(t, client.finishes)
+		assert.Zero(t, client.aborts)
+	})
+
 	t.Run("a lock check that fails neither finishes nor aborts", func(t *testing.T) {
 		client := &completeRecorder{}
-		check, _ := lockCheck(false, errors.New("meta unreachable"))
+		check, _ := lockCheck(rst.ContentLock{Err: errors.New("meta unreachable")})
 
 		err := newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check)
 
@@ -714,7 +727,7 @@ func TestCompleteRequiresContentLock(t *testing.T) {
 			job.WorkResults["0"].WorkResult.Parts = []*flex.Work_Part{{PartNumber: 1}, {PartNumber: 2}}
 			return job
 		}
-		check, calls := lockCheck(true, nil)
+		check, calls := lockCheck(rst.ContentLock{Held: true})
 
 		client := &completeRecorder{}
 		require.ErrorContains(t, newMismatched().Complete(context.Background(), client, false, check), "this is a bug")
@@ -722,13 +735,13 @@ func TestCompleteRequiresContentLock(t *testing.T) {
 
 		require.NoError(t, newMismatched().Complete(context.Background(), client, true, check))
 		assert.Equal(t, 1, client.aborts)
-		assert.Zero(t, *calls)
+		assert.Equal(t, 1, *calls, "only the abort reads the lock")
 	})
 
 	t.Run("a finish of work that did not complete also needs the lock", func(t *testing.T) {
 		for _, state := range []flex.Work_State{flex.Work_FAILED, flex.Work_CANCELLED, flex.Work_UNKNOWN} {
 			client := &completeRecorder{}
-			check, calls := lockCheck(false, nil)
+			check, calls := lockCheck(rst.ContentLock{})
 
 			err := newJob(state, true).Complete(context.Background(), client, false, check)
 
@@ -738,17 +751,35 @@ func TestCompleteRequiresContentLock(t *testing.T) {
 		}
 	})
 
-	t.Run("the lock is not checked when the job is not finished", func(t *testing.T) {
+	t.Run("an abort reaches the RST with the lock as read", func(t *testing.T) {
+		checkErr := errors.New("meta unreachable")
 		for name, tc := range map[string]struct {
-			job   *Job
-			abort bool
+			read rst.ContentLock
+			want rst.ContentLock
 		}{
-			"abort":                  {job: newJob(flex.Work_COMPLETED, true), abort: true},
-			"a job that is not sync": {job: newJob(flex.Work_COMPLETED, false)},
+			"held":         {read: rst.ContentLock{Held: true}, want: rst.ContentLock{Held: true}},
+			"not held":     {read: rst.ContentLock{}, want: rst.ContentLock{}},
+			"missing":      {read: rst.ContentLock{Missing: true}, want: rst.ContentLock{Missing: true}},
+			"check failed": {read: rst.ContentLock{Held: true, Missing: true, Err: checkErr}, want: rst.ContentLock{Err: checkErr}},
 		} {
-			check, calls := lockCheck(false, nil)
-			require.NoError(t, tc.job.Complete(context.Background(), &completeRecorder{}, tc.abort, check), name)
-			assert.Zero(t, *calls, name)
+			client := &completeRecorder{}
+			check, calls := lockCheck(tc.read)
+
+			require.NoError(t, newJob(flex.Work_CANCELLED, true).Complete(context.Background(), client, true, check), name)
+
+			assert.Equal(t, 1, *calls, name)
+			assert.Equal(t, 1, client.aborts, name)
+			assert.Equal(t, tc.want, client.contentLock, "a failed check never reads as held or missing: "+name)
+		}
+	})
+
+	t.Run("a job that is not sync is not checked", func(t *testing.T) {
+		for _, abort := range []bool{false, true} {
+			client := &completeRecorder{}
+			check, calls := lockCheck(rst.ContentLock{})
+			require.NoError(t, newJob(flex.Work_COMPLETED, false).Complete(context.Background(), client, abort, check))
+			assert.Zero(t, *calls)
+			assert.Equal(t, rst.ContentLock{}, client.contentLock)
 		}
 	})
 }
