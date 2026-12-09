@@ -4628,6 +4628,38 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 		assert.Equal(t, 1, recorder.aborts)
 	})
 
+	t.Run("only the first refusal on a path is a warning", func(t *testing.T) {
+		m, _ := newManager(t, flex.SyncJob_UPLOAD, answerCancelled)
+		core, observed := observer.New(zapcore.DebugLevel)
+		m.log = &logger.Logger{Logger: zap.New(core)}
+		refusals := func(level zapcore.Level) int {
+			n := 0
+			for _, entry := range observed.FilterMessage("refusing a work result whose parts do not match the job's segments").All() {
+				if entry.Level == level {
+					n++
+				}
+			}
+			return n
+		}
+
+		// A node resends its refused report. A report from the other request sets the job back to
+		// RUNNING in between, and then that request's own copy is refused too.
+		require.Error(t, m.UpdateWork(report("0", flex.Work_RUNNING, staleSegment)))
+		require.Error(t, m.UpdateWork(report("0", flex.Work_RUNNING, staleSegment)))
+		require.NoError(t, m.UpdateWork(report("1", flex.Work_RUNNING, segments[1])))
+		require.Error(t, m.UpdateWork(report("0", flex.Work_COMPLETED, staleSegment)))
+		require.Error(t, m.UpdateWork(report("1", flex.Work_RUNNING, staleSegment)))
+
+		assert.Equal(t, 1, refusals(zapcore.WarnLevel))
+		assert.Equal(t, 3, refusals(zapcore.DebugLevel))
+
+		// Once a matching report replaced the only refused result, a new refusal warns again.
+		require.NoError(t, m.UpdateWork(report("0", flex.Work_RUNNING, segments[0])))
+		require.NoError(t, m.UpdateWork(report("1", flex.Work_RUNNING, segments[1])))
+		require.Error(t, m.UpdateWork(report("1", flex.Work_RUNNING, staleSegment)))
+		assert.Equal(t, 2, refusals(zapcore.WarnLevel))
+	})
+
 	t.Run("a matching report replaces the refused one and the job finishes", func(t *testing.T) {
 		m, recorder := newManager(t, flex.SyncJob_UPLOAD, answerCancelled)
 

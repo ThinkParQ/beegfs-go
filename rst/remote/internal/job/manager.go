@@ -45,6 +45,11 @@ var (
 	attrReason    = attribute.Key("reason")
 )
 
+// refusedResultMessage starts the message of a work result that refuseMismatchedWorkResult recorded
+// in place of a report whose parts do not match the request's segment. The result keeps it until a
+// matching report for the same request replaces it, so it also marks a refusal already logged.
+const refusedResultMessage = "a node reported parts that do not match this request's segment"
+
 // eventTypeLastWriterClosed is the canonical event.type attribute value for LAST_WRITER_CLOSED
 // events. The pending sync tracker has no event object of its own, so the recorder it is handed is
 // pre-bound to this value (see NewManager) — keeping its labels identical to dispatchLastWriterClosed.
@@ -1746,10 +1751,24 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 // reaches the copy, or until the job ends CANCELLED or COMPLETED and UpdateWork drops the report.
 //
 // A later matching report for the same request replaces the UNKNOWN result as usual.
+//
+// Only the first refusal on the job's path logs a warning. Later ones log at debug level, until
+// every refused result was replaced.
 func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismatch error) {
 	requestID := report.GetRequestId()
 	rstID := job.Request.GetRemoteStorageTarget()
-	m.log.Warn("refusing a work result whose parts do not match the job's segments",
+	// A node resends a refused report until a cancel stops its copy, and each request of the job
+	// may have its own copy. So only the first refusal on the job's path is a warning, and the
+	// ones after it are logged for debugging. The job's own state is no guide here, because a
+	// report from another request can set it back to RUNNING.
+	logRefusal := m.log.Warn
+	for _, result := range job.WorkResults {
+		if result.Status().GetState() == flex.Work_UNKNOWN && strings.HasPrefix(result.Status().GetMessage(), refusedResultMessage) {
+			logRefusal = m.log.Debug
+			break
+		}
+	}
+	logRefusal("refusing a work result whose parts do not match the job's segments",
 		zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", job.Request.GetPath()), zap.Error(mismatch))
 
 	entry := job.WorkResults[requestID]
@@ -1764,7 +1783,7 @@ func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismat
 	}
 	recorded.Status = &flex.Work_Status{
 		State:   flex.Work_UNKNOWN,
-		Message: "a node reported parts that do not match this request's segment, so it may run a copy of the request from before a remote restart: " + mismatch.Error(),
+		Message: refusedResultMessage + ", so it may run a copy of the request from before a remote restart: " + mismatch.Error(),
 	}
 	entry.WorkResult = recorded
 	job.WorkResults[requestID] = entry
