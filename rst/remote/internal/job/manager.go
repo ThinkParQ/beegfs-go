@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/rst"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/ctl/entry"
+	"github.com/thinkparq/beegfs-go/rst/remote/internal/worker"
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/workermgr"
 	"github.com/thinkparq/beegfs-go/watch/pkg/dispatch"
 	"github.com/thinkparq/protobuf/go/beeremote"
@@ -131,6 +133,9 @@ type Config struct {
 	RequestQueueDepth   int `mapstructure:"request-queue-depth"`
 	MinJobEntriesPerRST int `mapstructure:"min-job-entries-per-rst"`
 	MaxJobEntriesPerRST int `mapstructure:"max-job-entries-per-rst"`
+	// CancelResumeTimeout is how long remote waits at startup for the nodes of a cancel that was
+	// interrupted by a restart, before it resumes that cancel. See resumeCancels.
+	CancelResumeTimeout stdtime.Duration `mapstructure:"cancel-resume-timeout"`
 }
 
 type Manager struct {
@@ -156,6 +161,12 @@ type Manager struct {
 	// pendingSyncGaugeReg is the registration for the remote.dispatch.pending_sync observable gauge
 	// callback; it is unregistered on Stop().
 	pendingSyncGaugeReg metric.Registration
+	// cancelsMu guards cancelsInFlight.
+	cancelsMu sync.Mutex
+	// cancelsInFlight names the CANCELLING jobs whose cancel is running, see pendingCancel. A
+	// CANCELLING job missing from it belongs to a cancel that stopped before it decided how the
+	// job ends, for example because remote restarted. The next cancel of that job takes it over.
+	cancelsInFlight map[cancelKey]struct{}
 }
 
 type managerOptConfig struct {
@@ -263,8 +274,9 @@ func NewManager(log *logger.Logger, config Config, workerManager *workermgr.Mana
 }
 
 // Start initializes the path database, then starts a goroutine running the scheduler that syncs
-// files with their remote targets once their cooldown period expires. The goroutine closes the path
-// database when the manager is stopped.
+// files with their remote targets once their cooldown period expires. Another goroutine resumes the
+// cancels a restart interrupted, see resumeCancels. The path database is closed when the manager is
+// stopped and both goroutines have returned.
 func (m *Manager) Start() error {
 	pathDBOpts := badger.DefaultOptions(m.config.PathDBPath)
 	pathDBOpts = pathDBOpts.WithLogger(logger.NewBadgerLoggerBridge("pathDB", m.log.Logger))
@@ -274,11 +286,15 @@ func (m *Manager) Start() error {
 	}
 	m.pathStore = pathStore
 
+	var resuming sync.WaitGroup
+	resuming.Go(m.resumeCancels)
+
 	m.log.Info("now accepting job requests and work responses")
 	m.wg.Go(func() {
 		// Run blocks until m.ctx is cancelled.
 		m.pendingSync.Run(m.ctx)
 		m.log.Info("shutting down because the app is shutting down")
+		resuming.Wait()
 		if err := closePathDB(); err != nil {
 			m.log.Error("encountered an error shutting down JobMgr", zap.Error(err))
 		}
@@ -797,7 +813,12 @@ func (m *Manager) SubmitJobRequest(jr *beeremote.JobRequest, originNodeID string
 			}
 
 			if conflict.jobsMatch {
-				if conflict.isActive {
+				if conflict.job.InCancellingState() {
+					// The equivalent job is ending, so it is not the answer to this request. The
+					// request can be retried once the cancel decides how the job ends.
+					m.log.Debug("an equivalent job is being cancelled, so the requested job is blocked until the cancel ends", zap.Any("conflictingJob", conflict.job))
+					conflictErr = fmt.Errorf("%w: job %s for RST %d is being cancelled for %s (retry once the cancel ends)", rst.ErrJobBlockedByActiveJob, conflict.job.GetId(), conflict.job.effectiveRST(), job.GetRequest().GetPath())
+				} else if conflict.isActive {
 					request := job.GetRequest()
 					// Force asks for a new transfer. Reporting the active job as already existing
 					// would hide that no new transfer started, so refuse the request instead.
@@ -1126,9 +1147,10 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 		return nil, fmt.Errorf("no new job state specified (probably this indicates a bug in the caller)")
 	}
 
-	pathEntry, releasePath, err := m.pathStore.GetAndLockEntry(jobUpdate.GetPath())
+	path := jobUpdate.GetPath()
+	pathEntry, releasePath, err := m.pathStore.GetAndLockEntry(path)
 	if err != nil {
-		return nil, fmt.Errorf("error getting jobs for path %s: %w", jobUpdate.GetPath(), err)
+		return nil, fmt.Errorf("error getting jobs for path %s: %w", path, err)
 	}
 
 	// WARNING: releasePath() is not called using a defer so we can adjust how it is called below
@@ -1137,9 +1159,6 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 	// If we've been asked to delete jobs, after we verify they are in a terminal state and
 	// deletion is allowed, we'll mark them for deletion.
 	var jobsSafeToDelete []string
-	if jobUpdate.GetNewState() == beeremote.UpdateJobsRequest_DELETED {
-		jobsSafeToDelete = make([]string, 0)
-	}
 
 	// response contains results from updates that occur in this function from this point onwards.
 	response := beeremote.UpdateJobsResponse_builder{
@@ -1150,98 +1169,124 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 		Results: make([]*beeremote.JobResult, 0),
 	}.Build()
 
-	// attemptToClearLock is set when an update leaves a job COMPLETED or CANCELLED. The release
-	// itself runs just before the path entry is committed, while the entry is still held. Run any
-	// later, a SubmitJob for the same path could record a job and take the lock in between, and the
-	// release would check a map that no longer matches the entry.
-	attemptToClearLock := false
-	releaseUnusedFileLock := func() {
-		if !attemptToClearLock {
-			return
-		}
+	// targets are the IDs of the jobs to update, in the order their results are returned.
+	var targets []string
+	if jobUpdate.HasJobId() {
+		// Just check if a single job for this path needs to be updated:
 		if job, ok := pathEntry.Value[jobUpdate.GetJobId()]; ok {
-			if job.Request.HasBuilder() {
-				return
+			if jobUpdate.GetRemoteTargets() == nil || jobUpdate.GetRemoteTargets()[job.GetRequest().GetRemoteStorageTarget()] {
+				targets = append(targets, job.GetId())
+			} else {
+				response.SetOk(false)
+				response.SetMessage(fmt.Sprintf("job ID %s for path %s is not for any of the specified remote targets %+v", jobUpdate.GetJobId(), path, jobUpdate.GetRemoteTargets()))
 			}
-		}
-
-		_, err := m.releaseUnusedFileLockFn(jobUpdate.GetPath(), pathEntry.Value)
-		if err != nil {
+		} else {
 			response.SetOk(false)
-			response.SetMessage(appendMessage(response.Message, "unable to clear lock: "+err.Error()))
+			response.SetMessage(fmt.Sprintf("job ID %s does not exist for path %s", jobUpdate.GetJobId(), path))
+		}
+	} else {
+		// Otherwise check all the jobs for this path to see if they need an update:
+		for _, job := range pathEntry.Value {
+			if jobUpdate.GetRemoteTargets() != nil && !jobUpdate.GetRemoteTargets()[job.GetRequest().GetRemoteStorageTarget()] {
+				continue
+			}
+			targets = append(targets, job.GetId())
 		}
 	}
 
-	// applyUpdate is the common way to apply the update to a particular job and modify the response
-	// with the result. Most of the heavy lifting is done by updateJobState(). This could
-	// potentially be made into a standalone function if it ever needs to be reused elsewhere.
-	applyUpdate := func(job *Job) {
-		// Attempt to apply the requested update.
-		success, safeToDelete, newMessage := m.updateJobState(job, jobUpdate.GetNewState(), jobUpdate.GetForceUpdate(), false)
+	// recordResult adds the outcome of one job's update to the response. Results are kept in the
+	// order of targets, because a cancel that waits for the nodes records its result last.
+	results := make([]*beeremote.JobResult, len(targets))
+	recordResult := func(index int, job *Job, success bool, safeToDelete bool, message string) {
 		// If anything goes wrong the overall response should be !ok. If the response is already !ok
 		// from some other job, don't overwrite it:
 		response.SetOk(success && response.GetOk())
-		if newMessage != "" {
-			response.SetMessage(appendMessage(response.GetMessage(), newMessage))
+		if message != "" {
+			response.SetMessage(appendMessage(response.GetMessage(), message))
 		}
 		// Only if the user requested a deletion and the job is safe to delete mark it for deletion:
 		if jobUpdate.GetNewState() == beeremote.UpdateJobsRequest_DELETED && safeToDelete {
 			jobsSafeToDelete = append(jobsSafeToDelete, job.GetId())
 		}
 		// We must always return results.
-		response.SetResults(append(response.GetResults(), beeremote.JobResult_builder{
+		results[index] = beeremote.JobResult_builder{
 			Job:          job.Get(),
 			WorkRequests: rst.RecreateWorkRequests(job.Get(), job.GetSegments()),
 			WorkResults:  getProtoWorkResults(job.WorkResults),
-		}.Build()))
+		}.Build()
 	}
 
-	// Handle different ways to query the job(s) to update:
-	if jobUpdate.HasJobId() {
-		// Just check if a single job for this path needs to be updated:
-		if job, ok := pathEntry.Value[jobUpdate.GetJobId()]; ok {
-			if jobUpdate.GetRemoteTargets() == nil || func() bool {
-				_, ok := jobUpdate.GetRemoteTargets()[job.GetRequest().GetRemoteStorageTarget()]
-				if !ok {
-					response.SetOk(false)
-					response.SetMessage(fmt.Sprintf("job ID %s for path %s is not for any of the specified remote targets %+v", jobUpdate.GetJobId(), jobUpdate.GetPath(), jobUpdate.GetRemoteTargets()))
-				}
-				return ok
-			}() {
-				applyUpdate(job)
-				if job.Status.State == beeremote.Job_COMPLETED || job.Status.State == beeremote.Job_CANCELLED {
-					attemptToClearLock = true
-				}
-			}
-		} else {
-			response.SetOk(false)
-			response.SetMessage(fmt.Sprintf("job ID %s does not exist for path %s", jobUpdate.GetJobId(), jobUpdate.GetPath()))
+	var pending []*pendingCancel
+	pendingIndex := make(map[string]int)
+	for i, jobID := range targets {
+		job := pathEntry.Value[jobID]
+		success, safeToDelete, message, cancel := m.updateJobState(path, job, jobUpdate.GetNewState(), jobUpdate.GetForceUpdate(), false)
+		if cancel != nil {
+			pending = append(pending, cancel)
+			pendingIndex[jobID] = i
+			continue
 		}
-	} else {
-		// Otherwise check all the jobs for this path to see if they need an update:
+		recordResult(i, job, success, safeToDelete, message)
+	}
+
+	// finishUpdate runs once every target has its outcome, while the path entry is held and just
+	// before it is committed. It deletes the jobs marked for deletion, and clears the content lock
+	// when the update left the newest target COMPLETED or CANCELLED. Run any later, a SubmitJob for
+	// the same path could record a job and take the lock in between, and the release would check a
+	// map that no longer matches the entry.
+	finishUpdate := func(jobs map[string]*Job) {
+		response.SetResults(slices.DeleteFunc(results, func(result *beeremote.JobResult) bool { return result == nil }))
+
 		var lastTerminalJob *Job
-		for _, job := range pathEntry.Value {
-			if jobUpdate.GetRemoteTargets() != nil && !jobUpdate.GetRemoteTargets()[job.GetRequest().GetRemoteStorageTarget()] {
+		for _, jobID := range targets {
+			job, ok := jobs[jobID]
+			if !ok {
 				continue
 			}
-			applyUpdate(job)
 			if job.InTerminalState() && (lastTerminalJob == nil || job.Status.Updated.AsTime().Compare(lastTerminalJob.Status.Updated.AsTime()) > 0) {
 				lastTerminalJob = job
 			}
 		}
-		if lastTerminalJob != nil && (lastTerminalJob.Status.State == beeremote.Job_COMPLETED || lastTerminalJob.Status.State == beeremote.Job_CANCELLED) {
-			attemptToClearLock = true
-		}
-	}
 
-	// Handle when additional cleanup is needed as part of deleting jobs:
-	if jobUpdate.GetNewState() == beeremote.UpdateJobsRequest_DELETED {
 		for _, deletedJobID := range jobsSafeToDelete {
-			delete(pathEntry.Value, deletedJobID)
+			delete(jobs, deletedJobID)
+		}
+
+		if lastTerminalJob == nil || (lastTerminalJob.Status.State != beeremote.Job_COMPLETED && lastTerminalJob.Status.State != beeremote.Job_CANCELLED) {
+			return
+		}
+		if job, ok := jobs[jobUpdate.GetJobId()]; ok && job.Request.HasBuilder() {
+			return
+		}
+		if _, err := m.releaseUnusedFileLockFn(path, jobs); err != nil {
+			response.SetOk(false)
+			response.SetMessage(appendMessage(response.Message, "unable to clear lock: "+err.Error()))
 		}
 	}
 
-	releaseUnusedFileLock()
+	if len(pending) > 0 {
+		// Commit CANCELLING before any node is asked, so a restart resumes these cancels.
+		if err := releasePath(); err != nil {
+			m.releaseCancels(pending)
+			return nil, fmt.Errorf("unable to commit and release entry for path %s (try again): %w", path, err)
+		}
+		err := m.finishPendingCancels(path, pending, func(jobs map[string]*Job, outcomes map[string]cancelOutcome) {
+			for jobID, outcome := range outcomes {
+				recordResult(pendingIndex[jobID], jobs[jobID], outcome.success, outcome.safeToDelete, outcome.message)
+			}
+			if len(outcomes) != len(pending) {
+				response.SetOk(false)
+				response.SetMessage(appendMessage(response.GetMessage(), "a job changed while its cancel waited for the worker nodes (this is a bug)"))
+			}
+			finishUpdate(jobs)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return response, nil
+	}
+
+	finishUpdate(pathEntry.Value)
 
 	if jobUpdate.GetNewState() == beeremote.UpdateJobsRequest_DELETED && len(pathEntry.Value) == 0 {
 		// Only clean up the path entry if there are no more jobs left for it.
@@ -1252,7 +1297,7 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 		if err != nil {
 			// If an error happens here we don't want to actually return the response since we
 			// don't know if the path entry was actually deleted.
-			return nil, fmt.Errorf("no jobs should remain for path %s but was unable to remove the path entry (try again): %w", jobUpdate.GetPath(), err)
+			return nil, fmt.Errorf("no jobs should remain for path %s but was unable to remove the path entry (try again): %w", path, err)
 		}
 	} else {
 		err = releasePath()
@@ -1260,7 +1305,7 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 			// If an error happens here we don't want to actually return a response since we
 			// don't know if the path entry was actually updated. Most likely it still reflects
 			// the previous state.
-			return nil, fmt.Errorf("unable to commit and release entry for path %s (try again): %w", jobUpdate.GetPath(), err)
+			return nil, fmt.Errorf("unable to commit and release entry for path %s (try again): %w", path, err)
 		}
 	}
 
@@ -1269,15 +1314,22 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 
 // updateJobState takes an already locked job and and will attempt to apply newState. The job will
 // be directly updated with the result of the operation. It is the callers responsibility to release
-// the lock on the job. It returns success only if the new state was definitively applied, if the
-// update was forced, or if a cancel found that every work request had already completed. That last
-// job is finished and ends COMPLETED or OFFLOADED, see finishJobCompletedBeforeCancel. If it
-// returns !success, the job state was updated (but not to the desired
-// state), and the job and/or work request status messages will be updated directly. If it returns
-// !success but the job state was not updated (perhaps because the new state is invalid), it returns
-// a message that should be included in the overall UpdateJobResponse to help a user understand why
-// the new state could not be applied. For example if a job was deleted but hasn't yet reached a
-// terminal state.
+// the lock on the job. path is the key of the path entry that holds the job.
+//
+// A cancel that must stop the job's work on the worker nodes is not finished here. The job becomes
+// CANCELLING and updateJobState returns a pendingCancel. The caller commits the path entry,
+// releases its lock, and passes the pendingCancel to finishPendingCancels, which decides how the
+// job ends. The other return values are then unused. Every other update returns a nil
+// pendingCancel.
+//
+// It returns success only if the new state was definitively applied, if the update was forced, or
+// if a cancel found that every work request had already completed. That last job is finished and
+// ends COMPLETED or OFFLOADED, see finishJobCompletedBeforeCancel. If it returns !success, the job
+// state was updated (but not to the desired state), and the job and/or work request status messages
+// will be updated directly. If it returns !success but the job state was not updated (perhaps
+// because the new state is invalid), it returns a message that should be included in the overall
+// UpdateJobResponse to help a user understand why the new state could not be applied. For example
+// if a job was deleted but hasn't yet reached a terminal state.
 //
 // If the update was forced it will always return success and safeToDelete to ensure the caller can
 // always delete the job from the internal DB, at the risk of not fully cleaning up the job (e.g.,
@@ -1294,25 +1346,20 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 // may-or-may not be supported in an idempotent manner (i.e., an error may be returned).
 //
 // A cancel runs the RST abort, which undoes the job's changes from its request and work results and
-// is safe to repeat. Two kinds of job differ:
+// is safe to repeat. Some jobs are cancelled here at once, because no node has work to stop:
 //   - A reserved job is cancelled only when forced, or when releaseReservation says its bulk
 //     operation is ending. It has no work requests to stop, and the abort undoes whatever its
 //     claimer already changed.
+//   - A FAILED job, unless the cancel is forced. Its work requests are no longer scheduled.
 //   - A job whose request reported that nothing was changed is cancelled without the abort. See
 //     generationChangedNothing.
 //
-// When the abort fails, a forced cancel still moves the job to CANCELLED and leaves the file as it
-// is. Otherwise the job is FAILED, keeps the content lock, and the cancel can be repeated.
-//
-// A cancel can lose the race with the job's work: a node answers COMPLETED before Remote has its
-// final result. If every request is then COMPLETED and the job's outcome is not yet decided (see
-// finishNotAttempted), the job is finished as UpdateWork would finish it. A forced cancel then also
-// aborts it and ends CANCELLED, as it would for a job that already completed.
+// A cancel of a CANCELLING job does not start a second cancel, see joinCancel.
 //
 // IMPORTANT: This should only be used when the state of a job's work requests need to be modified
 // on the assigned worker nodes. Results that worker nodes report on their own are handled by
 // UpdateWork().
-func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_NewState, forceUpdate bool, releaseReservation bool) (success bool, safeToDelete bool, message string) {
+func (m *Manager) updateJobState(path string, job *Job, newState beeremote.UpdateJobsRequest_NewState, forceUpdate bool, releaseReservation bool) (success bool, safeToDelete bool, message string, pending *pendingCancel) {
 	status := job.GetStatus()
 	state := status.GetState()
 	initialState := state
@@ -1327,7 +1374,7 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 	}()
 
 	if (state == beeremote.Job_COMPLETED || state == beeremote.Job_OFFLOADED) && !forceUpdate {
-		return true, false, fmt.Sprintf("rejecting update for completed job ID %s (use the force update flag to attempt anyway)", job.GetId())
+		return true, false, fmt.Sprintf("rejecting update for completed job ID %s (use the force update flag to attempt anyway)", job.GetId()), nil
 	}
 
 	if newState == beeremote.UpdateJobsRequest_DELETED {
@@ -1336,114 +1383,349 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 			status.SetUpdated(timestamppb.Now())
 		}()
 		if !job.InTerminalState() {
-			return false, false, fmt.Sprintf("unable to delete job %s because it has not reached a terminal state (cancel it first)", job.GetId())
+			return false, false, fmt.Sprintf("unable to delete job %s because it has not reached a terminal state (cancel it first)", job.GetId()), nil
 		}
 		status.SetMessage("job scheduled for deletion")
-		return true, true, ""
+		return true, true, "", nil
 	}
 
-	if newState == beeremote.UpdateJobsRequest_CANCELLED {
-		// Originally we would always attempt to verify the work requests were cancelled on the
-		// worker node, even if they were previously cancelled. However this isn't really necessary
-		// since unless the update is forced, the state of a job should never be cancelled unless
-		// the work requests were also cancelled. By now skipping this check unless the update is
-		// forced, we can optimized for the normal scenario where someone wants to quickly verify
-		// there are no active jobs running for some (possibly large) number of paths.
-		//
-		// That said the forceUpdate functionality is very overloaded since it forces the job state
-		// to to be cancelled even if we weren't actually able to cancel some part of the job. It
-		// relies on the user to careful examine the messages on the job and work requests to
-		// understand if the job was in fact full cancelled. It may be helpful in the future to add
-		// a way to retry cancelling already cancelled jobs, but return an error if something goes
-		// wrong and fail the job, instead of just logging warnings and updating the state anyway.
-		if state == beeremote.Job_CANCELLED && !forceUpdate {
-			return true, true, fmt.Sprintf("ignoring update for already cancelled job ID %s (use the force update flag to attempt anyway)", job.GetId())
-		}
-		if state == beeremote.Job_RESERVED && !forceUpdate && !releaseReservation {
-			return true, false, fmt.Sprintf("rejecting cancel for reserved job ID %s (use the force update flag to attempt anyway)", job.GetId())
-		}
+	if newState != beeremote.UpdateJobsRequest_CANCELLED {
+		return false, false, fmt.Sprintf("unable to update job %s, new state %s is not supported", job.Id, newState), nil
+	}
 
-		// When returning ensure the timestamp on the job state is updated.
-		defer func() {
-			status.SetUpdated(timestamppb.Now())
-		}()
+	// Originally we would always attempt to verify the work requests were cancelled on the
+	// worker node, even if they were previously cancelled. However this isn't really necessary
+	// since unless the update is forced, the state of a job should never be cancelled unless
+	// the work requests were also cancelled. By now skipping this check unless the update is
+	// forced, we can optimized for the normal scenario where someone wants to quickly verify
+	// there are no active jobs running for some (possibly large) number of paths.
+	//
+	// That said the forceUpdate functionality is very overloaded since it forces the job state
+	// to to be cancelled even if we weren't actually able to cancel some part of the job. It
+	// relies on the user to careful examine the messages on the job and work requests to
+	// understand if the job was in fact full cancelled. It may be helpful in the future to add
+	// a way to retry cancelling already cancelled jobs, but return an error if something goes
+	// wrong and fail the job, instead of just logging warnings and updating the state anyway.
+	if state == beeremote.Job_CANCELLED && !forceUpdate {
+		return true, true, fmt.Sprintf("ignoring update for already cancelled job ID %s (use the force update flag to attempt anyway)", job.GetId()), nil
+	}
+	if state == beeremote.Job_RESERVED && !forceUpdate && !releaseReservation {
+		return true, false, fmt.Sprintf("rejecting cancel for reserved job ID %s (use the force update flag to attempt anyway)", job.GetId()), nil
+	}
+	if state == beeremote.Job_CANCELLING {
+		return m.joinCancel(path, job, forceUpdate)
+	}
 
-		if generationChangedNothing(job.GetRequest()) {
-			// Such a job was never scheduled, so no node has work to stop. See
-			// generationChangedNothing for why it is not aborted.
-			status.SetState(beeremote.Job_CANCELLED)
-			status.SetMessage(appendMessage(status.GetMessage(), "cancelled without an RST abort because the request reported that nothing was changed"))
-			return true, true, ""
-		}
+	// When returning ensure the timestamp on the job state is updated.
+	defer func() {
+		status.SetUpdated(timestamppb.Now())
+	}()
 
-		// A reserved job has no work requests. Its claimer may already have changed the file, and
-		// the abort below undoes that from the locked info the reservation recorded. Neither is
-		// needed for a FAILED job unless the update is forced.
-		if state != beeremote.Job_RESERVED && (state != beeremote.Job_FAILED || forceUpdate) {
-			// If we're unable to definitively cancel on any node, success is set to false and the
-			// state of the job is failed.
-			job.WorkResults, success = m.workerManager.UpdateJob(workermgr.JobUpdate{
-				JobID:       job.GetId(),
-				WorkResults: job.WorkResults,
-				NewState:    flex.UpdateWorkRequest_CANCELLED,
-				RSTID:       job.Request.GetRemoteStorageTarget(),
-			})
-			m.stopStaleCopies(job)
-			if !success {
-				if !forceUpdate {
-					status.SetState(beeremote.Job_UNKNOWN)
-					status.SetMessage("unable to cancel job: unable to confirm work request(s) are no longer running on worker nodes (review work results for details and try again later)")
-					return false, false, ""
-				}
-				status.SetMessage("canceling job: unable to confirm work request(s) are no longer running on worker nodes (cancelling anyway because this is a forced update)")
-			} else if finishNotAttempted(state) && allWorkCompleted(job) {
-				// The cancel lost the race with the work.
-				finished, safeToDelete, message := m.finishJobCompletedBeforeCancel(job)
-				if !forceUpdate {
-					return finished, safeToDelete, message
-				}
-				// Forced: end the way a forced cancel of a completed job ends. The abort below
-				// finds nothing left to undo, or undoes what a failed finish left, and the job
-				// ends CANCELLED.
-			} else {
-				status.SetState(beeremote.Job_CANCELLED)
-				status.SetMessage("verified work requests are no longer running on any worker node")
-			}
-		} else if state == beeremote.Job_RESERVED {
+	if generationChangedNothing(job.GetRequest()) {
+		// Such a job was never scheduled, so no node has work to stop. See
+		// generationChangedNothing for why it is not aborted.
+		status.SetState(beeremote.Job_CANCELLED)
+		status.SetMessage(appendMessage(status.GetMessage(), "cancelled without an RST abort because the request reported that nothing was changed"))
+		return true, true, "", nil
+	}
+
+	// A reserved job has no work requests. Its claimer may already have changed the file, and
+	// the abort undoes that from the locked info the reservation recorded. A FAILED job has no
+	// scheduled work requests, so the nodes are only asked when the update is forced.
+	if state == beeremote.Job_RESERVED || (state == beeremote.Job_FAILED && !forceUpdate) {
+		if state == beeremote.Job_RESERVED {
 			status.SetMessage("reservation cancelled before it was claimed")
 		}
-
-		rstClient, ok := m.workerManager.RemoteStorageTargets[job.Request.GetRemoteStorageTarget()]
-		if !ok {
-			if forceUpdate {
-				status.SetState(beeremote.Job_CANCELLED)
-				status.SetMessage(appendMessage(status.GetMessage(), "unable to request the RST abort this job because the specified RST no longer exists (ignoring because this is a forced update)"))
-				return true, true, ""
-			}
-			status.SetState(beeremote.Job_FAILED)
-			status.SetMessage(appendMessage(status.GetMessage(), "unable to request the RST abort this job because the specified RST no longer exists (add it back or force the update to cancel the job anyway)"))
-			return false, false, ""
-		}
-
-		err := m.completeJob(job, rstClient, true)
-		if err != nil {
-			if forceUpdate {
-				status.SetState(beeremote.Job_CANCELLED)
-				status.SetMessage(appendMessage(status.GetMessage(), "error requesting the RST abort this job (ignoring because this is a forced update): "+err.Error()))
-				return true, true, ""
-			}
-			status.SetState(beeremote.Job_FAILED)
-			status.SetMessage(appendMessage(status.GetMessage(), "error requesting the RST abort this job (try again or force the update to cancel the job anyway): "+err.Error()))
-			return false, false, ""
-		}
-
-		status.SetState(beeremote.Job_CANCELLED)
-		status.SetMessage(appendMessage(status.GetMessage(), "successfully requested the RST abort this job"))
-		m.log.Debug("successfully updated job", zap.Any("job", job))
-		return true, true, ""
+		success, safeToDelete, message = m.abortCancelledJob(job, forceUpdate)
+		return success, safeToDelete, message, nil
 	}
 
-	return false, false, fmt.Sprintf("unable to update job %s, new state %s is not supported", job.Id, newState)
+	pending = m.claimCancel(path, job)
+	if pending == nil {
+		// Only a CANCELLING job can have a cancel in flight, and that state returned above.
+		return false, false, fmt.Sprintf("a cancel is already in progress for job %s, but the job is %s (this is a bug)", job.GetId(), state), nil
+	}
+	job.cancel = cancelRecord{From: state, Forced: forceUpdate}
+	status.SetState(beeremote.Job_CANCELLING)
+	status.SetMessage("cancelling: stopping the job's work requests on the worker nodes")
+	return false, false, "", pending
+}
+
+// cancelKey names one job across every path entry.
+type cancelKey struct {
+	path  string
+	jobID string
+}
+
+// pendingCancel is a cancel of a job whose work requests may be running on the worker nodes. It
+// runs in three steps, so no step calls a node while it holds the path lock:
+//  1. updateJobState moves the job to CANCELLING while the path lock is held, and the caller
+//     commits that. A CANCELLING job is active, so no conflicting job can start on the path.
+//     Reports from the nodes are still recorded, but only the cancel decides how the job ends.
+//  2. cancelOnNodes asks the nodes to stop the job's work requests, without the path lock. A node
+//     answering a cancel may wait for its worker, and the worker may be waiting to report to
+//     remote. That report needs the path lock, so holding it here could stall both until an RPC
+//     timeout.
+//  3. finishCancel takes the path lock again, merges the nodes' answers with the results recorded
+//     meanwhile, and decides how the job ends.
+//
+// A cancel is in flight from step 1 until step 3 has run, see Manager.cancelsInFlight.
+type pendingCancel struct {
+	key   cancelKey
+	rstID uint32
+	// sent is a copy of the job's results when step 1 ran. Step 2 updates it with the nodes'
+	// answers. It is a copy because the job's own results may change during step 2.
+	sent map[string]worker.WorkResult
+	// sentParts are the parts of each result in sent, before the nodes answered. Step 3 uses them
+	// to tell whether a node's answer carried parts of its own.
+	sentParts map[string][]*flex.Work_Part
+}
+
+// cancelOutcome is how one pending cancel ended, as updateJobState would return it.
+type cancelOutcome struct {
+	success      bool
+	safeToDelete bool
+	message      string
+}
+
+// claimCancel marks the cancel of job as in flight and returns it as a pendingCancel, holding a
+// copy of the job's results. It returns nil when a cancel of job is already in flight. The caller
+// must hold the path lock of path, the key of the path entry that holds job.
+func (m *Manager) claimCancel(path string, job *Job) *pendingCancel {
+	key := cancelKey{path: path, jobID: job.GetId()}
+	m.cancelsMu.Lock()
+	defer m.cancelsMu.Unlock()
+	if _, ok := m.cancelsInFlight[key]; ok {
+		return nil
+	}
+	if m.cancelsInFlight == nil {
+		m.cancelsInFlight = make(map[cancelKey]struct{})
+	}
+	m.cancelsInFlight[key] = struct{}{}
+
+	pending := &pendingCancel{
+		key:       key,
+		rstID:     job.Request.GetRemoteStorageTarget(),
+		sent:      make(map[string]worker.WorkResult, len(job.WorkResults)),
+		sentParts: make(map[string][]*flex.Work_Part, len(job.WorkResults)),
+	}
+	for requestID, result := range job.WorkResults {
+		if result.WorkResult != nil {
+			result.WorkResult = proto.Clone(result.WorkResult).(*flex.Work)
+			pending.sentParts[requestID] = result.WorkResult.GetParts()
+		}
+		pending.sent[requestID] = result
+	}
+	return pending
+}
+
+// releaseCancels marks the cancels in pending as no longer in flight. A job left CANCELLING is then
+// taken over by its next cancel.
+func (m *Manager) releaseCancels(pending []*pendingCancel) {
+	m.cancelsMu.Lock()
+	defer m.cancelsMu.Unlock()
+	for _, p := range pending {
+		delete(m.cancelsInFlight, p.key)
+	}
+}
+
+// joinCancel handles a cancel of a job that is already CANCELLING. It runs under the path lock.
+//   - When another cancel of the job is in flight, this cancel does not start a second one. A
+//     forced cancel makes the running one forced, because the running cancel reads the job's cancel
+//     record only once it has the nodes' answers. Either way it returns !success, because the job
+//     has not ended yet.
+//   - Otherwise the cancel that moved the job to CANCELLING stopped before it decided how the job
+//     ends, for example because remote restarted. This cancel takes it over with the same cancel
+//     record, forced when either cancel was, and returns it as a pendingCancel.
+func (m *Manager) joinCancel(path string, job *Job, forceUpdate bool) (success bool, safeToDelete bool, message string, pending *pendingCancel) {
+	pending = m.claimCancel(path, job)
+	if pending == nil {
+		if forceUpdate && !job.cancel.Forced {
+			job.cancel.Forced = true
+			return false, false, fmt.Sprintf("a cancel is already in progress for job ID %s and is now forced (check the job again once the cancel ends)", job.GetId()), nil
+		}
+		return false, false, fmt.Sprintf("a cancel is already in progress for job ID %s (check the job again once the cancel ends)", job.GetId()), nil
+	}
+	job.cancel.Forced = job.cancel.Forced || forceUpdate
+	return false, false, "", pending
+}
+
+// cancelOnNodes is step 2 of a pendingCancel. It asks the nodes to stop each work request in
+// pending.sent and records their answers there. It must run without the path lock.
+func (m *Manager) cancelOnNodes(pending *pendingCancel) {
+	pending.sent, _ = m.workerManager.UpdateJob(workermgr.JobUpdate{
+		JobID:       pending.key.jobID,
+		WorkResults: pending.sent,
+		NewState:    flex.UpdateWorkRequest_CANCELLED,
+		RSTID:       pending.rstID,
+	})
+}
+
+// finishPendingCancels runs steps 2 and 3 of the cancels that updateJobState left pending on path.
+// The caller must have committed the path entry and released its lock. Once every job's outcome is
+// decided, it calls finish with the path entry's jobs while it holds the lock, then commits the
+// entry. outcomes maps each pending job's ID to its outcome. A job that is no longer CANCELLING
+// has no outcome, which only a bug can cause.
+//
+// It returns an error when the path entry cannot be locked or committed again. Each job then stays
+// CANCELLING as last committed, and its next cancel takes it over.
+func (m *Manager) finishPendingCancels(path string, pending []*pendingCancel, finish func(jobs map[string]*Job, outcomes map[string]cancelOutcome)) error {
+	defer m.releaseCancels(pending)
+	for _, p := range pending {
+		m.cancelOnNodes(p)
+	}
+
+	pathEntry, commitAndRelease, err := m.pathStore.GetAndLockEntry(path)
+	if err != nil {
+		return fmt.Errorf("unable to record the outcome of cancelling jobs for path %s, they stay CANCELLING until they are cancelled again: %w", path, err)
+	}
+	outcomes := make(map[string]cancelOutcome, len(pending))
+	for _, p := range pending {
+		job, ok := pathEntry.Value[p.key.jobID]
+		if !ok || !job.InCancellingState() {
+			m.log.Error("a job changed while its cancel waited for the worker nodes (this is a bug)", zap.String("path", path), zap.String("jobID", p.key.jobID))
+			continue
+		}
+		success, safeToDelete, message := m.finishCancel(job, p)
+		outcomes[p.key.jobID] = cancelOutcome{success: success, safeToDelete: safeToDelete, message: message}
+	}
+	finish(pathEntry.Value, outcomes)
+	if err := commitAndRelease(); err != nil {
+		return fmt.Errorf("unable to commit and release entry for path %s, its cancelled jobs may stay CANCELLING until they are cancelled again: %w", path, err)
+	}
+	return nil
+}
+
+// finishCancel is step 3 of a pendingCancel. It runs under the path lock, once the nodes answered.
+// It decides how the job ends from the job's results and its cancel record:
+//   - The nodes' answers are merged with the results recorded meanwhile, see mergeCancelAnswers.
+//     An answer from a stale copy of a request is then recorded as stopped, with the segment's
+//     parts, see stopStaleCopies.
+//   - A work request that is neither CANCELLED nor COMPLETED may still be running. An unforced
+//     cancel then leaves the job UNKNOWN, so the cancel can be repeated. A forced cancel goes on.
+//   - A cancel can lose the race with the job's work: a node answers COMPLETED, or reports it,
+//     before Remote finished the job. If every request is then COMPLETED and the job's outcome
+//     was not decided before the cancel (see finishNotAttempted), the job is finished as UpdateWork
+//     would finish it. A forced cancel then also aborts it and ends CANCELLED, as it would for a
+//     job that already completed.
+//   - Otherwise the RST abort runs, see abortCancelledJob.
+func (m *Manager) finishCancel(job *Job, pending *pendingCancel) (success bool, safeToDelete bool, message string) {
+	status := job.GetStatus()
+	from := job.cancel.From
+	forceUpdate := job.cancel.Forced
+	job.cancel = cancelRecord{}
+
+	// Metrics count the job as ended when the cancel ends it, unless it had ended before.
+	defer func() {
+		if !isTerminalState(from) && isTerminalState(status.GetState()) {
+			m.recordJobTerminal(job, jobStateString(status.GetState()))
+		}
+		status.SetUpdated(timestamppb.Now())
+	}()
+
+	mergeCancelAnswers(job, pending)
+	m.stopStaleCopies(job)
+	if !allWorkStopped(job) {
+		if !forceUpdate {
+			status.SetState(beeremote.Job_UNKNOWN)
+			status.SetMessage("unable to cancel job: unable to confirm work request(s) are no longer running on worker nodes (review work results for details and try again later)")
+			return false, false, ""
+		}
+		status.SetMessage("canceling job: unable to confirm work request(s) are no longer running on worker nodes (cancelling anyway because this is a forced update)")
+	} else if finishNotAttempted(from) && allWorkCompleted(job) {
+		// The cancel lost the race with the work.
+		finished, safeToDelete, message := m.finishJobCompletedBeforeCancel(job)
+		if !forceUpdate {
+			return finished, safeToDelete, message
+		}
+		// Forced: end the way a forced cancel of a completed job ends. The abort below finds
+		// nothing left to undo, or undoes what a failed finish left, and the job ends CANCELLED.
+	} else {
+		status.SetMessage("verified work requests are no longer running on any worker node")
+	}
+	return m.abortCancelledJob(job, forceUpdate)
+}
+
+// mergeCancelAnswers puts the nodes' answers to a cancel into the job's results. The job's results
+// may have changed since the cancel copied them, because UpdateWork records reports while the job
+// is CANCELLING. For each work request:
+//   - A result recorded COMPLETED is kept when the answer is not COMPLETED, see
+//     workermgr.KeepRecordedCompleted. The node reported it after the cancel copied the results.
+//   - Otherwise the answer is taken, because the node gave it after the work request stopped, or
+//     the answer says that could not be confirmed.
+//   - An answer without parts of its own keeps the parts recorded now. Those are the parts the
+//     cancel copied, or newer ones a report brought.
+func mergeCancelAnswers(job *Job, pending *pendingCancel) {
+	for requestID, answer := range pending.sent {
+		recorded, ok := job.WorkResults[requestID]
+		if !ok {
+			job.WorkResults[requestID] = answer
+			continue
+		}
+		if recorded.Status().GetState() == flex.Work_COMPLETED && answer.Status().GetState() != flex.Work_COMPLETED {
+			workermgr.KeepRecordedCompleted(recorded, "node answered "+answer.Status().GetState().String())
+			continue
+		}
+		if answer.WorkResult != nil && partsEqual(answer.WorkResult.GetParts(), pending.sentParts[requestID]) {
+			answer.WorkResult.Parts = recorded.WorkResult.GetParts()
+		}
+		job.WorkResults[requestID] = answer
+	}
+}
+
+// partsEqual reports whether a and b hold equal parts in the same order.
+func partsEqual(a []*flex.Work_Part, b []*flex.Work_Part) bool {
+	return slices.EqualFunc(a, b, func(x *flex.Work_Part, y *flex.Work_Part) bool { return proto.Equal(x, y) })
+}
+
+// allWorkStopped reports whether every work request of the job is known to have stopped: CANCELLED
+// or COMPLETED. Any other state may still be running on a node.
+func allWorkStopped(job *Job) bool {
+	for _, result := range job.WorkResults {
+		switch result.Status().GetState() {
+		case flex.Work_CANCELLED, flex.Work_COMPLETED:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// abortCancelledJob runs the RST abort for a job a cancel ends. The abort undoes the job's changes
+// from its request and work results, and is safe to repeat. A successful abort leaves the job
+// CANCELLED. When the abort fails, or the job's RST no longer exists, a forced cancel still moves
+// the job to CANCELLED and leaves the file as it is. Otherwise the job is FAILED, keeps the content
+// lock, and the cancel can be repeated.
+func (m *Manager) abortCancelledJob(job *Job, forceUpdate bool) (success bool, safeToDelete bool, message string) {
+	status := job.GetStatus()
+	rstClient, ok := m.workerManager.RemoteStorageTargets[job.Request.GetRemoteStorageTarget()]
+	if !ok {
+		if forceUpdate {
+			status.SetState(beeremote.Job_CANCELLED)
+			status.SetMessage(appendMessage(status.GetMessage(), "unable to request the RST abort this job because the specified RST no longer exists (ignoring because this is a forced update)"))
+			return true, true, ""
+		}
+		status.SetState(beeremote.Job_FAILED)
+		status.SetMessage(appendMessage(status.GetMessage(), "unable to request the RST abort this job because the specified RST no longer exists (add it back or force the update to cancel the job anyway)"))
+		return false, false, ""
+	}
+
+	err := m.completeJob(job, rstClient, true)
+	if err != nil {
+		if forceUpdate {
+			status.SetState(beeremote.Job_CANCELLED)
+			status.SetMessage(appendMessage(status.GetMessage(), "error requesting the RST abort this job (ignoring because this is a forced update): "+err.Error()))
+			return true, true, ""
+		}
+		status.SetState(beeremote.Job_FAILED)
+		status.SetMessage(appendMessage(status.GetMessage(), "error requesting the RST abort this job (try again or force the update to cancel the job anyway): "+err.Error()))
+		return false, false, ""
+	}
+
+	status.SetState(beeremote.Job_CANCELLED)
+	status.SetMessage(appendMessage(status.GetMessage(), "successfully requested the RST abort this job"))
+	m.log.Debug("successfully updated job", zap.Any("job", job))
+	return true, true, ""
 }
 
 // finishNotAttempted reports whether a job in state has no decided outcome yet, so a cancel may finish
@@ -1581,6 +1863,12 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 	// and cannot send results. RecordWorkTransition handles non-terminal→terminal (WorkTerminal)
 	// and non-terminal→non-terminal (WorkActive) without double-counting terminal old states.
 	m.workerManager.RecordWorkTransition(oldWorkState, workResult.GetStatus().GetState(), job.Request.GetRemoteStorageTarget())
+
+	// A cancel owns a CANCELLING job and decides how it ends, see pendingCancel. The result is
+	// recorded so the cancel can use it, but the job's state is left alone.
+	if job.InCancellingState() {
+		return nil
+	}
 
 	allSameState := true
 	for _, workResult := range job.WorkResults {
@@ -1744,7 +2032,9 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 //     written to the file, so an abort must not read the request as never started and restore a
 //     download's old size and mtime over the written bytes.
 //   - The job becomes UNKNOWN, so the user sees why it stopped. A cancel of an UNKNOWN job stops the
-//     work on the nodes before the RST abort. A cancel of a FAILED job would skip the nodes.
+//     work on the nodes before the RST abort. A cancel of a FAILED job would skip the nodes. A
+//     CANCELLING job keeps its state, because its cancel already stops the work and decides how the
+//     job ends.
 //
 // A later report from another request may set the job back to RUNNING. The UNKNOWN result still
 // keeps it from finishing. UpdateWork answers with an error code that a node retries for its final
@@ -1791,6 +2081,9 @@ func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismat
 	if before != flex.Work_UNKNOWN {
 		m.workerManager.RecordWorkTransition(before, flex.Work_UNKNOWN, rstID)
 	}
+	if job.InCancellingState() {
+		return
+	}
 
 	status := job.GetStatus()
 	initialState := status.GetState()
@@ -1802,11 +2095,11 @@ func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismat
 	}
 }
 
-// stopStaleCopies runs after a cancel's answers replaced a sync job's work results. It looks for
-// answers whose parts do not match their request's segment. Such an answer comes from a copy of the
-// request from an older plan of the job, the copy whose reports UpdateWork refuses (see
-// refuseMismatchedWorkResult). UpdateWork never records the copy's parts, but workermgr.UpdateJob
-// takes the parts from every answer, so the copy's parts arrive this way instead.
+// stopStaleCopies runs after mergeCancelAnswers merged a cancel's answers into a sync job's work
+// results. It looks for answers whose parts do not match their request's segment. Such an answer
+// comes from a copy of the request from an older plan of the job, the copy whose reports UpdateWork
+// refuses (see refuseMismatchedWorkResult). UpdateWork never records the copy's parts, but the
+// merge takes the parts from every answer, so the copy's parts arrive this way instead.
 //
 // The copy has stopped, because a node drops a request once it answers a cancel. But its parts
 // cover other byte ranges than the request's segment, so the job must not finish from them. A
@@ -1816,7 +2109,7 @@ func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismat
 //   - A COMPLETED answer becomes CANCELLED. The job then has a request that did not complete, so
 //     the cancel aborts it instead of finishing it.
 //
-// An answer without parts is left alone. UpdateJob then keeps the recorded parts, and a refusal
+// An answer without parts is left alone. The merge then keeps the recorded parts, and a refusal
 // already recorded the segment's parts. Mock jobs are not checked, as in UpdateWork.
 func (m *Manager) stopStaleCopies(job *Job) {
 	if !job.Request.HasSync() {
@@ -2007,7 +2300,9 @@ func generationChangedNothing(request *beeremote.JobRequest) bool {
 // cancel reached it. An unconfirmed stop leaves the job UNKNOWN and is returned as an error here.
 //
 // It takes the path lock itself, so no caller may hold it. A builder's own path is never absorbed
-// into a bulk operation, so a builder job cannot reach its own path entry through this.
+// into a bulk operation, so a builder job cannot reach its own path entry through this. A job whose
+// work requests must be stopped on the nodes is cancelled in steps, see pendingCancel. A job that
+// another cancel already owns is not cancelled again, and that is returned as an error.
 func (m *Manager) cancelReservedRequest(path string, jobId string) (err error) {
 	// A provider's walk may report a path without the leading slash. cleanJobPath turns it into the
 	// key its job was recorded under.
@@ -2022,35 +2317,163 @@ func (m *Manager) cancelReservedRequest(path string, jobId string) (err error) {
 		return pathEntryErr
 	}
 
-	defer func() {
-		if commitErr := commitAndReleasePath(); commitErr != nil {
-			err = errors.Join(err, commitErr)
-		}
-	}()
-
 	job, ok := pathEntry.Value[jobId]
 	if !ok {
 		// Job reached a terminal state and was deleted so there is nothing to cancel.
-		return nil
+		return commitAndReleasePath()
 	}
 
 	// Not forced: a cancel that cannot be confirmed must fail loudly here rather than stamp the job
 	// CANCELLED while a node may still be writing the file.
-	success, _, message := m.updateJobState(job, beeremote.UpdateJobsRequest_CANCELLED, false, true)
+	success, _, message, pending := m.updateJobState(path, job, beeremote.UpdateJobsRequest_CANCELLED, false, true)
+	if pending == nil {
+		err = m.finishReservedRequestCancel(path, pathEntry.Value, jobId, success, message)
+		if commitErr := commitAndReleasePath(); commitErr != nil {
+			err = errors.Join(err, commitErr)
+		}
+		return err
+	}
+
+	// Commit CANCELLING before any node is asked, so a restart resumes the cancel.
+	if commitErr := commitAndReleasePath(); commitErr != nil {
+		m.releaseCancels([]*pendingCancel{pending})
+		return fmt.Errorf("unable to cancel reserved job %s for path %s: %w", jobId, path, commitErr)
+	}
+	var outcomeErr error
+	err = m.finishPendingCancels(path, []*pendingCancel{pending}, func(jobs map[string]*Job, outcomes map[string]cancelOutcome) {
+		outcome, ok := outcomes[jobId]
+		if !ok {
+			outcomeErr = fmt.Errorf("unable to cancel reserved job %s for path %s: the job changed while its cancel waited for the worker nodes (this is a bug)", jobId, path)
+			return
+		}
+		outcomeErr = m.finishReservedRequestCancel(path, jobs, jobId, outcome.success, outcome.message)
+	})
+	return errors.Join(outcomeErr, err)
+}
+
+// finishReservedRequestCancel ends cancelReservedRequest once the job's cancel has its outcome. It
+// runs under the path lock. jobs are the path entry's jobs. It returns an error when the cancel was
+// not successful, and otherwise clears the content lock unless another job still needs it.
+func (m *Manager) finishReservedRequestCancel(path string, jobs map[string]*Job, jobId string, success bool, message string) error {
 	if !success {
 		if message == "" {
 			// The failure paths report through the job status rather than the return value.
-			message = job.GetStatus().GetMessage()
+			message = jobs[jobId].GetStatus().GetMessage()
 		}
 		return fmt.Errorf("unable to cancel reserved job %s for path %s: %s", jobId, path, message)
 	}
 
 	// Release only once the cancel is confirmed. A job left UNKNOWN may still have a node writing
 	// the file, so it keeps the lock until it is cancelled.
-	if _, releaseLockErr := m.releaseUnusedFileLockFn(path, pathEntry.Value); releaseLockErr != nil {
-		err = errors.Join(err, fmt.Errorf("unable to clear lock: %w", releaseLockErr))
+	if _, releaseLockErr := m.releaseUnusedFileLockFn(path, jobs); releaseLockErr != nil {
+		return fmt.Errorf("unable to clear lock: %w", releaseLockErr)
 	}
-	return err
+	return nil
+}
+
+// resumeCancels runs once at startup, in its own goroutine. It finishes the cancels that a restart
+// interrupted, which left their jobs CANCELLING. A CANCELLING job blocks new jobs on its path until
+// a cancel decides how it ends.
+//
+// It first waits for the nodes assigned those jobs' work requests to connect, for at most the
+// configured cancel resume timeout. It waits once for every node, so one node that never connects
+// delays the resume only once. A node still unreachable then is handled as it is by any cancel: an
+// unforced cancel leaves its job UNKNOWN, and a forced one ends it CANCELLED.
+//
+// A user's cancel of one of these jobs may run before this does. It takes the job over, and this
+// then skips it.
+func (m *Manager) resumeCancels() {
+	type cancelling struct {
+		path    string
+		jobID   string
+		results map[string]worker.WorkResult
+	}
+	var found []cancelling
+	nextEntry, cleanupEntries, err := m.pathStore.GetEntries()
+	if err != nil {
+		m.log.Error("unable to look for cancels to resume, their jobs stay CANCELLING until they are cancelled again", zap.Error(err))
+		return
+	}
+	for m.ctx.Err() == nil {
+		item, err := nextEntry()
+		if err != nil {
+			m.log.Warn("unable to read a path entry while looking for cancels to resume", zap.Error(err))
+			continue
+		}
+		if item == nil {
+			break
+		}
+		for jobID, job := range item.Entry.Value {
+			if job.InCancellingState() {
+				found = append(found, cancelling{path: item.Key, jobID: jobID, results: job.WorkResults})
+			}
+		}
+	}
+	cleanupEntries()
+	if len(found) == 0 {
+		return
+	}
+
+	m.log.Info("resuming cancels interrupted by a restart", zap.Int("jobs", len(found)), zap.Duration("nodeTimeout", m.config.CancelResumeTimeout))
+	results := make([]map[string]worker.WorkResult, 0, len(found))
+	for _, f := range found {
+		results = append(results, f.results)
+	}
+	if !m.workerManager.WaitForNodes(m.ctx, m.config.CancelResumeTimeout, results...) {
+		if m.ctx.Err() != nil {
+			return
+		}
+		m.log.Warn("resuming cancels although some of their worker nodes are not connected, their jobs may end UNKNOWN")
+	}
+
+	for _, f := range found {
+		if m.ctx.Err() != nil {
+			return
+		}
+		if err := m.resumeCancel(f.path, f.jobID); err != nil {
+			m.log.Error("unable to resume a cancel, its job stays CANCELLING until it is cancelled again", zap.String("path", f.path), zap.String("jobID", f.jobID), zap.Error(err))
+		}
+	}
+}
+
+// resumeCancel finishes the cancel of one CANCELLING job found by resumeCancels. It does nothing
+// when the job is gone, is no longer CANCELLING, or has a cancel in flight. It clears the content
+// lock when the cancel leaves the job COMPLETED or CANCELLED, as a user's cancel would.
+func (m *Manager) resumeCancel(path string, jobID string) error {
+	pathEntry, commitAndRelease, err := m.pathStore.GetAndLockEntry(path)
+	if err != nil {
+		if errors.Is(err, kvstore.ErrEntryNotInDB) || errors.Is(err, kvstore.ErrEntryAlreadyDeleted) {
+			return nil
+		}
+		return err
+	}
+	job, ok := pathEntry.Value[jobID]
+	var pending *pendingCancel
+	if ok && job.InCancellingState() {
+		pending = m.claimCancel(path, job)
+	}
+	if err := commitAndRelease(); err != nil {
+		if pending != nil {
+			m.releaseCancels([]*pendingCancel{pending})
+		}
+		return err
+	}
+	if pending == nil {
+		return nil
+	}
+
+	return m.finishPendingCancels(path, []*pendingCancel{pending}, func(jobs map[string]*Job, outcomes map[string]cancelOutcome) {
+		job, ok := jobs[jobID]
+		if _, decided := outcomes[jobID]; !decided || !ok || job.Request.HasBuilder() {
+			return
+		}
+		if state := job.GetStatus().GetState(); state != beeremote.Job_COMPLETED && state != beeremote.Job_CANCELLED {
+			return
+		}
+		if _, err := m.releaseUnusedFileLockFn(path, jobs); err != nil {
+			job.GetStatus().SetMessage(appendMessage(job.GetStatus().GetMessage(), "unable to clear lock: "+err.Error()))
+		}
+	})
 }
 
 // recordJobTerminal records metrics and emits a structured log when a job
@@ -2117,6 +2540,7 @@ func jobStateString(state beeremote.Job_State) string {
 // needs the lock until it reaches a terminal state:
 //   - SCHEDULED, RUNNING and ERROR jobs have work requests on the sync nodes that read or write
 //     the file. ERROR work requests are still being retried.
+//   - CANCELLING jobs may still have work requests running until their cancel decides how they end.
 //   - RESERVED jobs are locked by the builder right after remote records the reservation. The
 //     builder or bulk operation that claims the job expects the file to be unchanged since then.
 //     A reservation keeps the lock even before the builder sets it, so nothing on the path can
@@ -2133,10 +2557,9 @@ func jobStateString(state beeremote.Job_State) string {
 // Builder jobs follow a narrower rule. A builder locks a file only after reserving a job for it,
 // and hands the lock to that job when it claims or cancels the reservation. It clears the lock
 // itself only when it just set it for a request that writes the file, and the file had changed. So
-// a builder counts only while it is SCHEDULED or RUNNING, because its pass may be holding the lock
-// at that moment. A builder that stopped must not
-// count, because a job it spawned may run on the builder's own path. That job would then never
-// release its lock.
+// a builder counts only while it is SCHEDULED, RUNNING or CANCELLING, because its pass may be
+// holding the lock at that moment. A builder that stopped must not count, because a job it spawned
+// may run on the builder's own path. That job would then never release its lock.
 func jobNeedsFileLock(job *Job) bool {
 	if job.Request.HasBuilder() {
 		return job.InActiveState()

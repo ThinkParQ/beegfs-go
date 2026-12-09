@@ -1395,7 +1395,7 @@ func TestNoDoubleRecordOnAlreadyTerminal(t *testing.T) {
 			}
 			// COMPLETED/OFFLOADED require forceUpdate to bypass the early "already done" return.
 			forceUpdate := startState == beeremote.Job_COMPLETED || startState == beeremote.Job_OFFLOADED
-			success, safeToDelete, msg := m.updateJobState(testJob, beeremote.UpdateJobsRequest_DELETED, forceUpdate, false)
+			success, safeToDelete, msg, _ := m.updateJobState("", testJob, beeremote.UpdateJobsRequest_DELETED, forceUpdate, false)
 			assert.True(t, success)
 			assert.True(t, safeToDelete)
 			// Empty message confirms the DELETED code path was taken, not an early-
@@ -1414,7 +1414,7 @@ func TestNoDoubleRecordOnAlreadyTerminal(t *testing.T) {
 					Status:  beeremote.Job_Status_builder{State: startState}.Build(),
 				}.Build(),
 			}
-			mc.updateJobState(testJob2, beeremote.UpdateJobsRequest_DELETED, forceUpdate, false)
+			mc.updateJobState("", testJob2, beeremote.UpdateJobsRequest_DELETED, forceUpdate, false)
 			counts := jobActiveValues(t, reader)
 			for k, v := range counts {
 				assert.Equal(t, int64(0), v, "terminal → terminal must not increment jobActive; unexpected increment for key %v", k)
@@ -1433,7 +1433,7 @@ func TestNoDoubleRecordOnAlreadyTerminal(t *testing.T) {
 					Status:  beeremote.Job_Status_builder{State: startState}.Build(),
 				}.Build(),
 			}
-			success, safeToDelete, _ := m.updateJobState(testJob, beeremote.UpdateJobsRequest_DELETED, false, false)
+			success, safeToDelete, _, _ := m.updateJobState("", testJob, beeremote.UpdateJobsRequest_DELETED, false, false)
 			assert.False(t, success)
 			assert.False(t, safeToDelete)
 			assert.Equal(t, startState, testJob.GetStatus().GetState())
@@ -1448,7 +1448,7 @@ func TestNoDoubleRecordOnAlreadyTerminal(t *testing.T) {
 					Status:  beeremote.Job_Status_builder{State: startState}.Build(),
 				}.Build(),
 			}
-			mc.updateJobState(testJob2, beeremote.UpdateJobsRequest_DELETED, false, false)
+			mc.updateJobState("", testJob2, beeremote.UpdateJobsRequest_DELETED, false, false)
 			counts := jobActiveValues(t, reader)
 			for k, v := range counts {
 				assert.Equal(t, int64(0), v, "rejected delete must not increment jobActive; unexpected increment for key %v", k)
@@ -3408,6 +3408,7 @@ func TestAnyJobNeedsFileLock(t *testing.T) {
 		beeremote.Job_RESERVED:    {job: true, builder: false},
 		beeremote.Job_SCHEDULED:   {job: true, builder: true},
 		beeremote.Job_RUNNING:     {job: true, builder: true},
+		beeremote.Job_CANCELLING:  {job: true, builder: true},
 		beeremote.Job_ERROR:       {job: true, builder: false},
 		beeremote.Job_FAILED:      {job: true, builder: false},
 		beeremote.Job_CANCELLED:   {job: false, builder: false},
@@ -4682,6 +4683,20 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 
 		job := getJob(t, m)
 		assert.NoError(t, job.checkPartsMatchSegment("0", job.WorkResults["0"].WorkResult.GetParts()))
+	})
+	t.Run("a refused report leaves a CANCELLING job to its cancel", func(t *testing.T) {
+		m, _ := newManager(t, flex.SyncJob_UPLOAD, answerCancelled)
+		pathEntry, commitAndRelease, err := m.pathStore.GetAndLockEntry(testJobPath)
+		require.NoError(t, err)
+		pathEntry.Value[jobId].GetStatus().SetState(beeremote.Job_CANCELLING)
+		require.NoError(t, commitAndRelease())
+
+		err = m.UpdateWork(report("0", flex.Work_RUNNING, staleSegment))
+
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), err)
+		job := getJob(t, m)
+		assert.Equal(t, beeremote.Job_CANCELLING, job.GetStatus().GetState(), "only the cancel may end the job")
+		assert.Equal(t, flex.Work_UNKNOWN, job.WorkResults["0"].WorkResult.GetStatus().GetState())
 	})
 	t.Run("a download whose parts moved forward is recorded and finishes", func(t *testing.T) {
 		m, recorder := newManager(t, flex.SyncJob_DOWNLOAD, answerCancelled)

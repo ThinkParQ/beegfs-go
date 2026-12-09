@@ -1,0 +1,316 @@
+package job
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/gob"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/thinkparq/beegfs-go/common/rst"
+	"github.com/thinkparq/beegfs-go/rst/remote/internal/worker"
+	"github.com/thinkparq/protobuf/go/beeremote"
+	"github.com/thinkparq/protobuf/go/flex"
+	"google.golang.org/protobuf/proto"
+)
+
+// heldCancel is a cancel whose nodes do not answer until the test lets them. It lets a test act
+// while the job is CANCELLING and no lock is held.
+type heldCancel struct {
+	// asked receives the request ID of each work request a node is asked to cancel.
+	asked chan string
+	// release lets every node answer.
+	release chan struct{}
+	// done receives the cancel's response once it returns.
+	done chan *beeremote.UpdateJobsResponse
+}
+
+// newHeldCancelManager returns a manager with two mock nodes. Each node waits for held.release
+// before it answers a cancel with answer.
+func newHeldCancelManager(t *testing.T, answer worker.MockUpdateWorkFn) (*Manager, *heldCancel) {
+	t.Helper()
+	held := &heldCancel{
+		asked:   make(chan string, 2),
+		release: make(chan struct{}),
+		done:    make(chan *beeremote.UpdateJobsResponse, 1),
+	}
+	m := newScriptedManager(t, 2, nil, func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
+		held.asked <- request.GetRequestId()
+		<-held.release
+		return answer(request)
+	})
+	// A failed test must not leave the cancel's goroutine waiting.
+	t.Cleanup(func() {
+		select {
+		case <-held.release:
+		default:
+			close(held.release)
+		}
+	})
+	return m, held
+}
+
+// start cancels jobId in its own goroutine and waits until a node is asked to stop its work.
+func (h *heldCancel) start(t *testing.T, m *Manager, jobId string, force bool) {
+	t.Helper()
+	go func() {
+		response, err := m.UpdateJobs(beeremote.UpdateJobsRequest_builder{
+			Path:        testJobPath,
+			JobId:       new(jobId),
+			NewState:    beeremote.UpdateJobsRequest_CANCELLED,
+			ForceUpdate: force,
+		}.Build())
+		if err != nil {
+			response = beeremote.UpdateJobsResponse_builder{Ok: false, Message: err.Error()}.Build()
+		}
+		h.done <- response
+	}()
+	select {
+	case <-h.asked:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the cancel never asked a node to stop its work")
+	}
+}
+
+// finish lets the nodes answer and returns the cancel's response.
+func (h *heldCancel) finish(t *testing.T) *beeremote.UpdateJobsResponse {
+	t.Helper()
+	close(h.release)
+	select {
+	case response := <-h.done:
+		return response
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the cancel never returned")
+		return nil
+	}
+}
+
+// withinDeadline runs call and fails the test if it does not return within a few seconds. A call
+// that waits for the path lock held by a cancel would block until the cancel ends.
+func withinDeadline(t *testing.T, what string, call func() error) {
+	t.Helper()
+	result := make(chan error, 1)
+	go func() { result <- call() }()
+	select {
+	case err := <-result:
+		require.NoError(t, err, what)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, what+" waited for the cancel, so the cancel holds the path lock while it asks the nodes")
+	}
+}
+
+// TestCancelReleasesPathLockWhileNodesAnswer covers a cancel that waits for the nodes. It must not
+// hold the path lock meanwhile, because a node answering a cancel may wait for its own report to
+// remote, and that report needs the lock. While the nodes answer:
+//   - The job is CANCELLING, and reports from the nodes are recorded without changing its state.
+//   - A second cancel does not start another one. A forced second cancel makes the running one
+//     forced.
+//   - A request equivalent to the job is refused as blocked, so its submitter retries it.
+//
+// Once the nodes answer, the cancel decides how the job ends from what was recorded meanwhile.
+func TestCancelReleasesPathLockWhileNodesAnswer(t *testing.T) {
+	t.Run("work that completes during the cancel finishes the job", func(t *testing.T) {
+		m, held := newHeldCancelManager(t, answerNotFound)
+		jobId := submitSplitJob(t, m)
+		recorder := recordAborts(m)
+
+		held.start(t, m, jobId, false)
+		assert.Equal(t, beeremote.Job_CANCELLING, getReservationTestJob(t, m, jobId).GetStatus().GetState())
+		withinDeadline(t, "the final report of request 0", func() error { return m.UpdateWork(completedWork(jobId, "0")) })
+		withinDeadline(t, "the final report of request 1", func() error { return m.UpdateWork(completedWork(jobId, "1")) })
+		job := getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_CANCELLING, job.GetStatus().GetState(), "only the cancel may end the job: %s", job.GetStatus().GetMessage())
+		assert.Zero(t, recorder.finishes, "UpdateWork must not finish a CANCELLING job")
+
+		response := held.finish(t)
+
+		assert.True(t, response.GetOk(), response.GetMessage())
+		job = getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_COMPLETED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		assert.Equal(t, 1, recorder.finishes)
+		assert.Zero(t, recorder.aborts)
+		for _, result := range response.GetResults()[0].GetWorkResults() {
+			assert.Equal(t, flex.Work_COMPLETED, result.GetWork().GetStatus().GetState(), "a recorded COMPLETED outlives the node's NotFound")
+		}
+	})
+
+	t.Run("work that is still running when the nodes stop it is aborted", func(t *testing.T) {
+		m, held := newHeldCancelManager(t, answerState(flex.Work_CANCELLED, "cancelled"))
+		jobId := submitSplitJob(t, m)
+		recorder := recordAborts(m)
+
+		held.start(t, m, jobId, false)
+		running := completedWork(jobId, "0")
+		running.Status = &flex.Work_Status{State: flex.Work_RUNNING}
+		withinDeadline(t, "a progress report", func() error { return m.UpdateWork(running) })
+		assert.Equal(t, beeremote.Job_CANCELLING, getReservationTestJob(t, m, jobId).GetStatus().GetState(), "a RUNNING report must not move the job back to RUNNING")
+
+		response := held.finish(t)
+
+		assert.True(t, response.GetOk(), response.GetMessage())
+		job := getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		assert.Zero(t, recorder.finishes)
+		assert.Equal(t, 1, recorder.aborts)
+	})
+
+	t.Run("a second cancel joins the running one and can force it", func(t *testing.T) {
+		m, held := newHeldCancelManager(t, answerNotFound)
+		jobId := submitSplitJob(t, m)
+		recorder := recordAborts(m)
+
+		held.start(t, m, jobId, false)
+		var second *beeremote.UpdateJobsResponse
+		withinDeadline(t, "a second cancel", func() error {
+			second = cancelJob(t, m, jobId, false)
+			return nil
+		})
+		assert.False(t, second.GetOk(), "the job has not ended yet")
+		assert.Contains(t, second.GetMessage(), "already in progress")
+		var forced *beeremote.UpdateJobsResponse
+		withinDeadline(t, "a forced cancel", func() error {
+			forced = cancelJob(t, m, jobId, true)
+			return nil
+		})
+		assert.False(t, forced.GetOk(), "the job has not ended yet")
+		assert.Contains(t, forced.GetMessage(), "now forced")
+		reportCompleted(t, m, jobId, "0")
+		reportCompleted(t, m, jobId, "1")
+
+		response := held.finish(t)
+
+		assert.True(t, response.GetOk(), response.GetMessage())
+		job := getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), "a forced cancel aborts a job it finished: %s", job.GetStatus().GetMessage())
+		assert.Equal(t, 1, recorder.finishes)
+		assert.Equal(t, 1, recorder.aborts)
+	})
+
+	t.Run("an equivalent request is blocked until the cancel ends", func(t *testing.T) {
+		m, held := newHeldCancelManager(t, answerState(flex.Work_CANCELLED, "cancelled"))
+		jobId := submitSplitJob(t, m)
+
+		held.start(t, m, jobId, false)
+		withinDeadline(t, "an equivalent request", func() error {
+			result, err := m.SubmitJobRequest(beeremote.JobRequest_builder{
+				Path:                testJobPath,
+				Name:                "split job",
+				RemoteStorageTarget: 1,
+				Mock:                flex.MockJob_builder{NumTestSegments: 2}.Build(),
+			}.Build(), "")
+			if !errors.Is(err, rst.ErrJobBlockedByActiveJob) {
+				return errors.Join(errors.New("want ErrJobBlockedByActiveJob, so the submitter retries"), err)
+			}
+			assert.Equal(t, jobId, result.GetJob().GetId(), "the answer names the job being cancelled")
+			return nil
+		})
+
+		response := held.finish(t)
+		assert.True(t, response.GetOk(), response.GetMessage())
+	})
+}
+
+// storeCancellingJob submits a split job and records it as CANCELLING, the way a cancel leaves it
+// when remote stops before the nodes answered.
+func storeCancellingJob(t *testing.T, m *Manager, forced bool) string {
+	t.Helper()
+	jobId := submitSplitJob(t, m)
+	pathEntry, commitAndRelease, err := m.pathStore.GetAndLockEntry(testJobPath)
+	require.NoError(t, err)
+	job := pathEntry.Value[jobId]
+	job.cancel = cancelRecord{From: job.GetStatus().GetState(), Forced: forced}
+	job.GetStatus().SetState(beeremote.Job_CANCELLING)
+	require.NoError(t, commitAndRelease())
+	return jobId
+}
+
+// TestResumeInterruptedCancel covers a job left CANCELLING by a cancel that stopped before it
+// decided how the job ends. Either remote resumes the cancel at startup, or the job's next cancel
+// takes it over. Both decide from the job's recorded cancel.
+func TestResumeInterruptedCancel(t *testing.T) {
+	t.Run("startup resumes the cancel once the nodes connect", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerState(flex.Work_CANCELLED, "cancelled"))
+		m.config.CancelResumeTimeout = 10 * time.Second
+		jobId := storeCancellingJob(t, m, false)
+		recorder := recordAborts(m)
+
+		m.resumeCancels()
+
+		job := getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		assert.Equal(t, 1, recorder.aborts)
+		assert.Empty(t, m.cancelsInFlight, "a finished cancel must not stay in flight")
+	})
+
+	t.Run("startup keeps the job's finish rule", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerCompleted)
+		m.config.CancelResumeTimeout = 10 * time.Second
+		jobId := storeCancellingJob(t, m, false)
+		recorder := recordAborts(m)
+
+		m.resumeCancels()
+
+		job := getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_COMPLETED, job.GetStatus().GetState(), "work that completed before the cancel is finished: %s", job.GetStatus().GetMessage())
+		assert.Equal(t, 1, recorder.finishes)
+		assert.Zero(t, recorder.aborts)
+	})
+
+	t.Run("a cancel takes over and keeps a recorded force", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerCompleted)
+		jobId := storeCancellingJob(t, m, true)
+		recorder := recordAborts(m)
+
+		response := cancelJob(t, m, jobId, false)
+
+		assert.True(t, response.GetOk(), response.GetMessage())
+		job := getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), "the interrupted cancel was forced: %s", job.GetStatus().GetMessage())
+		assert.Equal(t, 1, recorder.finishes)
+		assert.Equal(t, 1, recorder.aborts)
+	})
+}
+
+// TestCancelRecordGob checks that the cancel record survives the path database, and that a job
+// stored without one decodes with a zero record.
+func TestCancelRecordGob(t *testing.T) {
+	job := &Job{
+		Job: beeremote.Job_builder{
+			Id:      "1",
+			Request: beeremote.JobRequest_builder{Path: testJobPath, Mock: &flex.MockJob{}}.Build(),
+			Status:  beeremote.Job_Status_builder{State: beeremote.Job_CANCELLING}.Build(),
+		}.Build(),
+		WorkResults: map[string]worker.WorkResult{"0": {AssignedNode: "0", WorkResult: &flex.Work{RequestId: "0"}}},
+		cancel:      cancelRecord{From: beeremote.Job_RUNNING, Forced: true},
+	}
+
+	t.Run("a stored record decodes", func(t *testing.T) {
+		data, err := job.GobEncode()
+		require.NoError(t, err)
+		decoded := &Job{}
+		require.NoError(t, decoded.GobDecode(data))
+		assert.Equal(t, job.cancel, decoded.cancel)
+		assert.Equal(t, beeremote.Job_CANCELLING, decoded.GetStatus().GetState())
+	})
+
+	t.Run("a job stored without a record decodes with a zero one", func(t *testing.T) {
+		// Older versions wrote the same values up to and including the not-started parts.
+		jobData, err := proto.Marshal(job.Job)
+		require.NoError(t, err)
+		var buf bytes.Buffer
+		enc := gob.NewEncoder(&buf)
+		require.NoError(t, enc.Encode(job.Segments))
+		require.NoError(t, enc.Encode(job.WorkResults))
+		require.NoError(t, enc.Encode(map[string][]int{}))
+		length := binary.BigEndian.AppendUint16(nil, uint16(len(jobData)))
+
+		decoded := &Job{}
+		require.NoError(t, decoded.GobDecode(slices.Concat(length, jobData, buf.Bytes())))
+		assert.Zero(t, decoded.cancel)
+		assert.Len(t, decoded.WorkResults, 1)
+	})
+}

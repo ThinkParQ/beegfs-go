@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/thinkparq/beegfs-go/common/filesystem"
 	"github.com/thinkparq/beegfs-go/common/logger"
@@ -21,6 +22,9 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// nodeWaitInterval is how often WaitForNodes checks whether the nodes it waits for connected.
+const nodeWaitInterval = 100 * time.Millisecond
 
 var (
 	attrState = attribute.Key("state")
@@ -365,7 +369,7 @@ func newMinimalWorkResult(wr *flex.WorkRequest, state flex.Work_State, message s
 // different state than what was requested.
 //
 // A cancel answered COMPLETED counts as updated, because that work is no longer running. So does a
-// request remote already recorded COMPLETED, see keepRecordedCompleted.
+// request remote already recorded COMPLETED, see KeepRecordedCompleted.
 //
 // The parts in a node's answer replace the recorded ones. A node reports progress only when a
 // request starts, reschedules or finishes, so remote's copy is often stale. Callers need current
@@ -428,14 +432,14 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 		}
 
 		// Every answer other than COMPLETED, including an error or a missing pool, leaves a recorded
-		// COMPLETED alone. See keepRecordedCompleted.
+		// COMPLETED alone. See KeepRecordedCompleted.
 		if jobUpdate.NewState == flex.UpdateWorkRequest_CANCELLED && oldState == flex.Work_COMPLETED &&
 			(err != nil || resp.GetStatus().GetState() != flex.Work_COMPLETED) {
 			answer := fmt.Sprintf("node answered %s: %s", resp.GetStatus().GetState(), resp.GetStatus().GetMessage())
 			if err != nil {
 				answer = err.Error()
 			}
-			keepRecordedCompleted(workResult, answer)
+			KeepRecordedCompleted(workResult, answer)
 			newResults[reqID] = workResult
 			continue
 		}
@@ -484,13 +488,60 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 	return newResults, allUpdated
 }
 
-// keepRecordedCompleted keeps a request remote recorded COMPLETED when a cancel's answer says
+// KeepRecordedCompleted keeps a request remote recorded COMPLETED when a cancel's answer says
 // otherwise, and appends answer to its message. Remote records COMPLETED only from the node, and
 // sync never reruns a completed request. Once the node hands the result over it drops the request,
 // so it answers NotFound, or nothing when it still holds other requests of the job. Those answers,
 // an error and a missing pool carry no state. The request counts as stopped.
-func keepRecordedCompleted(workResult worker.WorkResult, answer string) {
+func KeepRecordedCompleted(workResult worker.WorkResult, answer string) {
 	workResult.Status().SetMessage(workResult.Status().GetMessage() + "; already completed, so the answer to the cancel is ignored: " + answer)
+}
+
+// WaitForNodes waits until every node assigned a work request in results is reachable, ONLINE or
+// DRAINING, and reports whether they all are. It gives up and returns false once timeout passed or
+// ctx is done. A timeout of zero checks once. Unassigned work requests, and nodes outside every
+// pool, are skipped, because UpdateJob answers for them without a node.
+func (m *Manager) WaitForNodes(ctx context.Context, timeout time.Duration, results ...map[string]worker.WorkResult) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(nodeWaitInterval)
+	defer ticker.Stop()
+	for {
+		if m.nodesReachable(results) {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			return false
+		case <-ticker.C:
+		}
+	}
+}
+
+// nodesReachable reports whether every node assigned a work request in results is ONLINE or
+// DRAINING. See WaitForNodes for the work requests it skips.
+func (m *Manager) nodesReachable(results []map[string]worker.WorkResult) bool {
+	for _, jobResults := range results {
+		for _, result := range jobResults {
+			if result.AssignedNode == "" {
+				continue
+			}
+			pool, ok := m.nodePools[result.AssignedPool]
+			if !ok {
+				continue
+			}
+			node, ok := pool.nodeMap[result.AssignedNode]
+			if !ok {
+				continue
+			}
+			if state := node.GetState(); state != worker.ONLINE && state != worker.DRAINING {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (m *Manager) GetStubContents(ctx context.Context, path string) (uint32, string, error) {

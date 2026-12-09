@@ -40,7 +40,11 @@ func newCancelCmd() *cobra.Command {
 By default all incomplete jobs for the exact <path> specified are cancelled. Also specify the job ID to update a single job.
 To update multiple paths at once use the recurse flag to update all paths prefixed by <path>.
 
-Because jobs can exist for paths that no longer exist in BeeGFS, recursive updates are based on the Remote database, not what files currently exist.`,
+Because jobs can exist for paths that no longer exist in BeeGFS, recursive updates are based on the Remote database, not what files currently exist.
+
+While a cancel asks the worker nodes to stop a job's work requests, the job is CANCELLING. New jobs that conflict with it are
+refused until the cancel ends. Cancelling a CANCELLING job does not start a second cancel, but a forced cancel makes the running
+one forced. If Remote restarts during a cancel, it resumes the cancel at startup.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
 				return fmt.Errorf("missing <path> argument. Usage: %s", cmd.Use)
