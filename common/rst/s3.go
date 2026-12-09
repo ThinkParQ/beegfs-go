@@ -1488,7 +1488,9 @@ func (r *S3Client) upload(
 // describes how the part ended.
 //
 // If a shutdown interrupts the download partway without an error, the bytes already written are
-// credited to the part so the rescheduled request resumes where this attempt left off.
+// credited to the part so the rescheduled request resumes where this attempt left off. The credit
+// moves the part's OffsetStart forward, so a finished part reports OffsetStart as OffsetStop+1.
+// Remote's checkPartsMatchSegment relies on OffsetStop and the part number never moving.
 func (r *S3Client) download(shutdownCtx context.Context, workCtx context.Context, path string, remotePath string, part *flex.Work_Part) (result *SchedulingResult) {
 	if part.OffsetStop == -1 {
 		if part.OffsetStart == 0 {

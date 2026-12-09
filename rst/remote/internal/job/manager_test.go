@@ -4543,8 +4543,22 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 		}
 		return &flex.Work{Path: testJobPath, JobId: jobId, RequestId: requestID, Status: &flex.Work_Status{State: state}, Parts: parts}
 	}
-	// newManager stores a scheduled upload split into segments, one request per mock node.
-	newManager := func(t *testing.T) (*Manager, *abortRecorder) {
+	// downloaded returns a report with each part's OffsetStart moved forward the way the S3 provider
+	// moves it as a download writes: to OffsetStop+1 for a completed part, partway otherwise.
+	downloaded := func(requestID string, state flex.Work_State, segment *flex.WorkRequest_Segment) *flex.Work {
+		work := report(requestID, state, segment)
+		for _, part := range work.GetParts() {
+			if part.GetCompleted() {
+				part.OffsetStart = part.GetOffsetStop() + 1
+			} else {
+				part.OffsetStart += 2
+				part.Started = new(true)
+			}
+		}
+		return work
+	}
+	// newManager stores a scheduled sync job split into segments, one request per mock node.
+	newManager := func(t *testing.T, operation flex.SyncJob_Operation) (*Manager, *abortRecorder) {
 		m := newScriptedManager(t, 2, nil, answerState(flex.Work_CANCELLED, "cancelled"))
 		m.readContentLock = func(context.Context, string) rst.ContentLock { return rst.ContentLock{Held: true} }
 		// The mock RST answers mock jobs on its own and asks its expectations for any other job.
@@ -4559,7 +4573,7 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 			Job: &beeremote.Job{
 				Id: jobId,
 				Request: &beeremote.JobRequest{Path: testJobPath, RemoteStorageTarget: 1,
-					Type: &beeremote.JobRequest_Sync{Sync: &flex.SyncJob{Operation: flex.SyncJob_UPLOAD}}},
+					Type: &beeremote.JobRequest_Sync{Sync: &flex.SyncJob{Operation: operation}}},
 				Status: &beeremote.Job_Status{State: beeremote.Job_SCHEDULED},
 			},
 			WorkResults: map[string]worker.WorkResult{},
@@ -4584,7 +4598,7 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 	}
 
 	t.Run("a report from other segments is refused and keeps the job from finishing", func(t *testing.T) {
-		m, recorder := newManager(t)
+		m, recorder := newManager(t, flex.SyncJob_UPLOAD)
 
 		err := m.UpdateWork(report("0", flex.Work_COMPLETED, staleSegment))
 
@@ -4610,7 +4624,7 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 	})
 
 	t.Run("a matching report replaces the refused one and the job finishes", func(t *testing.T) {
-		m, recorder := newManager(t)
+		m, recorder := newManager(t, flex.SyncJob_UPLOAD)
 
 		require.Error(t, m.UpdateWork(report("0", flex.Work_RUNNING, staleSegment)))
 		require.NoError(t, m.UpdateWork(report("0", flex.Work_COMPLETED, segments[0])))
@@ -4622,7 +4636,7 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 	})
 
 	t.Run("a finished job does not record a report from other segments", func(t *testing.T) {
-		m, _ := newManager(t)
+		m, _ := newManager(t, flex.SyncJob_UPLOAD)
 		require.NoError(t, m.UpdateWork(report("0", flex.Work_COMPLETED, segments[0])))
 		require.NoError(t, m.UpdateWork(report("1", flex.Work_COMPLETED, segments[1])))
 		require.Equal(t, beeremote.Job_COMPLETED, getJob(t, m).GetStatus().GetState())
@@ -4631,5 +4645,17 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 
 		job := getJob(t, m)
 		assert.NoError(t, job.checkPartsMatchSegment("0", job.WorkResults["0"].WorkResult.GetParts()))
+	})
+	t.Run("a download whose parts moved forward is recorded and finishes", func(t *testing.T) {
+		m, recorder := newManager(t, flex.SyncJob_DOWNLOAD)
+
+		require.NoError(t, m.UpdateWork(downloaded("0", flex.Work_RUNNING, segments[0])))
+		require.NoError(t, m.UpdateWork(downloaded("0", flex.Work_COMPLETED, segments[0])))
+		require.NoError(t, m.UpdateWork(downloaded("1", flex.Work_COMPLETED, segments[1])))
+
+		job := getJob(t, m)
+		assert.Equal(t, beeremote.Job_COMPLETED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		assert.Equal(t, 1, recorder.finishes)
+		assert.Zero(t, recorder.aborts)
 	})
 }

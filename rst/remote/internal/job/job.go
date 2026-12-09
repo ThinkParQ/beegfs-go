@@ -456,20 +456,9 @@ func (j *Job) workResultsForRST(abort bool) ([]*flex.Work, error) {
 	return workResults, nil
 }
 
-// checkPartsMatchSegment runs when remote reads the parts a node recorded for one request: when a
-// node reports on it, and before Complete calls the RST. It returns nil when the parts are the parts
-// of the request's segment, and an error that says how they differ otherwise.
-//
-// A node splits its copy of a segment into parts with rst.NewWorkParts when it accepts the request,
-// and every report lists all of them. So parts that differ mean the node runs a copy built from
-// other segments. A request ID is the index of its segment.
-//
-// The rules:
-//   - A request ID that names no segment is an error.
-//   - The number of parts must match.
-//   - For a sync job, each part's number and byte range must match too. Progress fields are not
-//     compared, because they change with every report. Mock jobs, which only tests use, record
-//     parts without byte ranges, so the count is all they are checked by.
+// checkPartsMatchSegment reports whether the parts a node recorded for one request are the parts of
+// that request's segment. Parts that differ mean the node runs a copy of the request built from
+// other segments. It returns nil on a match, and an error that says how the parts differ otherwise.
 func (j *Job) checkPartsMatchSegment(requestID string, parts []*flex.Work_Part) error {
 	segments := j.GetSegments()
 	index, err := strconv.Atoi(requestID)
@@ -482,13 +471,21 @@ func (j *Job) checkPartsMatchSegment(requestID string, parts []*flex.Work_Part) 
 		return fmt.Errorf("request %s has %d parts but its segment has %d", requestID, len(parts), len(expected))
 	}
 	if !j.Request.HasSync() {
+		// Mock jobs record parts without byte ranges.
 		return nil
 	}
 	for i, part := range parts {
 		want := expected[i]
-		if part.GetPartNumber() != want.GetPartNumber() || part.GetOffsetStart() != want.GetOffsetStart() || part.GetOffsetStop() != want.GetOffsetStop() {
-			return fmt.Errorf("request %s has part %d at bytes %d-%d but its segment has part %d at bytes %d-%d",
-				requestID, part.GetPartNumber(), part.GetOffsetStart(), part.GetOffsetStop(), want.GetPartNumber(), want.GetOffsetStart(), want.GetOffsetStop())
+		if part.GetPartNumber() != want.GetPartNumber() || part.GetOffsetStop() != want.GetOffsetStop() {
+			return fmt.Errorf("request %s has part %d ending at byte %d but its segment has part %d ending at byte %d",
+				requestID, part.GetPartNumber(), part.GetOffsetStop(), want.GetPartNumber(), want.GetOffsetStop())
+		}
+		// A download moves OffsetStart forward as its resume point. A finished part reports
+		// OffsetStop+1 and the planned start is lost, so the start is only checked to lie within
+		// the part.
+		if part.GetOffsetStart() < want.GetOffsetStart() || part.GetOffsetStart() > want.GetOffsetStop()+1 {
+			return fmt.Errorf("request %s has part %d at offset %d, outside its segment's part %d at bytes %d-%d",
+				requestID, part.GetPartNumber(), part.GetOffsetStart(), want.GetPartNumber(), want.GetOffsetStart(), want.GetOffsetStop())
 		}
 	}
 	return nil

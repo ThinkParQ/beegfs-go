@@ -807,6 +807,15 @@ func TestCheckPartsMatchSegment(t *testing.T) {
 		}
 		return parts
 	}
+	// downloaded returns the segment's parts with each OffsetStart set by start, the way the S3
+	// provider moves it forward as a download writes.
+	downloaded := func(segment *flex.WorkRequest_Segment, start func(*flex.Work_Part) int64) []*flex.Work_Part {
+		parts := reported(segment)
+		for _, part := range parts {
+			part.OffsetStart = start(part)
+		}
+		return parts
+	}
 
 	for name, tc := range map[string]struct {
 		sync      bool
@@ -815,7 +824,11 @@ func TestCheckPartsMatchSegment(t *testing.T) {
 		wantErr   string
 	}{
 		"sync parts of the segment, with progress": {sync: true, requestID: "0", parts: reported(segment)},
-		"sync parts at other byte ranges":          {sync: true, requestID: "0", parts: reported(otherSegment), wantErr: "has part 1 at bytes 0-9 but its segment has part 1 at bytes 0-4"},
+		"sync parts at other byte ranges":          {sync: true, requestID: "0", parts: reported(otherSegment), wantErr: "has part 1 ending at byte 9 but its segment has part 1 ending at byte 4"},
+		"download parts moved to their end":        {sync: true, requestID: "0", parts: downloaded(segment, func(p *flex.Work_Part) int64 { return p.GetOffsetStop() + 1 })},
+		"download parts moved partway":             {sync: true, requestID: "0", parts: downloaded(segment, func(p *flex.Work_Part) int64 { return p.GetOffsetStart() + 2 })},
+		"a start before its part":                  {sync: true, requestID: "0", parts: downloaded(segment, func(p *flex.Work_Part) int64 { return p.GetOffsetStart() - 1 }), wantErr: "has part 1 at offset -1, outside its segment's part 1 at bytes 0-4"},
+		"a start past the end of its part":         {sync: true, requestID: "0", parts: downloaded(segment, func(p *flex.Work_Part) int64 { return p.GetOffsetStop() + 2 }), wantErr: "has part 1 at offset 6, outside its segment's part 1 at bytes 0-4"},
 		"sync parts of another count":              {sync: true, requestID: "0", parts: reported(otherSegment)[:1], wantErr: "has 1 parts but its segment has 2"},
 		"sync report without parts":                {sync: true, requestID: "0", wantErr: "has 0 parts but its segment has 2"},
 		"a request without a segment":              {sync: true, requestID: "1", parts: reported(segment), wantErr: `request "1" has no segment`},
