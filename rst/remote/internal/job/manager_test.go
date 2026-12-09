@@ -4741,3 +4741,13 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 		})
 	}
 }
+
+// TestUpdateWorkForUnknownPath checks that a report for a path remote has no jobs for is answered
+// NotFound. The path store wraps its missing-entry error, so the check must unwrap it.
+func TestUpdateWorkForUnknownPath(t *testing.T) {
+	m := newScriptedManager(t, 1, nil, answerState(flex.Work_CANCELLED, "cancelled"))
+
+	err := m.UpdateWork(completedWork("job", "0"))
+
+	assert.Equal(t, codes.NotFound, status.Code(err), err)
+}
