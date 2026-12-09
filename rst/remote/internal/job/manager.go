@@ -133,9 +133,6 @@ type Config struct {
 	RequestQueueDepth   int `mapstructure:"request-queue-depth"`
 	MinJobEntriesPerRST int `mapstructure:"min-job-entries-per-rst"`
 	MaxJobEntriesPerRST int `mapstructure:"max-job-entries-per-rst"`
-	// CancelResumeTimeout is how long remote waits at startup for the nodes of a cancel that was
-	// interrupted by a restart, before it resumes that cancel. See resumeCancels.
-	CancelResumeTimeout stdtime.Duration `mapstructure:"cancel-resume-timeout"`
 }
 
 type Manager struct {
@@ -165,7 +162,8 @@ type Manager struct {
 	cancelsMu sync.Mutex
 	// cancelsInFlight names the CANCELLING jobs whose cancel is running, see pendingCancel. A
 	// CANCELLING job missing from it belongs to a cancel that stopped before it decided how the
-	// job ends, for example because remote restarted. The next cancel of that job takes it over.
+	// job ends, for example because remote restarted. The job's last report ends it, see
+	// finishOrphanedCancel, or the next cancel of the job takes it over, see joinCancel.
 	cancelsInFlight map[cancelKey]struct{}
 }
 
@@ -274,9 +272,8 @@ func NewManager(log *logger.Logger, config Config, workerManager *workermgr.Mana
 }
 
 // Start initializes the path database, then starts a goroutine running the scheduler that syncs
-// files with their remote targets once their cooldown period expires. Another goroutine resumes the
-// cancels a restart interrupted, see resumeCancels. The path database is closed when the manager is
-// stopped and both goroutines have returned.
+// files with their remote targets once their cooldown period expires. The goroutine closes the path
+// database when the manager is stopped.
 func (m *Manager) Start() error {
 	pathDBOpts := badger.DefaultOptions(m.config.PathDBPath)
 	pathDBOpts = pathDBOpts.WithLogger(logger.NewBadgerLoggerBridge("pathDB", m.log.Logger))
@@ -286,15 +283,11 @@ func (m *Manager) Start() error {
 	}
 	m.pathStore = pathStore
 
-	var resuming sync.WaitGroup
-	resuming.Go(m.resumeCancels)
-
 	m.log.Info("now accepting job requests and work responses")
 	m.wg.Go(func() {
 		// Run blocks until m.ctx is cancelled.
 		m.pendingSync.Run(m.ctx)
 		m.log.Info("shutting down because the app is shutting down")
-		resuming.Wait()
 		if err := closePathDB(); err != nil {
 			m.log.Error("encountered an error shutting down JobMgr", zap.Error(err))
 		}
@@ -1265,7 +1258,8 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 	}
 
 	if len(pending) > 0 {
-		// Commit CANCELLING before any node is asked, so a restart resumes these cancels.
+		// Commit CANCELLING before any node is asked. After a restart the jobs then stay active
+		// until their cancel ends, see finishOrphanedCancel.
 		if err := releasePath(); err != nil {
 			m.releaseCancels(pending)
 			return nil, fmt.Errorf("unable to commit and release entry for path %s (try again): %w", path, err)
@@ -1597,10 +1591,11 @@ func (m *Manager) finishPendingCancels(path string, pending []*pendingCancel, fi
 }
 
 // finishCancel is step 3 of a pendingCancel. It runs under the path lock, once the nodes answered.
+// finishOrphanedCancel also runs it, with a nil pending, for a cancel that stopped before step 3.
 // It decides how the job ends from the job's results and its cancel record:
-//   - The nodes' answers are merged with the results recorded meanwhile, see mergeCancelAnswers.
-//     An answer from a stale copy of a request is then recorded as stopped, with the segment's
-//     parts, see stopStaleCopies.
+//   - The nodes' answers, if any, are merged with the results recorded meanwhile, see
+//     mergeCancelAnswers. An answer from a stale copy of a request is then recorded as stopped,
+//     with the segment's parts, see stopStaleCopies.
 //   - A work request that is neither CANCELLED nor COMPLETED may still be running. An unforced
 //     cancel then leaves the job UNKNOWN, so the cancel can be repeated. A forced cancel goes on.
 //   - A cancel can lose the race with the job's work: a node answers COMPLETED, or reports it,
@@ -1623,8 +1618,10 @@ func (m *Manager) finishCancel(job *Job, pending *pendingCancel) (success bool, 
 		status.SetUpdated(timestamppb.Now())
 	}()
 
-	mergeCancelAnswers(job, pending)
-	m.stopStaleCopies(job)
+	if pending != nil {
+		mergeCancelAnswers(job, pending)
+		m.stopStaleCopies(job)
+	}
 	if !allWorkStopped(job) {
 		if !forceUpdate {
 			status.SetState(beeremote.Job_UNKNOWN)
@@ -1644,6 +1641,49 @@ func (m *Manager) finishCancel(job *Job, pending *pendingCancel) (success bool, 
 		status.SetMessage("verified work requests are no longer running on any worker node")
 	}
 	return m.abortCancelledJob(job, forceUpdate)
+}
+
+// finishOrphanedCancel runs when UpdateWork records a report for a CANCELLING job, under the path
+// lock. jobs are the path entry's jobs. It ends the job when the cancel that owns it stopped before
+// it decided how the job ends, for example because remote restarted. No step of that cancel is left
+// to run, so the job would otherwise stay CANCELLING. The rules:
+//   - A cancel in flight owns the job, so nothing is done. Its step 3 ends the job.
+//   - While a work request may still report, nothing is done. Its report runs this again.
+//   - Otherwise the job ends by the rules of finishCancel. There are no answers to merge, because
+//     every work request's last report is recorded. A FAILED request is still held by its node, so
+//     an unforced cancel leaves the job UNKNOWN and the next cancel stops the request.
+//
+// A work request that will never report again leaves the job CANCELLING. Examples are one the node
+// cancelled before the restart, whose answer was lost, and one on a node that does not return. The
+// next cancel of the job takes it over and asks the nodes, see joinCancel.
+func (m *Manager) finishOrphanedCancel(path string, job *Job, jobs map[string]*Job) {
+	m.cancelsMu.Lock()
+	_, inFlight := m.cancelsInFlight[cancelKey{path: path, jobID: job.GetId()}]
+	m.cancelsMu.Unlock()
+	if inFlight {
+		return
+	}
+	for _, result := range job.WorkResults {
+		if !result.InTerminalState() && !result.RequiresUserIntervention() {
+			return
+		}
+	}
+
+	m.finishCancel(job, nil)
+	m.log.Info("ended a job whose cancel stopped before it decided how the job ends",
+		zap.String("path", path), zap.String("jobID", job.GetId()), zap.String("state", job.GetStatus().GetState().String()))
+	if job.Request.HasBuilder() {
+		return
+	}
+	if state := job.GetStatus().GetState(); state != beeremote.Job_COMPLETED && state != beeremote.Job_CANCELLED {
+		return
+	}
+	if _, err := m.releaseUnusedFileLockFn(path, jobs); err != nil {
+		// As in UpdateWork: FAILED keeps the content lock, and a cancel retries the release. The
+		// RST abort it runs again finds the job's work finished or already undone.
+		job.GetStatus().SetState(beeremote.Job_FAILED)
+		job.GetStatus().SetMessage(appendMessage(job.GetStatus().GetMessage(), "unable to clear lock: "+err.Error()))
+	}
 }
 
 // mergeCancelAnswers puts the nodes' answers to a cancel into the job's results. The job's results
@@ -1865,8 +1905,10 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 	m.workerManager.RecordWorkTransition(oldWorkState, workResult.GetStatus().GetState(), job.Request.GetRemoteStorageTarget())
 
 	// A cancel owns a CANCELLING job and decides how it ends, see pendingCancel. The result is
-	// recorded so the cancel can use it, but the job's state is left alone.
+	// recorded so the cancel can use it. Only a cancel that stopped before it decided may end the
+	// job here, see finishOrphanedCancel.
 	if job.InCancellingState() {
+		m.finishOrphanedCancel(workResult.GetPath(), job, pathEntry.Value)
 		return nil
 	}
 
@@ -2334,7 +2376,8 @@ func (m *Manager) cancelReservedRequest(path string, jobId string) (err error) {
 		return err
 	}
 
-	// Commit CANCELLING before any node is asked, so a restart resumes the cancel.
+	// Commit CANCELLING before any node is asked. After a restart the job then stays active until
+	// its cancel ends, see finishOrphanedCancel.
 	if commitErr := commitAndReleasePath(); commitErr != nil {
 		m.releaseCancels([]*pendingCancel{pending})
 		return fmt.Errorf("unable to cancel reserved job %s for path %s: %w", jobId, path, commitErr)
@@ -2369,111 +2412,6 @@ func (m *Manager) finishReservedRequestCancel(path string, jobs map[string]*Job,
 		return fmt.Errorf("unable to clear lock: %w", releaseLockErr)
 	}
 	return nil
-}
-
-// resumeCancels runs once at startup, in its own goroutine. It finishes the cancels that a restart
-// interrupted, which left their jobs CANCELLING. A CANCELLING job blocks new jobs on its path until
-// a cancel decides how it ends.
-//
-// It first waits for the nodes assigned those jobs' work requests to connect, for at most the
-// configured cancel resume timeout. It waits once for every node, so one node that never connects
-// delays the resume only once. A node still unreachable then is handled as it is by any cancel: an
-// unforced cancel leaves its job UNKNOWN, and a forced one ends it CANCELLED.
-//
-// A user's cancel of one of these jobs may run before this does. It takes the job over, and this
-// then skips it.
-func (m *Manager) resumeCancels() {
-	type cancelling struct {
-		path    string
-		jobID   string
-		results map[string]worker.WorkResult
-	}
-	var found []cancelling
-	nextEntry, cleanupEntries, err := m.pathStore.GetEntries()
-	if err != nil {
-		m.log.Error("unable to look for cancels to resume, their jobs stay CANCELLING until they are cancelled again", zap.Error(err))
-		return
-	}
-	for m.ctx.Err() == nil {
-		item, err := nextEntry()
-		if err != nil {
-			m.log.Warn("unable to read a path entry while looking for cancels to resume", zap.Error(err))
-			continue
-		}
-		if item == nil {
-			break
-		}
-		for jobID, job := range item.Entry.Value {
-			if job.InCancellingState() {
-				found = append(found, cancelling{path: item.Key, jobID: jobID, results: job.WorkResults})
-			}
-		}
-	}
-	cleanupEntries()
-	if len(found) == 0 {
-		return
-	}
-
-	m.log.Info("resuming cancels interrupted by a restart", zap.Int("jobs", len(found)), zap.Duration("nodeTimeout", m.config.CancelResumeTimeout))
-	results := make([]map[string]worker.WorkResult, 0, len(found))
-	for _, f := range found {
-		results = append(results, f.results)
-	}
-	if !m.workerManager.WaitForNodes(m.ctx, m.config.CancelResumeTimeout, results...) {
-		if m.ctx.Err() != nil {
-			return
-		}
-		m.log.Warn("resuming cancels although some of their worker nodes are not connected, their jobs may end UNKNOWN")
-	}
-
-	for _, f := range found {
-		if m.ctx.Err() != nil {
-			return
-		}
-		if err := m.resumeCancel(f.path, f.jobID); err != nil {
-			m.log.Error("unable to resume a cancel, its job stays CANCELLING until it is cancelled again", zap.String("path", f.path), zap.String("jobID", f.jobID), zap.Error(err))
-		}
-	}
-}
-
-// resumeCancel finishes the cancel of one CANCELLING job found by resumeCancels. It does nothing
-// when the job is gone, is no longer CANCELLING, or has a cancel in flight. It clears the content
-// lock when the cancel leaves the job COMPLETED or CANCELLED, as a user's cancel would.
-func (m *Manager) resumeCancel(path string, jobID string) error {
-	pathEntry, commitAndRelease, err := m.pathStore.GetAndLockEntry(path)
-	if err != nil {
-		if errors.Is(err, kvstore.ErrEntryNotInDB) || errors.Is(err, kvstore.ErrEntryAlreadyDeleted) {
-			return nil
-		}
-		return err
-	}
-	job, ok := pathEntry.Value[jobID]
-	var pending *pendingCancel
-	if ok && job.InCancellingState() {
-		pending = m.claimCancel(path, job)
-	}
-	if err := commitAndRelease(); err != nil {
-		if pending != nil {
-			m.releaseCancels([]*pendingCancel{pending})
-		}
-		return err
-	}
-	if pending == nil {
-		return nil
-	}
-
-	return m.finishPendingCancels(path, []*pendingCancel{pending}, func(jobs map[string]*Job, outcomes map[string]cancelOutcome) {
-		job, ok := jobs[jobID]
-		if _, decided := outcomes[jobID]; !decided || !ok || job.Request.HasBuilder() {
-			return
-		}
-		if state := job.GetStatus().GetState(); state != beeremote.Job_COMPLETED && state != beeremote.Job_CANCELLED {
-			return
-		}
-		if _, err := m.releaseUnusedFileLockFn(path, jobs); err != nil {
-			job.GetStatus().SetMessage(appendMessage(job.GetStatus().GetMessage(), "unable to clear lock: "+err.Error()))
-		}
-	})
 }
 
 // recordJobTerminal records metrics and emits a structured log when a job

@@ -337,11 +337,6 @@ rate-limit-event-types = ["*"]
 # max-job-entries-per-rst: Once this threshold is exceeded, older jobs will be deleted
 # (oldest-to-newest) until the number of jobs equals the min-job-entries-per-rst.
 
-# cancel-resume-timeout: A cancel marks its job CANCELLING while it asks the worker nodes to stop
-# the job's work. If Remote restarts before the cancel ends, it resumes the cancel at startup. This
-# is how long Remote first waits for those worker nodes to connect, for example "60s". Nodes still
-# unreachable then leave their jobs UNKNOWN, unless the cancel was forced.
-
 #
 # --- Section 3.5: [Telemetry Settings] ---
 #

@@ -113,7 +113,6 @@ func main() {
 	pflag.String("job.state-root", rst.DefaultStateRoot, "Directory relative to the BeeGFS mount point where bulk operations persist state that must survive a builder job reschedule. Propagated to all Sync nodes. Changing it can orphan inflight bulk operations.")
 	pflag.Int("job.min-job-entries-per-rst", 2, "This many jobs for each RST configured for a particular path is guaranteed to be retained. At minimum this should be set to 1 so we always know the last sync result for an RST.")
 	pflag.Int("job.max-job-entries-per-rst", 4, "Once this threshold is exceeded, older jobs will be deleted (oldest-to-newest) until the number of jobs equals the min-job-entries-per-rst.")
-	pflag.Duration("job.cancel-resume-timeout", 60*time.Second, "At startup, how long to wait for the worker nodes of cancels interrupted by a restart before resuming them. Nodes still unreachable then leave their jobs UNKNOWN, unless the cancel was forced.")
 	// Hidden flags:
 	pflag.Bool("management.use-http-proxy", false, "Use proxy configured globally or in the environment for gRPC communication to the Management node.")
 	pflag.CommandLine.MarkHidden("management.use-http-proxy")

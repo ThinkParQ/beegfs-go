@@ -41,7 +41,8 @@ type Job struct {
 
 // cancelRecord is what a cancel records when it moves a job to CANCELLING. The cancel decides how
 // the job ends from the job's results and these fields, after the nodes answered. It is persisted,
-// so a cancel interrupted by a restart can be resumed with the same rules.
+// so a cancel interrupted by a restart is finished with the same rules, see finishOrphanedCancel
+// and joinCancel.
 type cancelRecord struct {
 	// From is the state the job held when the cancel began. A job whose outcome was already
 	// decided before the cancel is never finished by it, see finishNotAttempted.

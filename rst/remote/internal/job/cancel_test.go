@@ -228,36 +228,61 @@ func storeCancellingJob(t *testing.T, m *Manager, forced bool) string {
 	return jobId
 }
 
-// TestResumeInterruptedCancel covers a job left CANCELLING by a cancel that stopped before it
-// decided how the job ends. Either remote resumes the cancel at startup, or the job's next cancel
-// takes it over. Both decide from the job's recorded cancel.
-func TestResumeInterruptedCancel(t *testing.T) {
-	t.Run("startup resumes the cancel once the nodes connect", func(t *testing.T) {
-		m := newScriptedManager(t, 2, nil, answerState(flex.Work_CANCELLED, "cancelled"))
-		m.config.CancelResumeTimeout = 10 * time.Second
+// TestOrphanedCancel covers a job left CANCELLING by a cancel that stopped before it decided how
+// the job ends, for example because remote restarted. Remote does not resume such a cancel. The
+// job's last report ends it by the cancel's rules, or the job's next cancel takes it over.
+func TestOrphanedCancel(t *testing.T) {
+	report := func(t *testing.T, m *Manager, jobId string, requestID string, state flex.Work_State) {
+		t.Helper()
+		work := completedWork(jobId, requestID)
+		work.Status = &flex.Work_Status{State: state}
+		require.NoError(t, m.UpdateWork(work))
+	}
+
+	for _, tc := range []struct {
+		name         string
+		forced       bool
+		state1       flex.Work_State
+		wantState    beeremote.Job_State
+		wantFinishes int
+		wantAborts   int
+	}{
+		{name: "work that completed is finished", state1: flex.Work_COMPLETED, wantState: beeremote.Job_COMPLETED, wantFinishes: 1},
+		{name: "a forced cancel aborts work that completed", forced: true, state1: flex.Work_COMPLETED, wantState: beeremote.Job_CANCELLED, wantFinishes: 1, wantAborts: 1},
+		{name: "work that was cancelled is aborted", state1: flex.Work_CANCELLED, wantState: beeremote.Job_CANCELLED, wantAborts: 1},
+		{name: "a failed request is left to the next cancel", state1: flex.Work_FAILED, wantState: beeremote.Job_UNKNOWN},
+	} {
+		t.Run("the last report ends the job: "+tc.name, func(t *testing.T) {
+			m := newScriptedManager(t, 2, nil, answerNotFound)
+			jobId := storeCancellingJob(t, m, tc.forced)
+			recorder := recordAborts(m)
+
+			report(t, m, jobId, "0", flex.Work_COMPLETED)
+			require.Equal(t, beeremote.Job_CANCELLING, getReservationTestJob(t, m, jobId).GetStatus().GetState(), "request 1 may still report")
+			report(t, m, jobId, "1", tc.state1)
+
+			job := getReservationTestJob(t, m, jobId)
+			assert.Equal(t, tc.wantState, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+			assert.Equal(t, tc.wantFinishes, recorder.finishes)
+			assert.Equal(t, tc.wantAborts, recorder.aborts)
+		})
+	}
+
+	t.Run("a request that never reports leaves the job to the next cancel", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerNotFound)
 		jobId := storeCancellingJob(t, m, false)
 		recorder := recordAborts(m)
+		report(t, m, jobId, "0", flex.Work_COMPLETED)
+		require.Equal(t, beeremote.Job_CANCELLING, getReservationTestJob(t, m, jobId).GetStatus().GetState())
 
-		m.resumeCancels()
+		response := cancelJob(t, m, jobId, false)
 
+		assert.True(t, response.GetOk(), response.GetMessage())
 		job := getReservationTestJob(t, m, jobId)
 		assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		assert.Zero(t, recorder.finishes, "request 1 never completed")
 		assert.Equal(t, 1, recorder.aborts)
 		assert.Empty(t, m.cancelsInFlight, "a finished cancel must not stay in flight")
-	})
-
-	t.Run("startup keeps the job's finish rule", func(t *testing.T) {
-		m := newScriptedManager(t, 2, nil, answerCompleted)
-		m.config.CancelResumeTimeout = 10 * time.Second
-		jobId := storeCancellingJob(t, m, false)
-		recorder := recordAborts(m)
-
-		m.resumeCancels()
-
-		job := getReservationTestJob(t, m, jobId)
-		assert.Equal(t, beeremote.Job_COMPLETED, job.GetStatus().GetState(), "work that completed before the cancel is finished: %s", job.GetStatus().GetMessage())
-		assert.Equal(t, 1, recorder.finishes)
-		assert.Zero(t, recorder.aborts)
 	})
 
 	t.Run("a cancel takes over and keeps a recorded force", func(t *testing.T) {

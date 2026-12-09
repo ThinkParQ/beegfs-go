@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -785,37 +784,4 @@ func TestUpdateJobCancelKeepsRecordedCompleted(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestWaitForNodes checks that WaitForNodes waits only for the nodes assigned work, and gives up
-// once its timeout passed when one of them never connects.
-func TestWaitForNodes(t *testing.T) {
-	neverConnects := worker.Config{
-		ID: "1", Name: "test-node-1", Type: worker.Mock, MaxReconnectBackOff: 5,
-		MockConfig: worker.MockConfig{
-			Expectations: []worker.MockExpectation{
-				{MethodName: "connect", ReturnArgs: []any{false, errors.New("connection refused")}},
-				{MethodName: "disconnect", ReturnArgs: []any{nil}},
-			},
-		},
-	}
-	mgr, _, cleanup := newWorkTestManager(t, []worker.Config{schedulingWorkerConfig(), neverConnects})
-	defer cleanup()
-
-	assigned := func(node string) map[string]worker.WorkResult {
-		return map[string]worker.WorkResult{"0": {AssignedNode: node, AssignedPool: worker.Mock}}
-	}
-	skipped := map[string]worker.WorkResult{
-		"0": {},
-		"1": {AssignedNode: "0", AssignedPool: worker.Unknown},
-		"2": {AssignedNode: "not-in-pool", AssignedPool: worker.Mock},
-	}
-
-	assert.True(t, mgr.WaitForNodes(context.Background(), 10*time.Second, assigned("0"), skipped), "node 0 connects, and the rest has no node to wait for")
-	start := time.Now()
-	assert.False(t, mgr.WaitForNodes(context.Background(), 300*time.Millisecond, assigned("0"), assigned("1")), "node 1 never connects")
-	assert.Less(t, time.Since(start), 5*time.Second, "the wait must end at its timeout")
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	assert.False(t, mgr.WaitForNodes(ctx, time.Hour, assigned("1")), "a done context ends the wait")
 }

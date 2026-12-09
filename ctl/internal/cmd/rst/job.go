@@ -44,7 +44,8 @@ Because jobs can exist for paths that no longer exist in BeeGFS, recursive updat
 
 While a cancel asks the worker nodes to stop a job's work requests, the job is CANCELLING. New jobs that conflict with it are
 refused until the cancel ends. Cancelling a CANCELLING job does not start a second cancel, but a forced cancel makes the running
-one forced. If Remote restarts during a cancel, it resumes the cancel at startup.`,
+one forced. If Remote restarts during a cancel, the job stays CANCELLING until its work requests report their end, or until
+it is cancelled again.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
 				return fmt.Errorf("missing <path> argument. Usage: %s", cmd.Use)
