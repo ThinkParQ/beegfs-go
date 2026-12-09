@@ -1522,7 +1522,8 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 
 	pathEntry, commitAndRelease, err := m.pathStore.GetAndLockEntry(workResult.GetPath())
 	if err != nil {
-		if err == kvstore.ErrEntryNotInDB {
+		// ErrEntryAlreadyDeleted means the entry was deleted while this call waited for its lock.
+		if errors.Is(err, kvstore.ErrEntryNotInDB) || errors.Is(err, kvstore.ErrEntryAlreadyDeleted) {
 			return status.Errorf(codes.NotFound, "no jobs found for path %s", workResult.GetPath())
 		}
 		return status.Errorf(codes.Internal, "internal database error retrieving path entry (try again later): %s: %s", workResult.GetPath(), err)
