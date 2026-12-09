@@ -2,6 +2,7 @@ package job
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/gob"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"github.com/thinkparq/beegfs-go/rst/remote/internal/worker"
 	"github.com/thinkparq/protobuf/go/beeremote"
 	"github.com/thinkparq/protobuf/go/flex"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -337,5 +339,63 @@ func TestCancelRecordGob(t *testing.T) {
 		require.NoError(t, decoded.GobDecode(slices.Concat(length, jobData, buf.Bytes())))
 		assert.Zero(t, decoded.cancel)
 		assert.Len(t, decoded.WorkResults, 1)
+	})
+}
+
+// useCountingMetrics replaces m's job counters with ones a test can read.
+func useCountingMetrics(t *testing.T, m *Manager) *sdkmetric.ManualReader {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	meter := provider.Meter("job")
+	var err error
+	m.metrics.jobTerminal, err = meter.Int64Counter("remote.job.terminal")
+	require.NoError(t, err)
+	m.metrics.jobDuration, err = meter.Float64Histogram("remote.job.duration")
+	require.NoError(t, err)
+	m.metrics.jobActive, err = meter.Int64Counter("remote.job.active")
+	require.NoError(t, err)
+	return reader
+}
+
+// TestCancelMetrics checks that the job metrics see CANCELLING and the state a cancel ends a job
+// in.
+func TestCancelMetrics(t *testing.T) {
+	t.Run("a job entering CANCELLING is counted as active", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerNotFound)
+		reader := useCountingMetrics(t, m)
+		jobId := submitSplitJob(t, m)
+		recordAborts(m)
+
+		response := cancelJob(t, m, jobId, false)
+
+		require.True(t, response.GetOk(), response.GetMessage())
+		assert.Equal(t, int64(1), jobActiveValues(t, reader)[counterKey{"cancelling", 1}])
+		assert.Equal(t, int64(1), jobTerminalValues(t, reader)[counterKey{"cancelled", 1}])
+	})
+
+	// A job a restart left CANCELLING ends from its last report. When its lock then cannot be
+	// released, it ends FAILED, and the metrics must count it FAILED, not CANCELLED.
+	t.Run("an orphaned cancel whose lock release fails is counted as failed", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerNotFound)
+		reader := useCountingMetrics(t, m)
+		jobId := storeCancellingJob(t, m, false)
+		recordAborts(m)
+		m.releaseUnusedFileLockFn = func(string, map[string]*Job) (bool, error) {
+			return false, errors.New("entry is in use")
+		}
+
+		for _, requestID := range []string{"0", "1"} {
+			work := completedWork(jobId, requestID)
+			work.Status = &flex.Work_Status{State: flex.Work_CANCELLED}
+			require.NoError(t, m.UpdateWork(work))
+		}
+
+		job := getReservationTestJob(t, m, jobId)
+		require.Equal(t, beeremote.Job_FAILED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		terminal := jobTerminalValues(t, reader)
+		assert.Equal(t, int64(1), terminal[counterKey{"failed", 1}])
+		assert.Zero(t, terminal[counterKey{"cancelled", 1}])
 	})
 }

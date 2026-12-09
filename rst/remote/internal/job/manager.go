@@ -1125,7 +1125,10 @@ func (m *Manager) UpdatePaths(ctx context.Context, request *beeremote.UpdatePath
 // lead to inconsistent behavior considering most internal errors are likely database issues that
 // would cause the status not to be actually updated. As a result while the actual status of the job
 // may be indeterminate, the status recorded in the database should reflect the previous state,
-// ensuring UpdateJobs can be called multiple times once any internal issues are resolved. Generally
+// ensuring UpdateJobs can be called multiple times once any internal issues are resolved. A cancel is
+// the exception: it commits CANCELLING before it asks the nodes to stop. If its last step then
+// fails, the database holds CANCELLING and the nodes were already asked. The next cancel takes the
+// job over (see joinCancel), so retrying still works. Generally
 // internal errors should just be logged or returned to the user when handling interactive requests,
 // and the typical recovery path is to retry.
 //
@@ -1329,7 +1332,9 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 // always delete the job from the internal DB, at the risk of not fully cleaning up the job (e.g.,
 // leaving orphaned work requests on worker nodes or incomplete multipart uploads). If there were
 // any issues forcing the update the job status will indicate this. Generally callers should first
-// try to update a job and only force the update if absolutely necessary.
+// try to update a job and only force the update if absolutely necessary. The exception is a forced
+// cancel of a job whose cancel is already in flight. It makes the running cancel forced and returns
+// !success and !safeToDelete, because the job has not ended yet (see joinCancel).
 //
 // By default completed jobs are not updated and always return success, !safeToDelete and a warning
 // message. As a safety hatch completed jobs can be forcibly updated by specifying forceUpdate.
@@ -1441,6 +1446,7 @@ func (m *Manager) updateJobState(path string, job *Job, newState beeremote.Updat
 	}
 	job.cancel = cancelRecord{From: state, Forced: forceUpdate}
 	status.SetState(beeremote.Job_CANCELLING)
+	m.metrics.jobActive.Add(context.Background(), 1, metric.WithAttributes(attrState.String(jobStateString(beeremote.Job_CANCELLING)), attrRSTID.Int(int(job.Request.GetRemoteStorageTarget()))))
 	status.SetMessage("cancelling: stopping the job's work requests on the worker nodes")
 	return false, false, "", pending
 }
@@ -1564,7 +1570,14 @@ func (m *Manager) cancelOnNodes(pending *pendingCancel) {
 // It returns an error when the path entry cannot be locked or committed again. Each job then stays
 // CANCELLING as last committed, and its next cancel takes it over.
 func (m *Manager) finishPendingCancels(path string, pending []*pendingCancel, finish func(jobs map[string]*Job, outcomes map[string]cancelOutcome)) error {
-	defer m.releaseCancels(pending)
+	released := false
+	release := func() {
+		if !released {
+			m.releaseCancels(pending)
+			released = true
+		}
+	}
+	defer release()
 	for _, p := range pending {
 		m.cancelOnNodes(p)
 	}
@@ -1584,6 +1597,10 @@ func (m *Manager) finishPendingCancels(path string, pending []*pendingCancel, fi
 		outcomes[p.key.jobID] = cancelOutcome{success: success, safeToDelete: safeToDelete, message: message}
 	}
 	finish(pathEntry.Value, outcomes)
+	// The in-flight marks are cleared while the path lock is still held. A cancel that takes the
+	// lock right after the commit, such as a retry of a job this cancel left UNKNOWN, must not find
+	// them. joinCancel and finishOrphanedCancel read the marks only under the path lock.
+	release()
 	if err := commitAndRelease(); err != nil {
 		return fmt.Errorf("unable to commit and release entry for path %s, its cancelled jobs may stay CANCELLING until they are cancelled again: %w", path, err)
 	}
@@ -1605,18 +1622,30 @@ func (m *Manager) finishPendingCancels(path string, pending []*pendingCancel, fi
 //     job that already completed.
 //   - Otherwise the RST abort runs, see abortCancelledJob.
 func (m *Manager) finishCancel(job *Job, pending *pendingCancel) (success bool, safeToDelete bool, message string) {
+	from := job.cancel.From
+	defer m.recordCancelEnd(job, from)
+	return m.decideCancel(job, pending)
+}
+
+// recordCancelEnd runs once a cancel decided how a job ends. from is the state the job held when
+// the cancel began. Metrics count the job as ended when the cancel ends it, unless it had ended
+// before. A caller that may still change the job's state, as finishOrphanedCancel does when it
+// cannot release the content lock, runs this after that change.
+func (m *Manager) recordCancelEnd(job *Job, from beeremote.Job_State) {
+	status := job.GetStatus()
+	if !isTerminalState(from) && isTerminalState(status.GetState()) {
+		m.recordJobTerminal(job, jobStateString(status.GetState()))
+	}
+	status.SetUpdated(timestamppb.Now())
+}
+
+// decideCancel applies finishCancel's rules and clears the job's cancel record. It records no
+// metrics, see recordCancelEnd.
+func (m *Manager) decideCancel(job *Job, pending *pendingCancel) (success bool, safeToDelete bool, message string) {
 	status := job.GetStatus()
 	from := job.cancel.From
 	forceUpdate := job.cancel.Forced
 	job.cancel = cancelRecord{}
-
-	// Metrics count the job as ended when the cancel ends it, unless it had ended before.
-	defer func() {
-		if !isTerminalState(from) && isTerminalState(status.GetState()) {
-			m.recordJobTerminal(job, jobStateString(status.GetState()))
-		}
-		status.SetUpdated(timestamppb.Now())
-	}()
 
 	if pending != nil {
 		mergeCancelAnswers(job, pending)
@@ -1650,8 +1679,9 @@ func (m *Manager) finishCancel(job *Job, pending *pendingCancel) (success bool, 
 //   - A cancel in flight owns the job, so nothing is done. Its step 3 ends the job.
 //   - While a work request may still report, nothing is done. Its report runs this again.
 //   - Otherwise the job ends by the rules of finishCancel. There are no answers to merge, because
-//     every work request's last report is recorded. A FAILED request is still held by its node, so
-//     an unforced cancel leaves the job UNKNOWN and the next cancel stops the request.
+//     every work request's last report is recorded. A FAILED request is neither CANCELLED nor
+//     COMPLETED, so an unforced cancel leaves the job UNKNOWN. Its node deleted the request once the
+//     FAILED report was delivered, so the next cancel gets NotFound, which counts as CANCELLED.
 //
 // A work request that will never report again leaves the job CANCELLING. Examples are one the node
 // cancelled before the restart, whose answer was lost, and one on a node that does not return. The
@@ -1669,7 +1699,9 @@ func (m *Manager) finishOrphanedCancel(path string, job *Job, jobs map[string]*J
 		}
 	}
 
-	m.finishCancel(job, nil)
+	// The metrics wait until the lock release below, which can still end the job FAILED.
+	defer m.recordCancelEnd(job, job.cancel.From)
+	m.decideCancel(job, nil)
 	m.log.Info("ended a job whose cancel stopped before it decided how the job ends",
 		zap.String("path", path), zap.String("jobID", job.GetId()), zap.String("state", job.GetStatus().GetState().String()))
 	if job.Request.HasBuilder() {
