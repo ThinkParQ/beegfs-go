@@ -1872,7 +1872,12 @@ func (m *Manager) finishJobCompletedBeforeCancel(job *Job) (success bool, safeTo
 // if there was an internal problem updating the results or job, otherwise the result of the update
 // are reflected in the Job status and message. It may update the job status and also return an
 // error for some corner cases.
-func (m *Manager) UpdateWork(workResult *flex.Work) error {
+//
+// A RUNNING report is a node asking to start a work request. The node writes nothing until this
+// answers OK, so the start is committed before the answer, and a failed commit answers Unavailable
+// so the node asks again. See refuseStart for the answers that make the node discard the request.
+func (m *Manager) UpdateWork(workResult *flex.Work) (err error) {
+	isStart := workResult.GetStatus().GetState() == flex.Work_RUNNING
 
 	pathEntry, commitAndRelease, err := m.pathStore.GetAndLockEntry(workResult.GetPath())
 	if err != nil {
@@ -1882,10 +1887,25 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 		}
 		return status.Errorf(codes.Internal, "internal database error retrieving path entry (try again later): %s: %s", workResult.GetPath(), err)
 	}
-	defer commitAndRelease()
+	defer func() {
+		commitErr := commitAndRelease()
+		if commitErr == nil {
+			return
+		}
+		m.log.Warn("unable to commit a work result", zap.String("path", workResult.GetPath()), zap.String("jobID", workResult.GetJobId()),
+			zap.String("requestID", workResult.GetRequestId()), zap.String("workState", workResult.GetStatus().GetState().String()), zap.Error(commitErr))
+		if isStart {
+			err = status.Errorf(codes.Unavailable, "unable to record the start of job %s request %s (try again): %s", workResult.GetJobId(), workResult.GetRequestId(), commitErr)
+		}
+	}()
 	job, ok := pathEntry.Value[workResult.GetJobId()]
 	if !ok {
 		return status.Errorf(codes.NotFound, "path %s exists but does not have job ID %s", workResult.GetPath(), workResult.GetJobId())
+	}
+	if isStart {
+		if refusal := m.refuseStart(workResult.GetPath(), job, pathEntry.Value, workResult); refusal != nil {
+			return refusal
+		}
 	}
 
 	// Guard: persist the work result for inspection but do not process it further if the job is
@@ -2094,11 +2114,69 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 	return nil
 }
 
+// refuseStart runs when a node asks to start a work request, by reporting it RUNNING to UpdateWork.
+// path and jobs are the path entry's key and jobs, and job is the report's job. It returns the
+// answer that makes the node discard the request without writing, or nil when the start goes on
+// through UpdateWork's other checks, such as the part check:
+//   - Aborted when the job ended. Its outcome is decided, so no request of it may write again.
+//   - NotFound when the job has no such request. Remote never committed the plan that holds it,
+//     for example when it stopped between sending the job's requests and committing the job.
+//   - Aborted when the request was recorded COMPLETED, CANCELLED or FAILED. The node runs a copy
+//     from before that end, for example one replayed from its journal after a restart.
+//   - FailedPrecondition when the parts of a sync request do not match its segment. The copy comes
+//     from an older plan of the job, for example one a node replayed after a restart of remote. Its
+//     request may reach remote after the node already replaced the copy with the current one.
+//     Nothing is recorded, because the copy has not written. A report that may follow writes goes
+//     to refuseMismatchedWorkResult instead, which marks the job UNKNOWN.
+//   - Aborted when a cancel owns the job (CANCELLING). The node then drops the request without
+//     reporting again, so the request is recorded CANCELLED here. It never wrote, and the job can
+//     end once no other request may still report, see finishOrphanedCancel.
+func (m *Manager) refuseStart(path string, job *Job, jobs map[string]*Job, report *flex.Work) error {
+	requestID := report.GetRequestId()
+	if job.InTerminalState() {
+		return status.Errorf(codes.Aborted, "job %s already ended %s, so its request %s must not start", job.GetId(), job.GetStatus().GetState(), requestID)
+	}
+	entry, ok := job.WorkResults[requestID]
+	if !ok {
+		return status.Errorf(codes.NotFound, "job %s has no work request %s, so it must not start", job.GetId(), requestID)
+	}
+	switch recorded := entry.Status().GetState(); recorded {
+	case flex.Work_COMPLETED, flex.Work_CANCELLED, flex.Work_FAILED:
+		return status.Errorf(codes.Aborted, "work request %s of job %s already ended %s, so it must not start again", requestID, job.GetId(), recorded)
+	}
+	// Only sync jobs are checked, as in UpdateWork. Mock nodes in tests report no parts.
+	if job.Request.HasSync() {
+		if mismatch := job.checkPartsMatchSegment(requestID, report.GetParts()); mismatch != nil {
+			m.log.Info("refusing to start a copy of a work request from an older plan of its job",
+				zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", path), zap.Error(mismatch))
+			return status.Errorf(codes.FailedPrecondition, "work request %s of job %s does not match the job's segments, so it must not start: %s", requestID, job.GetId(), mismatch)
+		}
+	}
+	if !job.InCancellingState() {
+		return nil
+	}
+
+	before := entry.Status().GetState()
+	recorded := &flex.Work{Path: job.Request.GetPath(), JobId: job.GetId(), RequestId: requestID}
+	if entry.WorkResult != nil {
+		recorded = proto.Clone(entry.WorkResult).(*flex.Work)
+	}
+	recorded.Status = &flex.Work_Status{
+		State:   flex.Work_CANCELLED,
+		Message: "remote refused to start the work request because the job is being cancelled, so its node discarded it without writing",
+	}
+	entry.WorkResult = recorded
+	job.WorkResults[requestID] = entry
+	m.workerManager.RecordWorkTransition(before, flex.Work_CANCELLED, job.Request.GetRemoteStorageTarget())
+	m.finishOrphanedCancel(path, job, jobs)
+	return status.Errorf(codes.Aborted, "job %s is being cancelled, so its request %s must not start", job.GetId(), requestID)
+}
+
 // refuseMismatchedWorkResult runs when UpdateWork gets a report whose parts do not match the
 // segment of its request (see checkPartsMatchSegment). That happens when a node runs a copy of the
 // request built from other segments, for example one remote adopted when the node answered
-// AlreadyExists. The report is not recorded, so the job's results keep matching its segments.
-// Instead:
+// AlreadyExists. A request to start such a copy never gets here, because refuseStart refuses it
+// first. The report is not recorded, so the job's results keep matching its segments. Instead:
 //   - The request's recorded result becomes UNKNOWN. UpdateWork never finishes a job while one of
 //     its results is UNKNOWN. So reports from the other requests can not finish the job with the
 //     wrong parts.
