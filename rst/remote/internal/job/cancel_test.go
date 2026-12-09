@@ -17,6 +17,8 @@ import (
 	"github.com/thinkparq/protobuf/go/beeremote"
 	"github.com/thinkparq/protobuf/go/flex"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -95,13 +97,20 @@ func (h *heldCancel) finish(t *testing.T) *beeremote.UpdateJobsResponse {
 // that waits for the path lock held by a cancel would block until the cancel ends.
 func withinDeadline(t *testing.T, what string, call func() error) {
 	t.Helper()
+	require.NoError(t, answerWithinDeadline(t, what, call), what)
+}
+
+// answerWithinDeadline is withinDeadline for a call whose error is its answer.
+func answerWithinDeadline(t *testing.T, what string, call func() error) error {
+	t.Helper()
 	result := make(chan error, 1)
 	go func() { result <- call() }()
 	select {
 	case err := <-result:
-		require.NoError(t, err, what)
+		return err
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, what+" waited for the cancel, so the cancel holds the path lock while it asks the nodes")
+		return nil
 	}
 }
 
@@ -146,15 +155,22 @@ func TestCancelReleasesPathLockWhileNodesAnswer(t *testing.T) {
 		recorder := recordAborts(m)
 
 		held.start(t, m, jobId, false)
-		running := completedWork(jobId, "0")
-		running.Status = &flex.Work_Status{State: flex.Work_RUNNING}
-		withinDeadline(t, "a progress report", func() error { return m.UpdateWork(running) })
-		assert.Equal(t, beeremote.Job_CANCELLING, getReservationTestJob(t, m, jobId).GetStatus().GetState(), "a RUNNING report must not move the job back to RUNNING")
+		start := completedWork(jobId, "0")
+		start.Status = &flex.Work_Status{State: flex.Work_RUNNING}
+		err := answerWithinDeadline(t, "a node asking to start request 0", func() error { return m.UpdateWork(start) })
+		require.Equal(t, codes.Aborted, status.Code(err), "a request of a CANCELLING job must not start: %v", err)
+		job := getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_CANCELLING, job.GetStatus().GetState(), "a refused start must not move the job back to RUNNING")
+		pathEntry, release, err := m.pathStore.GetAndLockEntry(newReservationRequest(false, "").GetPath())
+		require.NoError(t, err)
+		recorded := pathEntry.Value[jobId].WorkResults["0"].WorkResult.GetStatus().GetState()
+		require.NoError(t, release())
+		assert.Equal(t, flex.Work_CANCELLED, recorded, "the node drops a refused start, so remote records it")
 
 		response := held.finish(t)
 
 		assert.True(t, response.GetOk(), response.GetMessage())
-		job := getReservationTestJob(t, m, jobId)
+		job = getReservationTestJob(t, m, jobId)
 		assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
 		assert.Zero(t, recorder.finishes)
 		assert.Equal(t, 1, recorder.aborts)
@@ -397,5 +413,101 @@ func TestCancelMetrics(t *testing.T) {
 		terminal := jobTerminalValues(t, reader)
 		assert.Equal(t, int64(1), terminal[counterKey{"failed", 1}])
 		assert.Zero(t, terminal[counterKey{"cancelled", 1}])
+	})
+}
+
+// TestStartAnswers covers remote's answer when a node asks to start a work request by reporting it
+// RUNNING. A node writes nothing until the answer is OK, see refuseStart.
+func TestStartAnswers(t *testing.T) {
+	start := func(jobId string, requestID string) *flex.Work {
+		work := completedWork(jobId, requestID)
+		work.Status = &flex.Work_Status{State: flex.Work_RUNNING}
+		return work
+	}
+	report := func(t *testing.T, m *Manager, jobId string, requestID string, state flex.Work_State) {
+		t.Helper()
+		work := completedWork(jobId, requestID)
+		work.Status = &flex.Work_Status{State: state}
+		require.NoError(t, m.UpdateWork(work))
+	}
+	recordedState := func(t *testing.T, m *Manager, jobId string, requestID string) flex.Work_State {
+		t.Helper()
+		pathEntry, release, err := m.pathStore.GetAndLockEntry(newReservationRequest(false, "").GetPath())
+		require.NoError(t, err)
+		defer func() { require.NoError(t, release()) }()
+		return pathEntry.Value[jobId].WorkResults[requestID].WorkResult.GetStatus().GetState()
+	}
+
+	t.Run("a request of a scheduled job may start, and the job is RUNNING", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerNotFound)
+		jobId := submitSplitJob(t, m)
+
+		require.NoError(t, m.UpdateWork(start(jobId, "0")))
+
+		assert.Equal(t, beeremote.Job_RUNNING, getReservationTestJob(t, m, jobId).GetStatus().GetState())
+		assert.Equal(t, flex.Work_RUNNING, recordedState(t, m, jobId, "0"))
+	})
+
+	t.Run("a request the job does not have must not start", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerNotFound)
+		jobId := submitSplitJob(t, m)
+
+		err := m.UpdateWork(start(jobId, "7"))
+
+		assert.Equal(t, codes.NotFound, status.Code(err), err)
+	})
+
+	t.Run("a request of a job remote does not know must not start", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerNotFound)
+		submitSplitJob(t, m)
+
+		err := m.UpdateWork(start("a-job-remote-never-committed", "0"))
+
+		assert.Equal(t, codes.NotFound, status.Code(err), err)
+	})
+
+	for _, ended := range []flex.Work_State{flex.Work_COMPLETED, flex.Work_CANCELLED, flex.Work_FAILED} {
+		t.Run("a request recorded "+ended.String()+" must not start again", func(t *testing.T) {
+			m := newScriptedManager(t, 2, nil, answerNotFound)
+			jobId := submitSplitJob(t, m)
+			report(t, m, jobId, "0", ended)
+
+			err := m.UpdateWork(start(jobId, "0"))
+
+			assert.Equal(t, codes.Aborted, status.Code(err), err)
+			assert.Equal(t, ended, recordedState(t, m, jobId, "0"), "a refused start must not change the record")
+		})
+	}
+
+	t.Run("a request of a job that ended must not start", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerNotFound)
+		jobId := submitSplitJob(t, m)
+		recordAborts(m)
+		require.True(t, cancelJob(t, m, jobId, false).GetOk())
+		require.Equal(t, beeremote.Job_CANCELLED, getReservationTestJob(t, m, jobId).GetStatus().GetState())
+
+		err := m.UpdateWork(start(jobId, "0"))
+
+		assert.Equal(t, codes.Aborted, status.Code(err), err)
+	})
+
+	t.Run("a request of a CANCELLING job must not start, and the job ends once the others did", func(t *testing.T) {
+		m := newScriptedManager(t, 2, nil, answerNotFound)
+		jobId := storeCancellingJob(t, m, false)
+		recorder := recordAborts(m)
+
+		err := m.UpdateWork(start(jobId, "0"))
+
+		require.Equal(t, codes.Aborted, status.Code(err), err)
+		assert.Equal(t, flex.Work_CANCELLED, recordedState(t, m, jobId, "0"), "the node drops a refused start, so remote records it")
+		require.Equal(t, beeremote.Job_CANCELLING, getReservationTestJob(t, m, jobId).GetStatus().GetState(), "request 1 may still report")
+
+		err = m.UpdateWork(start(jobId, "1"))
+
+		require.Equal(t, codes.Aborted, status.Code(err), err)
+		job := getReservationTestJob(t, m, jobId)
+		assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
+		assert.Zero(t, recorder.finishes)
+		assert.Equal(t, 1, recorder.aborts)
 	})
 }

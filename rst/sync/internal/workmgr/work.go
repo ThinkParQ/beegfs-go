@@ -18,6 +18,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -25,6 +27,28 @@ const (
 	// UpdateWorkRequestTimeout bounds a single attempt to update a work request to remote.
 	UpdateWorkRequestTimeout               = 30 * time.Second
 	workDelayMinimum         time.Duration = time.Second
+	// startRetryMinDelay and startRetryMaxDelay bound the wait between attempts to ask remote to
+	// start a work request, see askToStart. The wait doubles after each failed attempt.
+	startRetryMinDelay = time.Second
+	startRetryMaxDelay = 30 * time.Second
+)
+
+// startAnswer is how askToStart ended.
+type startAnswer int
+
+const (
+	// startAllowed means remote recorded the start, so the request may write.
+	startAllowed startAnswer = iota
+	// startRefused means remote told the node to discard the request without writing. Remote does
+	// not know the request, the job ended or is being cancelled, or the request is from an older
+	// plan of the job.
+	startRefused
+	// startCancelled means a cancel of the request arrived while the node waited for remote. The
+	// cancel takes the journal entry once the worker releases it.
+	startCancelled
+	// startShutDown means the node is stopping. The journal entry stays, and the replay after the
+	// restart asks again.
+	startShutDown
 )
 
 // sendOutcome is what sendWorkResult learned about the work result.
@@ -72,6 +96,11 @@ type workEntry struct {
 	// latest status and details about what parts have/haven't been completed from the work request.
 	WorkResult   *work
 	ExecuteAfter time.Time
+	// StartAllowed records that remote answered OK when this node asked to start the request, see
+	// askToStart. Only then may the request write. An entry without it never wrote, so a new copy of
+	// the same request from remote replaces it, see SubmitWorkRequest. An entry from a build without
+	// this field decodes as false, which is safe, because that request asks again before it writes.
+	StartAllowed bool
 }
 
 // workRequest is a wrapper around the protobuf defined WorkRequest type to
@@ -383,14 +412,27 @@ func (w *worker) process(shutdownCtx context.Context, work workAssignment) {
 		log.Warn("error updating journal work entry to running", zap.Error(err))
 	}
 
-	// Make a best-effort attempt to notify remote that the job is running. A failure is
-	// logged and not retried because the final result is sent with retries when the work
-	// completes.
-	updateCtx, cancel := context.WithTimeout(work.ctx, UpdateWorkRequestTimeout)
-	if _, err := w.beeRemoteClient.UpdateWorkRequest(updateCtx, result.Work); err != nil {
-		log.Warn("unable to update remote job status to running; continuing work request without retrying", zap.Error(err))
+	// Nothing is written until remote recorded the start, see askToStart. This includes a request
+	// resumed from the journal after a restart.
+	switch w.askToStart(shutdownCtx, work, result.Work, log) {
+	case startAllowed:
+		entry.StartAllowed = true
+		if err := commitJournalEntry(kvstore.WithUpdateOnly(true)); err != nil {
+			log.Warn("error recording that remote allowed the work request to start", zap.Error(err))
+		}
+	case startRefused:
+		cleanupEntries = true
+		return
+	case startCancelled:
+		status.SetState(flex.Work_CANCELLED)
+		status.SetMessage("work request was cancelled before remote allowed it to start")
+		return
+	case startShutDown:
+		status.SetState(flex.Work_RESCHEDULED)
+		status.SetMessage("stopped before remote allowed the work request to start because the node is shutting down (it will resume)")
+		entry.ExecuteAfter = time.Time{}
+		return
 	}
-	cancel()
 
 	if request.HasBuilder() {
 		cleanupEntries = w.processBuilder(shutdownCtx, work, client, entry, log)
@@ -529,6 +571,69 @@ func (w *worker) processBuilder(shutdownCtx context.Context, work workAssignment
 		result = &rst.SchedulingResult{Err: fmt.Errorf("job builder returned unexpected scheduling result")}
 	}
 	return w.updateBuilderJob(shutdownCtx, work, entry, result)
+}
+
+// askToStart runs before a work request writes anything. It reports the request RUNNING to remote
+// and waits for the answer. Remote answers OK only after it committed the start, so remote knows
+// about every request that writes. Without this, a node could run a request that remote sent but
+// never recorded, for example when remote stopped between sending a job's requests and committing
+// the job. Remote would then not know who writes to the file.
+//
+// Inputs: report is the request's result, already set RUNNING. work.ctx ends on a cancel of the
+// request or on a shutdown, and shutdownCtx ends only on a shutdown.
+//
+// The rules:
+//   - OK: the request may write.
+//   - NotFound, Aborted or FailedPrecondition: remote does not know the request, the job ended or
+//     is being cancelled, or the request's parts do not match the job's plan. The request is
+//     discarded without writing.
+//   - Any other error: remote is unreachable or could not commit. The node asks again, with a
+//     wait that grows from startRetryMinDelay to startRetryMaxDelay.
+//   - A cancel or a shutdown ends the wait, see startAnswer.
+//
+// The journal entry stays locked during the wait, as it does while the request runs. A cancel
+// ends work.ctx first, which cuts off the attempt, so the cancel does not wait for remote.
+func (w *worker) askToStart(shutdownCtx context.Context, work workAssignment, report *flex.Work, log *zap.Logger) startAnswer {
+	delay := startRetryMinDelay
+	for attempt := 1; ; attempt++ {
+		if shutdownCtx.Err() != nil {
+			return startShutDown
+		}
+		if work.ctx.Err() != nil {
+			return startCancelled
+		}
+		attemptCtx, cancel := context.WithTimeout(work.ctx, UpdateWorkRequestTimeout)
+		_, err := w.beeRemoteClient.UpdateWorkRequest(attemptCtx, report)
+		cancel()
+		if err == nil {
+			return startAllowed
+		}
+		switch grpcstatus.Code(err) {
+		case codes.NotFound, codes.Aborted:
+			log.Info("remote refused to start the work request, so it is discarded without writing", zap.Error(err))
+			return startRefused
+		case codes.FailedPrecondition:
+			log.Info("remote refused to start the work request because it does not match the job, so it is discarded without writing", zap.Error(err))
+			return startRefused
+		}
+		if shutdownCtx.Err() != nil {
+			return startShutDown
+		}
+		if work.ctx.Err() != nil {
+			return startCancelled
+		}
+		// The first failure is a warning. Later ones are not, so an outage does not flood the log.
+		if attempt == 1 {
+			log.Warn("unable to ask remote to start the work request, retrying until remote answers", zap.Error(err))
+		} else {
+			log.Debug("unable to ask remote to start the work request, retrying", zap.Error(err), zap.Int("attempt", attempt))
+		}
+		select {
+		case <-work.ctx.Done():
+		case <-time.After(delay):
+		}
+		delay = min(2*delay, startRetryMaxDelay)
+	}
 }
 
 // sendWorkResult reports a work result to remote and returns the outcome. The caller decides what
