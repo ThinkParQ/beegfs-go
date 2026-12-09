@@ -1383,6 +1383,7 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 				NewState:    flex.UpdateWorkRequest_CANCELLED,
 				RSTID:       job.Request.GetRemoteStorageTarget(),
 			})
+			m.stopStaleCopies(job)
 			if !success {
 				if !forceUpdate {
 					status.SetState(beeremote.Job_UNKNOWN)
@@ -1778,6 +1779,54 @@ func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismat
 	status.SetUpdated(timestamppb.Now())
 	if !isTerminalState(initialState) {
 		m.recordJobTerminal(job, jobStateString(beeremote.Job_UNKNOWN))
+	}
+}
+
+// stopStaleCopies runs after a cancel's answers replaced a sync job's work results. It looks for
+// answers whose parts do not match their request's segment. Such an answer comes from a copy of the
+// request from an older plan of the job, the copy whose reports UpdateWork refuses (see
+// refuseMismatchedWorkResult). UpdateWork never records the copy's parts, but workermgr.UpdateJob
+// takes the parts from every answer, so the copy's parts arrive this way instead.
+//
+// The copy has stopped, because a node drops a request once it answers a cancel. But its parts
+// cover other byte ranges than the request's segment, so the job must not finish from them. A
+// finish would refuse them as a bug, and the cancel would end the job FAILED. For each such answer:
+//   - The parts become the segment's parts with unknown progress, as in a refusal. A download abort
+//     then writes a stub, because the copy may have written to the file.
+//   - A COMPLETED answer becomes CANCELLED. The job then has a request that did not complete, so
+//     the cancel aborts it instead of finishing it.
+//
+// An answer without parts is left alone. UpdateJob then keeps the recorded parts, and a refusal
+// already recorded the segment's parts. Mock jobs are not checked, as in UpdateWork.
+func (m *Manager) stopStaleCopies(job *Job) {
+	if !job.Request.HasSync() {
+		return
+	}
+	segments := job.GetSegments()
+	for requestID, result := range job.WorkResults {
+		parts := result.WorkResult.GetParts()
+		if len(parts) == 0 {
+			continue
+		}
+		mismatch := job.checkPartsMatchSegment(requestID, parts)
+		if mismatch == nil {
+			continue
+		}
+		index, err := strconv.Atoi(requestID)
+		if err != nil || index < 0 || index >= len(segments) {
+			// The job's results are keyed by its own segments, so this cannot happen. Without a
+			// segment there are no parts to put in, and a finish refuses the result as a bug.
+			continue
+		}
+		m.log.Warn("a cancel's answer has parts that do not match the job's segments, so the job is aborted instead of finished",
+			zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", job.Request.GetPath()), zap.Error(mismatch))
+		result.WorkResult.Parts = newWorkPartsProgressUnknown(segments[index])
+		if result.Status().GetState() == flex.Work_COMPLETED {
+			result.Status().SetState(flex.Work_CANCELLED)
+			m.workerManager.RecordWorkTransition(flex.Work_COMPLETED, flex.Work_CANCELLED, job.Request.GetRemoteStorageTarget())
+		}
+		result.Status().SetMessage(result.Status().GetMessage() + "; the answer's parts do not match this request's segment, so it came from a copy of the request from an older plan of the job: " + mismatch.Error())
+		job.WorkResults[requestID] = result
 	}
 }
 
