@@ -794,7 +794,7 @@ func statusFromTargetCounts(counts targetCounts) (PathStatus, UnsyncedCause) {
 // isJobInProgress indicates a job is still in open and may result in synchronization.
 func isJobInProgress(state beeremote.Job_State) bool {
 	switch state {
-	case beeremote.Job_UNASSIGNED, beeremote.Job_RESERVED, beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_ERROR:
+	case beeremote.Job_UNASSIGNED, beeremote.Job_RESERVED, beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_ERROR, beeremote.Job_CANCELLING:
 		return true
 	}
 	return false

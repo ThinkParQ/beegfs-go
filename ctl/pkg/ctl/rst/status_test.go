@@ -374,6 +374,7 @@ func TestJobStateClassification(t *testing.T) {
 		beeremote.Job_SCHEDULED:  true,
 		beeremote.Job_RUNNING:    true,
 		beeremote.Job_ERROR:      true,
+		beeremote.Job_CANCELLING: true,
 	}
 	needsAttention := map[beeremote.Job_State]bool{
 		beeremote.Job_FAILED:    true,
