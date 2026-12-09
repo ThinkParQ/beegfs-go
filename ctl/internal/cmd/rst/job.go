@@ -40,7 +40,12 @@ func newCancelCmd() *cobra.Command {
 By default all incomplete jobs for the exact <path> specified are cancelled. Also specify the job ID to update a single job.
 To update multiple paths at once use the recurse flag to update all paths prefixed by <path>.
 
-Because jobs can exist for paths that no longer exist in BeeGFS, recursive updates are based on the Remote database, not what files currently exist.`,
+Because jobs can exist for paths that no longer exist in BeeGFS, recursive updates are based on the Remote database, not what files currently exist.
+
+While a cancel asks the worker nodes to stop a job's work requests, the job is CANCELLING. New jobs that conflict with it are
+refused until the cancel ends. Cancelling a CANCELLING job does not start a second cancel, but a forced cancel makes the running
+one forced. If Remote restarts during a cancel, the job stays CANCELLING until its work requests report their end, or until
+it is cancelled again.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
 				return fmt.Errorf("missing <path> argument. Usage: %s", cmd.Use)
@@ -65,6 +70,7 @@ Because jobs can exist for paths that no longer exist in BeeGFS, recursive updat
 	This attempts to be as thorough as possible and will ignore errors it encounters along the way to complete the following:
 	(a) Always attempts to verify worker nodes are no longer running work requests even if they were already cancelled.
 	(b) Aborts outstanding external transfers (such as multipart uploads), even if some work requests could not be definitely cancelled.
+	    A job whose work requests all completed before the cancel reached them is finished first, so its transfers are kept.
 	(c) Updates the job state to cancelled so it can be cleaned up (deleted).
 	WARNING: If a worker node cannot be reached, its work requests are cancelled without confirmation. If that node later rejoins
 	with its work journal intact, it resumes those work requests, which can overwrite newer data for the same path. Only force cancel

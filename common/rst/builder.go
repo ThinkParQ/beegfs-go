@@ -214,7 +214,7 @@ func (c *JobBuilderClient) ExecuteWorkRequestPart(shutdownCtx context.Context, w
 	return &SchedulingResult{Err: ErrUnsupportedOpForRST}
 }
 
-func (c *JobBuilderClient) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) (err error) {
+func (c *JobBuilderClient) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock ContentLock) (err error) {
 	return ErrUnsupportedOpForRST
 }
 

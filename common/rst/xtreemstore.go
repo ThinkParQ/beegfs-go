@@ -233,7 +233,7 @@ func (x *xtreemstoreS3Provider) IsWorkRequestReady(shutdownCtx context.Context, 
 	return
 }
 
-func (x *xtreemstoreS3Provider) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) (err error) {
+func (x *xtreemstoreS3Provider) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock ContentLock) (err error) {
 	request := job.GetRequest()
 	if !request.HasSync() {
 		return ErrReqAndRSTTypeMismatch
@@ -243,7 +243,7 @@ func (x *xtreemstoreS3Provider) CompleteWorkRequests(ctx context.Context, job *b
 		err = x.resolveBulkRequest(job.GetRequest().GetBulkInfo(), xtreemstoreS3BulkRequestComplete, err)
 	}()
 
-	err = x.Provider.CompleteWorkRequests(ctx, job, workResults, abort)
+	err = x.Provider.CompleteWorkRequests(ctx, job, workResults, abort, contentLock)
 	return
 }
 

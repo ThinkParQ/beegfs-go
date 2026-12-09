@@ -13,6 +13,13 @@ type MockNode struct {
 	mock.Mock
 }
 
+// MockUpdateWorkFn answers an UpdateWork call on a MockNode. See MockNode.UpdateWork.
+type MockUpdateWorkFn func(request *flex.UpdateWorkRequest) (*flex.Work, error)
+
+// MockSubmitWorkFn answers a SubmitWork call on a MockNode, the way MockUpdateWorkFn does for
+// UpdateWork.
+type MockSubmitWorkFn func(request *flex.WorkRequest) (*flex.Work, error)
+
 var _ Worker = &MockNode{}
 var _ grpcClientHandler = &MockNode{}
 
@@ -56,6 +63,10 @@ func (n *MockNode) SubmitWork(request *flex.WorkRequest) (*flex.Work, error) {
 	}
 	args := n.Called(request)
 
+	if answer, ok := args.Get(0).(MockSubmitWorkFn); ok {
+		return answer(request)
+	}
+
 	// A mock node simulates declining while draining by returning ErrNodeDraining, which is handled
 	// the same way BeeSyncNode handles a node that answers with SubmitWorkResponse_DRAINING.
 	if errors.Is(args.Error(1), ErrNodeDraining) {
@@ -97,6 +108,12 @@ func (n *MockNode) UpdateWork(request *flex.UpdateWorkRequest) (*flex.Work, erro
 		return nil, fmt.Errorf("unable to update work request on a node that is %s", state)
 	}
 	args := n.Called(request)
+
+	// A MockUpdateWorkFn return argument answers the call itself, so a test can script each answer,
+	// including nil, nil. Its errors do not count as a broken connection.
+	if answer, ok := args.Get(0).(MockUpdateWorkFn); ok {
+		return answer(request)
+	}
 
 	if args.Error(1) != nil {
 		select {

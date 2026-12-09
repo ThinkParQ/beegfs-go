@@ -533,13 +533,23 @@ func (w *worker) processBuilder(shutdownCtx context.Context, work workAssignment
 
 // sendWorkResult reports a work result to remote and returns the outcome. The caller decides what
 // to do with the journal entry based on the returned sendOutcome.
+//
+// Each attempt is limited to UpdateWorkRequestTimeout. It runs on a context from
+// rst.DetachFromShutdown, so the two ways work.ctx can end are handled differently:
+//   - A shutdown does not cut off an attempt. A stopping node gets one attempt to report, and that
+//     attempt runs after the shutdown has already cancelled work.ctx.
+//   - A user's cancel cuts off the attempt at once. Remote's cancel waits for this worker to
+//     release the journal entry, and the node's answer to the cancel carries this result to remote.
+//     So the attempt is not needed, and letting it run would only delay the cancel.
+//
+// A request already sent still runs on remote, because remote ignores the call's context. While
+// the job is CANCELLING, remote records the result and leaves the outcome to the cancel. Remote
+// ignores it if the cancel ended the job, or uses it to settle a job the cancel left UNKNOWN.
 func (w *worker) sendWorkResult(shutdownCtx context.Context, work workAssignment, workResult *flex.Work) sendOutcome {
 	log := w.log.With(zap.Any("jobID", work.jobID), zap.Any("requestID", work.workRequestID), zap.Any("submissionID", work.submissionID))
 
 	for work.ctx.Err() == nil || shutdownCtx.Err() != nil {
-		// Detached from work.ctx so cancelling it cannot abort an attempt already inflight and leave the
-		// outcome unknown.
-		updateCtx, cancel := context.WithTimeout(context.WithoutCancel(work.ctx), UpdateWorkRequestTimeout)
+		updateCtx, cancel := rst.DetachFromShutdown(work.ctx, shutdownCtx, UpdateWorkRequestTimeout)
 		canRetry, err := w.beeRemoteClient.UpdateWorkRequest(updateCtx, workResult)
 		cancel()
 
@@ -552,6 +562,11 @@ func (w *worker) sendWorkResult(shutdownCtx context.Context, work workAssignment
 			// Only allowed shutdown one attempt and it failed so keep the entries.
 			log.Warn("error sending work result to remote", zap.Error(err))
 			return sendFailedSyncShutDown
+		} else if work.ctx.Err() != nil {
+			// The user cancelled the work request during this attempt, which is expected when the
+			// cancel races the result. It is not a failure to reach remote.
+			log.Debug("stopped sending work result because the work request was cancelled", zap.Error(err))
+			break
 		}
 
 		log.Warn("error sending work result to remote (retrying indefinitely)", zap.Error(err))

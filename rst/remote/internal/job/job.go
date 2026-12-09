@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,7 +34,22 @@ type Job struct {
 	// requests on-disk as they contain a lot of duplicate information that can be regenerated as
 	// needed from the job request and segments.
 	WorkResults map[string]worker.WorkResult
+	// cancel describes the cancel that owns the job while it is CANCELLING. It is zero otherwise.
+	cancel cancelRecord
 	// IMPORTANT: When adding fields update the gob serialization and deserialization methods.
+}
+
+// cancelRecord is what a cancel records when it moves a job to CANCELLING. The cancel decides how
+// the job ends from the job's results and these fields, after the nodes answered. It is persisted,
+// so a cancel interrupted by a restart is finished with the same rules, see finishOrphanedCancel
+// and joinCancel.
+type cancelRecord struct {
+	// From is the state the job held when the cancel began. A job whose outcome was already
+	// decided before the cancel is never finished by it, see finishNotAttempted.
+	From beeremote.Job_State
+	// Forced is set when any cancel of the job asked to force it, including one that arrived while
+	// the job was already CANCELLING.
+	Forced bool
 }
 
 // Get() returns the protocol buffer defined message representing a single Job.
@@ -73,9 +91,19 @@ func (j *Job) InReservedState() bool {
 	return j.GetStatus().GetState() == beeremote.Job_RESERVED
 }
 
-// InActiveState() returns true if the job is active and not in a failed or terminal state.
+// InActiveState() returns true if the job is active and not in a failed or terminal state. A
+// CANCELLING job is active, because its work requests may still be running on the nodes.
 func (j *Job) InActiveState() bool {
-	return j.GetStatus().GetState() == beeremote.Job_SCHEDULED || j.GetStatus().GetState() == beeremote.Job_RUNNING
+	switch j.GetStatus().GetState() {
+	case beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_CANCELLING:
+		return true
+	}
+	return false
+}
+
+// InCancellingState returns true when a cancel owns the job, see cancelRecord.
+func (j *Job) InCancellingState() bool {
+	return j.GetStatus().GetState() == beeremote.Job_CANCELLING
 }
 
 // IsReadOnly reports whether the job leaves the BeeGFS file at the job's path untouched.
@@ -231,7 +259,7 @@ func (j *Job) selectConflict(conflictingJobs []*Job) *selectedConflict {
 		switch existing.GetStatus().GetState() {
 		case beeremote.Job_COMPLETED, beeremote.Job_OFFLOADED, beeremote.Job_CANCELLED:
 			continue
-		case beeremote.Job_UNASSIGNED, beeremote.Job_RESERVED, beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_ERROR:
+		case beeremote.Job_UNASSIGNED, beeremote.Job_RESERVED, beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_ERROR, beeremote.Job_CANCELLING:
 			isActive = true
 		}
 		rstIdsMatch := existing.effectiveRST() == j.effectiveRST()
@@ -327,12 +355,176 @@ func (j *Job) GenerateSubmission(ctx context.Context, lastSyncedJob *Job, rstCli
 // example completing or aborting a multipart upload for a sync job to an S3 target. Note this is
 // largely just a wrapper around the rst.Client CompleteRequests method to handle converting between
 // data types used by the Job and the RST packages.
-func (j *Job) Complete(ctx context.Context, client rst.Provider, abort bool) error {
-	workResults := make([]*flex.Work, 0, len(j.WorkResults))
-	for _, r := range j.WorkResults {
-		workResults = append(workResults, r.WorkResult)
+//
+// The RST gets a result with parts for every request, see workResultsForRST. When the recorded
+// results do not match the job's requests, a finish returns an error without calling the RST. An
+// abort still calls the RST, because the abort is how a job's partial work is cleaned up.
+//
+// Complete reads the content lock of a sync job's file and passes it to the RST. Only sync jobs lock
+// a file, so other jobs pass the zero rst.ContentLock. The lock blocks opens only, so the file may
+// since have been removed or replaced, or the lock cleared by hand.
+//   - A finish needs the lock, whatever state the work ended in. Without it, Complete returns an
+//     error and the user decides what to do next.
+//   - An abort always calls the RST, which may have work to release at the provider.
+func (j *Job) Complete(ctx context.Context, client rst.Provider, abort bool, readContentLock readContentLockFn) error {
+	workResults, err := j.workResultsForRST(abort)
+	if err != nil {
+		return err
 	}
-	return client.CompleteWorkRequests(ctx, j.Get(), workResults, abort)
+	var contentLock rst.ContentLock
+	if j.Request.HasSync() {
+		contentLock = readContentLock(ctx, j.Request.GetPath())
+		if contentLock.Err != nil {
+			// A failed read must never pass for a held lock or a missing file.
+			contentLock = rst.ContentLock{Err: contentLock.Err}
+		}
+		if !abort {
+			switch {
+			case contentLock.Err != nil:
+				return fmt.Errorf("unable to determine whether the file is still locked for this job: %w", contentLock.Err)
+			case contentLock.Missing:
+				return errors.New("the file no longer exists, so the job was not finished (the file or one of its parent directories was removed or renamed)")
+			case !contentLock.Held:
+				return errors.New("the file is no longer locked for this job, so it was left unchanged (the file was replaced, or the lock was cleared by hand)")
+			}
+		}
+	}
+	return client.CompleteWorkRequests(ctx, j.Get(), workResults, abort, contentLock)
+}
+
+// readContentLockFn reads the content lock of the file at path. It is rst.ReadContentLock outside
+// tests.
+type readContentLockFn func(ctx context.Context, path string) rst.ContentLock
+
+// workResultsForRST runs before Complete calls the RST. It returns one result per request of the
+// job, each with its parts. A request's ID is the index of its segment. The recorded results never
+// change: a result that needs other parts is returned as a copy.
+//
+// SubmitJob records exactly one result per request, and a node splits a segment into the same parts
+// as remote. So a result that is missing, or whose parts do not match its segment, can only follow a
+// bug. One such bug exists: when a node answers AlreadyExists, remote keeps the node's copy of the
+// request, and that copy may come from other segments of the same job. UpdateWork refuses its
+// reports, but a cancel records the parts each node answers with, unchecked.
+//
+// The rules, per request:
+//   - A result whose parts match its segment is returned as it is. checkPartsMatchSegment decides
+//     what matches.
+//   - A result without parts never ran, because a node lists every part in its first answer. It
+//     gets the segment's parts, marked as not started.
+//   - A missing result, or one whose parts do not match, is an error for a finish. Finishing from
+//     it could finish a wrong object or file.
+//   - For an abort, such a result gets the segment's parts with their progress unknown (Started
+//     unset). A download abort then writes a stub, because the file may hold data written to
+//     another plan. An upload abort uses only the upload ID.
+//
+// A finish also refuses a result for a request the job does not have. An abort passes it on as it
+// is, so its parts still count toward whether work started.
+func (j *Job) workResultsForRST(abort bool) ([]*flex.Work, error) {
+	segments := j.GetSegments()
+	if !abort && len(j.WorkResults) != len(segments) {
+		return nil, fmt.Errorf("job %s has %d work results for %d work requests (this is a bug)", j.GetId(), len(j.WorkResults), len(segments))
+	}
+
+	workResults := make([]*flex.Work, 0, max(len(segments), len(j.WorkResults)))
+	for i, segment := range segments {
+		requestID := strconv.Itoa(i)
+		recorded := j.WorkResults[requestID].WorkResult
+		if recorded == nil {
+			if !abort {
+				return nil, fmt.Errorf("job %s has no work result for request %s (this is a bug)", j.GetId(), requestID)
+			}
+			workResults = append(workResults, &flex.Work{
+				Path:      j.GetRequest().GetPath(),
+				JobId:     j.GetId(),
+				RequestId: requestID,
+				Status: &flex.Work_Status{
+					State:   flex.Work_UNKNOWN,
+					Message: "no work result was recorded for this request",
+				},
+				Parts: newWorkPartsProgressUnknown(segment),
+			})
+			continue
+		}
+
+		mismatch := j.checkPartsMatchSegment(requestID, recorded.GetParts())
+		if mismatch == nil {
+			workResults = append(workResults, recorded)
+			continue
+		}
+
+		filled := proto.Clone(recorded).(*flex.Work)
+		switch {
+		case len(recorded.GetParts()) == 0:
+			filled.Parts = rst.NewWorkParts(segment)
+		case abort:
+			filled.Parts = newWorkPartsProgressUnknown(segment)
+		default:
+			return nil, fmt.Errorf("job %s does not match its segments (this is a bug): %w", j.GetId(), mismatch)
+		}
+		workResults = append(workResults, filled)
+	}
+
+	if !abort {
+		return workResults, nil
+	}
+	extraIDs := make([]string, 0)
+	for requestID := range j.WorkResults {
+		if id, err := strconv.Atoi(requestID); err != nil || id < 0 || id >= len(segments) {
+			extraIDs = append(extraIDs, requestID)
+		}
+	}
+	slices.Sort(extraIDs)
+	for _, requestID := range extraIDs {
+		if recorded := j.WorkResults[requestID].WorkResult; recorded != nil {
+			workResults = append(workResults, recorded)
+		}
+	}
+	return workResults, nil
+}
+
+// checkPartsMatchSegment reports whether the parts a node recorded for one request are the parts of
+// that request's segment. Parts that differ mean the node runs a copy of the request built from
+// other segments. It returns nil on a match, and an error that says how the parts differ otherwise.
+func (j *Job) checkPartsMatchSegment(requestID string, parts []*flex.Work_Part) error {
+	segments := j.GetSegments()
+	index, err := strconv.Atoi(requestID)
+	if err != nil || index < 0 || index >= len(segments) {
+		return fmt.Errorf("request %q has no segment among the job's %d", requestID, len(segments))
+	}
+
+	expected := rst.NewWorkParts(segments[index])
+	if len(parts) != len(expected) {
+		return fmt.Errorf("request %s has %d parts but its segment has %d", requestID, len(parts), len(expected))
+	}
+	if !j.Request.HasSync() {
+		// Mock jobs record parts without byte ranges.
+		return nil
+	}
+	for i, part := range parts {
+		want := expected[i]
+		if part.GetPartNumber() != want.GetPartNumber() || part.GetOffsetStop() != want.GetOffsetStop() {
+			return fmt.Errorf("request %s has part %d ending at byte %d but its segment has part %d ending at byte %d",
+				requestID, part.GetPartNumber(), part.GetOffsetStop(), want.GetPartNumber(), want.GetOffsetStop())
+		}
+		// A download moves OffsetStart forward as its resume point. A finished part reports
+		// OffsetStop+1 and the planned start is lost, so the start is only checked to lie within
+		// the part.
+		if part.GetOffsetStart() < want.GetOffsetStart() || part.GetOffsetStart() > want.GetOffsetStop()+1 {
+			return fmt.Errorf("request %s has part %d at offset %d, outside its segment's part %d at bytes %d-%d",
+				requestID, part.GetPartNumber(), part.GetOffsetStart(), want.GetPartNumber(), want.GetOffsetStart(), want.GetOffsetStop())
+		}
+	}
+	return nil
+}
+
+// newWorkPartsProgressUnknown returns the segment's parts with Started unset. The RST reads an unset
+// Started as unknown progress, so it treats the work as possibly started.
+func newWorkPartsProgressUnknown(segment *flex.WorkRequest_Segment) []*flex.Work_Part {
+	parts := rst.NewWorkParts(segment)
+	for _, part := range parts {
+		part.Started = nil
+	}
+	return parts
 }
 
 func (j *Job) CompleteBuilder(ctx context.Context, client rst.Provider, abort bool, cancelReservation rst.CancelRequestFn) error {
@@ -447,6 +639,12 @@ func (j *Job) GobEncode() ([]byte, error) {
 		return nil, err
 	}
 
+	// The cancel record follows. Jobs stored by older versions end before it, and GobDecode leaves
+	// their record zero.
+	if err := enc.Encode(j.cancel); err != nil {
+		return nil, err
+	}
+
 	// Prefix the serialized jobData with the length as a uint16.
 	// We'll use this when decoding.
 	jobFieldLength := make([]byte, 2)
@@ -503,6 +701,11 @@ func (j *Job) GobDecode(data []byte) error {
 			}
 			parts[i].SetStarted(false)
 		}
+	}
+
+	// Jobs stored by older versions have no cancel record, and none of them is CANCELLING.
+	if err := dec.Decode(&j.cancel); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("unable to decode the cancel record of job %s: %w", j.GetId(), err)
 	}
 	return nil
 }

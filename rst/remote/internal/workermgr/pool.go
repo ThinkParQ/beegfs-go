@@ -13,6 +13,10 @@ import (
 // A Pool defines a pool of workers and methods for automatically assigning work
 // requests to the least busy node in the pool and updating outstanding work
 // requests.
+//
+// NewManager fills in every field except the scheduler state, before any goroutine uses the pool.
+// After that the node set and configuration never change, so they are read without a lock. Only
+// the scheduler state changes while the pool is in use, and mu guards it.
 type Pool struct {
 	// What type of workers are in this pool. Pools are generally organized into
 	// a map based on their NodeType.
@@ -24,9 +28,12 @@ type Pool struct {
 	// Node map should contain the same entries as nodes.
 	// We use a map for quick lookup of a particular node.
 	nodeMap map[string]worker.Worker
-	// Next is the index of the next worker that should be assigned a request.
+	// Next is the index of the next worker that should be assigned a request. It is the only
+	// scheduler state today.
 	next int
-	// The mutex should be locked when interacting with the pool.
+	// mu guards the scheduler state. Concurrent job submissions each pick a node, so each one
+	// reads and advances that state. Never hold mu across a call to a node. A node can take a long
+	// time to answer, and every assignment to the pool would wait for it.
 	mu *sync.Mutex
 	// All worker nodes in a particular pool share the same configuration.
 	workerConfig *flex.UpdateConfigRequest
@@ -111,10 +118,10 @@ func (p *Pool) assignToLeastBusyWorker(wr *flex.WorkRequest, originNodeID string
 // worker.AssumedNumWorkers so a mixed or still starting pool is not undercounted. Zero means no
 // node is currently eligible, in which case the caller should size work on its own terms rather
 // than treating the cluster as having no capacity.
+//
+// It reads no scheduler state, so it does not take mu. Each node guards its own state and worker
+// count.
 func (p *Pool) AvailableWorkers() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	available := 0
 	for _, node := range p.nodes {
 		// DRAINING nodes may still be handed a request as a last resort, but they cannot run one
@@ -151,9 +158,8 @@ func (p *Pool) assignmentCandidates(originNodeID string) (candidates []worker.Wo
 		return nil, nil, 0, false
 	}
 
-	// TODO: https://github.com/ThinkParQ/bee-remote/issues/7.
-	// Implement a more advanced mechanism to get the least busy worker in the pool. For now we'll
-	// just assign work requests round robin so just advance the next cursor wrapping around if
+	// TODO: Implement a more advanced mechanism to get the least busy worker in the pool. For now
+	// we'll just assign work requests round robin so just advance the next cursor wrapping around if
 	// needed. However this will usually lead to imbalanced utilization as work requests are expected
 	// to take varying times to complete.
 	//
@@ -189,16 +195,14 @@ func (p *Pool) assignmentCandidates(originNodeID string) (candidates []worker.Wo
 // the remote worker node. It returns the work response from the remote node or
 // an error if the node was unable to apply the new state or a network/local error
 // occurred preventing the remote node form being updated.
+//
+// It reads no scheduler state, so it does not take mu. The call to the node can block for as long
+// as the node takes to answer. A sync node answering a cancel waits for its worker to finish, and
+// the worker may itself be waiting to report to Remote.
+//
+// TODO: When a weighted scheduler replaces round robin, it should account for cancelled work
+// requests. Update its state under mu after the call to the node returns, never across the call.
 func (p *Pool) updateWorkRequestOnNode(jobID string, workResult worker.WorkResult, newState flex.UpdateWorkRequest_NewState) (*flex.Work, error) {
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	// TODO: https://github.com/ThinkParQ/bee-remote/issues/7.
-	// If the work request was cancelled then account for this
-	// once we have a weighting system to determine how new
-	// work requests are assigned out.
-
 	node, ok := p.nodeMap[workResult.AssignedNode]
 	if !ok {
 		return nil, ErrWorkerNotInPool

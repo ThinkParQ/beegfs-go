@@ -123,7 +123,15 @@ type Provider interface {
 	// job.StopMtime should be set.
 	//
 	// CompleteWorkRequests should evaluate the workResults status and update the job status.
-	CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool) error
+	//
+	// contentLock is the caller's reading of the content lock on the job's file. It applies only to
+	// job types that lock a file, which today is sync. Other jobs get the zero value. For a job
+	// that locks a file:
+	//   - A finish is called only while the lock is held.
+	//   - An abort changes the file only while the lock is held, and returns an error instead when
+	//     contentLock.Err is set. Work at the provider, such as a multipart upload, is released
+	//     either way.
+	CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock ContentLock) error
 	// ExecuteJobBuilderRequest is for providers that need to submit additional job requests. Hand
 	// any new requests to submitRequest. Set SchedulingResult.Reschedule when there's more work
 	// (e.g. this round reached its own submission limit and stopped the walk, or a bulk operation
@@ -553,6 +561,94 @@ func generateSegments(fileSize int64, segCount int64, partsPerSegment int32) []*
 		segments = append(segments, segment)
 	}
 	return segments
+}
+
+// NewWorkParts returns the parts of a request that has not run yet, none started or completed. Sync
+// and remote both use it, so their parts always match. A nil segment gets one empty part, whose
+// unset Started reads as unknown.
+func NewWorkParts(segment *flex.WorkRequest_Segment) []*flex.Work_Part {
+	if segment == nil {
+		return []*flex.Work_Part{{}}
+	}
+	parts := make([]*flex.Work_Part, 0, segment.GetPartsStop()-segment.GetPartsStart()+1)
+	genPart := generatePartsFromSegment(segment)
+	for {
+		partNum, offsetStart, offsetStop := genPart()
+		if partNum == -1 {
+			return parts
+		}
+		parts = append(parts, &flex.Work_Part{
+			PartNumber:  partNum,
+			OffsetStart: offsetStart,
+			OffsetStop:  offsetStop,
+			Started:     new(false),
+		})
+	}
+}
+
+// generatePartsFromSegment generates the part numbers and offset ranges that should be used for
+// each part in a segment. It returns -1, -1, -1 once all parts have been generated.
+//
+// For example given the following segment:
+//   - OffsetStart: 0
+//   - OffsetStop: 10
+//   - PartsStart: 1
+//   - PartsStop: 3
+//
+// It would generate the following parts:
+//   - Part 1: OffsetStart: 0, OffsetStop: 2 (3 bytes)
+//   - Part 2: OffsetStart: 3, OffsetStop: 5 (3 bytes)
+//   - Part 3: OffsetStart: 6, OffsetStop: 10 (5 bytes)
+//
+// Parts are expected to start at 1 or higher and offsets at zero or higher, except as a special
+// case for empty files the OffsetStop may be -1 which will return exactly one part:
+//   - Part 1: OffsetStart: 0, OffsetStop: -1 (0 bytes)
+func generatePartsFromSegment(segment *flex.WorkRequest_Segment) func() (int32, int64, int64) {
+
+	if segment.GetOffsetStop() == -1 {
+		called := false
+		return func() (int32, int64, int64) {
+			if called {
+				return -1, -1, -1
+			}
+			called = true
+			return segment.GetPartsStart(), segment.GetOffsetStart(), segment.GetOffsetStop()
+		}
+	}
+
+	numberOfParts := int64(segment.GetPartsStop() - segment.GetPartsStart() + 1)
+	totalXferSize := segment.GetOffsetStop() - segment.GetOffsetStart() + 1
+	var bytesPerPart int64 = 1
+	if totalXferSize != 0 {
+		bytesPerPart = totalXferSize / numberOfParts
+	}
+	extraBytesForLastPart := totalXferSize % numberOfParts
+	i := int64(1)
+
+	offsetStart := segment.GetOffsetStart()
+	offsetStop := offsetStart + bytesPerPart - 1
+
+	partNumber := segment.GetPartsStart()
+
+	return func() (int32, int64, int64) {
+
+		defer func() {
+			partNumber++
+			i++
+			offsetStart = offsetStop + 1
+			offsetStop = offsetStart + bytesPerPart - 1
+		}()
+
+		if i == numberOfParts {
+			// If the number of bytes cannot be divided evenly into the number
+			// of parts, just add the extra bytes to the last part. S3 multipart
+			// uploads allow the last part to be any size.
+			offsetStop += extraBytesForLastPart
+		} else if i > numberOfParts {
+			return -1, -1, -1
+		}
+		return partNumber, offsetStart, offsetStop
+	}
 }
 
 // GetWorkResultsState returns the combined work results state. flex.Work_UNKNOWN is returned when
@@ -1247,25 +1343,34 @@ func prepareUpdateFileRstPattern(cfg *flex.JobRequestCfg) applyFn {
 	}
 }
 
-// isContentLockedFn reports whether the file at path holds the content lock.
-type isContentLockedFn func(ctx context.Context, path string) (bool, error)
+// ContentLock is remote's reading of the content lock on a job's file, taken before it finishes or
+// aborts the job. See ReadContentLock. At most one field is set.
+type ContentLock struct {
+	// Held is true when the file holds the lock.
+	Held bool
+	// Missing is true when nothing exists at the job's path, or at one of its parent directories.
+	Missing bool
+	// Err is set when the lock could not be read.
+	Err error
+}
 
-// IsContentLocked reports whether the file at path holds the content lock. A path that does not
-// exist is not locked. Remote and its builders lock a file only for a job recorded on its path, and
-// that job refuses every conflicting job there. So a locked file at a path that had no file when
-// its job was planned was created for that job.
-func IsContentLocked(ctx context.Context, path string) (bool, error) {
+// ReadContentLock reads the content lock of the file at path with one entry lookup. That lookup
+// already fails with fs.ErrNotExist for a missing path, so Missing costs no extra call. Remote and
+// its builders lock a file only for a job recorded on its path, and that job refuses every
+// conflicting job there. So a locked file at a path that had no file when its job was planned was
+// created for that job.
+func ReadContentLock(ctx context.Context, path string) ContentLock {
 	entryInfo, err := entry.GetEntry(ctx, nil, entry.GetEntriesCfg{Verbose: false}, path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return ContentLock{Missing: true}
 		}
-		return false, err
+		return ContentLock{Err: err}
 	}
 	if entryInfo.Entry.Details == nil {
-		return false, fmt.Errorf("entry details unavailable for %s (%s)", path, entryInfo.Entry.EntryInfoPopulated)
+		return ContentLock{Err: fmt.Errorf("entry details unavailable for %s (%s)", path, entryInfo.Entry.EntryInfoPopulated)}
 	}
-	return entryInfo.Entry.Details.FileState.IsReadWriteLocked(), nil
+	return ContentLock{Held: entryInfo.Entry.Details.FileState.IsReadWriteLocked()}
 }
 
 type PathStateMode int
