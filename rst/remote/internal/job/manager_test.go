@@ -4609,6 +4609,9 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 		recorded := job.WorkResults["0"].WorkResult
 		assert.Equal(t, flex.Work_UNKNOWN, recorded.GetStatus().GetState())
 		assert.NoError(t, job.checkPartsMatchSegment("0", recorded.GetParts()), "the recorded parts must stay those of the segment")
+		for _, part := range recorded.GetParts() {
+			assert.False(t, part.HasStarted(), "the copy may have written, so its parts must not read as never started")
+		}
 
 		require.NoError(t, m.UpdateWork(report("1", flex.Work_COMPLETED, segments[1])))
 		assert.Equal(t, beeremote.Job_UNKNOWN, getJob(t, m).GetStatus().GetState(), "the other request finishing must not finish the job")

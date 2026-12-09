@@ -1730,9 +1730,12 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 // request built from other segments, for example one remote adopted when the node answered
 // AlreadyExists. The report is not recorded, so the job's results keep matching its segments.
 // Instead:
-//   - The request's recorded result becomes UNKNOWN, with its recorded parts. UpdateWork never
-//     finishes a job while one of its results is UNKNOWN. So reports from the other requests can
-//     not finish the job with the wrong parts.
+//   - The request's recorded result becomes UNKNOWN. UpdateWork never finishes a job while one of
+//     its results is UNKNOWN. So reports from the other requests can not finish the job with the
+//     wrong parts.
+//   - The recorded parts become the segment's parts with unknown progress. The copy may have
+//     written to the file, so an abort must not read the request as never started and restore a
+//     download's old size and mtime over the written bytes.
 //   - The job becomes UNKNOWN, so the user sees why it stopped. A cancel of an UNKNOWN job stops the
 //     work on the nodes before the RST abort. A cancel of a FAILED job would skip the nodes.
 //
@@ -1753,6 +1756,10 @@ func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismat
 	recorded := &flex.Work{Path: job.Request.GetPath(), JobId: job.GetId(), RequestId: requestID}
 	if entry.WorkResult != nil {
 		recorded = proto.Clone(entry.WorkResult).(*flex.Work)
+	}
+	segments := job.GetSegments()
+	if index, err := strconv.Atoi(requestID); err == nil && index >= 0 && index < len(segments) {
+		recorded.Parts = newWorkPartsProgressUnknown(segments[index])
 	}
 	recorded.Status = &flex.Work_Status{
 		State:   flex.Work_UNKNOWN,
