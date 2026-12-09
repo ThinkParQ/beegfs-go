@@ -7,6 +7,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -33,7 +34,22 @@ type Job struct {
 	// requests on-disk as they contain a lot of duplicate information that can be regenerated as
 	// needed from the job request and segments.
 	WorkResults map[string]worker.WorkResult
+	// cancel describes the cancel that owns the job while it is CANCELLING. It is zero otherwise.
+	cancel cancelRecord
 	// IMPORTANT: When adding fields update the gob serialization and deserialization methods.
+}
+
+// cancelRecord is what a cancel records when it moves a job to CANCELLING. The cancel decides how
+// the job ends from the job's results and these fields, after the nodes answered. It is persisted,
+// so a cancel interrupted by a restart is finished with the same rules, see finishOrphanedCancel
+// and joinCancel.
+type cancelRecord struct {
+	// From is the state the job held when the cancel began. A job whose outcome was already
+	// decided before the cancel is never finished by it, see finishNotAttempted.
+	From beeremote.Job_State
+	// Forced is set when any cancel of the job asked to force it, including one that arrived while
+	// the job was already CANCELLING.
+	Forced bool
 }
 
 // Get() returns the protocol buffer defined message representing a single Job.
@@ -75,9 +91,19 @@ func (j *Job) InReservedState() bool {
 	return j.GetStatus().GetState() == beeremote.Job_RESERVED
 }
 
-// InActiveState() returns true if the job is active and not in a failed or terminal state.
+// InActiveState() returns true if the job is active and not in a failed or terminal state. A
+// CANCELLING job is active, because its work requests may still be running on the nodes.
 func (j *Job) InActiveState() bool {
-	return j.GetStatus().GetState() == beeremote.Job_SCHEDULED || j.GetStatus().GetState() == beeremote.Job_RUNNING
+	switch j.GetStatus().GetState() {
+	case beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_CANCELLING:
+		return true
+	}
+	return false
+}
+
+// InCancellingState returns true when a cancel owns the job, see cancelRecord.
+func (j *Job) InCancellingState() bool {
+	return j.GetStatus().GetState() == beeremote.Job_CANCELLING
 }
 
 // IsReadOnly reports whether the job leaves the BeeGFS file at the job's path untouched.
@@ -233,7 +259,7 @@ func (j *Job) selectConflict(conflictingJobs []*Job) *selectedConflict {
 		switch existing.GetStatus().GetState() {
 		case beeremote.Job_COMPLETED, beeremote.Job_OFFLOADED, beeremote.Job_CANCELLED:
 			continue
-		case beeremote.Job_UNASSIGNED, beeremote.Job_RESERVED, beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_ERROR:
+		case beeremote.Job_UNASSIGNED, beeremote.Job_RESERVED, beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_ERROR, beeremote.Job_CANCELLING:
 			isActive = true
 		}
 		rstIdsMatch := existing.effectiveRST() == j.effectiveRST()
@@ -613,6 +639,12 @@ func (j *Job) GobEncode() ([]byte, error) {
 		return nil, err
 	}
 
+	// The cancel record follows. Jobs stored by older versions end before it, and GobDecode leaves
+	// their record zero.
+	if err := enc.Encode(j.cancel); err != nil {
+		return nil, err
+	}
+
 	// Prefix the serialized jobData with the length as a uint16.
 	// We'll use this when decoding.
 	jobFieldLength := make([]byte, 2)
@@ -669,6 +701,11 @@ func (j *Job) GobDecode(data []byte) error {
 			}
 			parts[i].SetStarted(false)
 		}
+	}
+
+	// Jobs stored by older versions have no cancel record, and none of them is CANCELLING.
+	if err := dec.Decode(&j.cancel); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("unable to decode the cancel record of job %s: %w", j.GetId(), err)
 	}
 	return nil
 }
