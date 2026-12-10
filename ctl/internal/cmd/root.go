@@ -253,8 +253,13 @@ var pprofStarted bool
 // globalPersistentPreRunE() implements any functionality that should run before all commands after
 // all configuration is known and the only thing remaining is to execute the command.
 func globalPersistentPreRunE(cmd *cobra.Command) error {
-	// Enable performance profiling via pprof if requested:
-	if viper.GetString(config.PprofAddress) != "" && !pprofStarted {
+	if err := isCommandAuthorized(cmd); err != nil {
+		return err
+	}
+	// Enable performance profiling via pprof if requested. Only root may. isCommandAuthorized()
+	// rejects the flag for other users, but it lets generated commands such as help run before that
+	// check, so check root here as well.
+	if viper.GetString(config.PprofAddress) != "" && !pprofStarted && syscall.Geteuid() == 0 {
 		pprofStarted = true
 		log, _ := config.GetLogger()
 		log.Debug("starting pprof")
@@ -269,16 +274,14 @@ func globalPersistentPreRunE(cmd *cobra.Command) error {
 	if viper.GetInt(config.NumWorkersKey) < 1 {
 		return fmt.Errorf("the number of workers must be at least 1")
 	}
-	return isCommandAuthorized(cmd)
+	return nil
 }
 
 func globalPersistentPostRunE(cmd *cobra.Command) error {
-	// The completion and help commands are auto generated so we cannot easily add an annotation,
-	// but they shouldn't ever require license checks (otherwise we would require TLS configuration
-	// to generate packages). However in case we add sub-commands with the same names ensure this
-	// only applies to the top level commands.
-	if (cmd.Parent().Name() == "completion" && cmd.Parent().Parent().Name() == BinaryName) ||
-		(cmd.Name() == "help" && cmd.Parent().Name() == BinaryName) {
+	// Generated commands never run the health checks. They shouldn't ever require license checks
+	// (otherwise we would require TLS configuration to generate packages). The hidden completion
+	// command must also print nothing but completions, because the shell reads its output.
+	if isGeneratedCommand(cmd) {
 		return nil
 	}
 
@@ -299,18 +302,96 @@ func globalPersistentPostRunE(cmd *cobra.Command) error {
 	return nil
 }
 
+// isGeneratedCommand reports whether cobra generated cmd, so it cannot carry our annotations. These
+// commands are:
+//   - the top-level help command.
+//   - the children of the top-level completion command, which print the completion scripts.
+//   - the hidden top-level __complete command. Those scripts call it on every Tab press. Its alias
+//     __completeNoDesc has the same name.
+//
+// A command we add later with one of these names, deeper in the tree, does not count.
+func isGeneratedCommand(cmd *cobra.Command) bool {
+	parent := cmd.Parent()
+	if parent == nil {
+		return false
+	}
+	switch {
+	case cmd.Name() == "help" && parent.Name() == BinaryName:
+		return true
+	case cmd.Name() == cobra.ShellCompRequestCmd && parent.Name() == BinaryName:
+		return true
+	case parent.Name() == "completion" && parent.Parent() != nil && parent.Parent().Name() == BinaryName:
+		return true
+	}
+	return false
+}
+
+// rootOnlyFlagError runs in isCommandAuthorized() for users other than root. It returns an error
+// when the user set the root-only global flag key, and nil when the user did not. instead says what
+// the user can do instead, or is "" when nothing applies.
+//
+// viper takes a global flag from the command line or from its BEEGFS_* environment variable.
+// viper.IsSet() is true for either source. It is false for the flag's default and for an empty
+// variable. The error names the source the value came from, because the user may not know a
+// variable is set:
+//   - A typed flag is named as the flag.
+//   - A variable is named as the variable. A shell profile such as /etc/profile may set it for
+//     every user on the machine, often so that root's runs through sudo get it. The error says to
+//     unset it, or to run the command with sudo.
+//
+// Nothing else sets these keys before a command runs. A value from neither source returns an error
+// that says so, instead of a guess at the source.
+func rootOnlyFlagError(cmd *cobra.Command, key string, instead string) error {
+	if !viper.IsSet(key) {
+		return nil
+	}
+	if instead != "" {
+		instead = " (" + instead + ")"
+	}
+	envVar := cmdConfig.EnvVarName(key)
+	switch {
+	case cmd.Flags().Changed(key):
+		return fmt.Errorf("only root is allowed to set --%s%s", key, instead)
+	case os.Getenv(envVar) != "":
+		return fmt.Errorf("only root is allowed to set %s, which is set in the environment: unset it, or run the command with sudo%s", envVar, instead)
+	}
+	return fmt.Errorf("only root is allowed to set --%s, but it was set neither on the command line nor in %s (this is likely a bug)", key, envVar)
+}
+
 // isCommandAuthorized enforces "opt-out" user authorization requiring commands to explicitly
 // declare using an annotation they can be run by users that do not have root privileges.
 func isCommandAuthorized(cmd *cobra.Command) error {
-	// The completion and help commands are auto generated so we cannot easily add an annotation,
-	// but they should be runnable by all users. However in case we add sub-commands with the same
-	// names ensure this only applies to the top level commands.
-	if (cmd.Parent().Name() == "completion" && cmd.Parent().Parent().Name() == BinaryName) ||
-		(cmd.Name() == "help" && cmd.Parent().Name() == BinaryName) {
+	// Generated commands are runnable by all users. They return before the checks of root-only
+	// flags below on purpose. A user whose environment sets a root-only variable can still read the
+	// help and complete commands.
+	if isGeneratedCommand(cmd) {
 		return nil
 	}
 
 	euid := syscall.Geteuid()
+	if euid != 0 {
+		// The global flags only root may set. instead is what a non-root user can do instead, or ""
+		// when nothing applies.
+		for _, f := range []struct{ key, instead string }{
+			// Only allow non-root users to interact with filesystems mounted by their
+			// administrator.
+			{config.ManagementAddrKey, "non-root users use the management node of a mounted filesystem, select one with --" + config.BeeGFSMountPointKey + " if several are mounted"},
+			{config.AllowUnverifiedMountKey, ""},
+			// Disallow setting any flags that might cause a non-root user to break their
+			// environment.
+			{config.UseProxyKey, ""},
+			// Non-root users cannot use Remote commands.
+			{config.BeeRemoteAddrKey, ""},
+			// Non-root users using pprof should be harmless, but a future change might allow it to
+			// leak unintended information about internal state.
+			{config.PprofAddress, ""},
+		} {
+			if err := rootOnlyFlagError(cmd, f.key, f.instead); err != nil {
+				return err
+			}
+		}
+	}
+
 	if _, ok := cmd.Annotations["authorization.AllowAllUsers"]; ok {
 		if mount := viper.GetString(config.BeeGFSMountPointKey); mount == config.BeeGFSMountPointNone && euid != 0 {
 			// By forcing non-root users to interact with BeeGFS through a mount point Linux will
@@ -358,14 +439,7 @@ Global Flags:
 Flags:
 {{end}}{{wrapFlagUsages .LocalFlags | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}{{end}}
 {{if (eq .Name "beegfs")}}
-Global flags apply to all commands and can all be set persistently using environment variables.
-To specify configuration using environment variables specify BEEGFS_KEY=VALUE where KEY is the 
-flag name you want to specify in all capitals replacing hyphens (-) with an underscore (_).
-For example to set the --mgmtd-addr persistently for this shell session run: 
-
-  export BEEGFS_MGMTD_ADDR=hostname:port
-
-To persist across sessions/reboots set it in your .bashrc file or similar.
+%s
 
 Exit Codes:
 
@@ -376,7 +450,41 @@ Exit Codes:
 {{ else }}
 See "beegfs --help" for a list of global flags that also apply to this command.
 {{end}}
-`, util.Success, util.Success, util.GeneralError, util.GeneralError, util.PartialSuccess, util.PartialSuccess, util.NodesUnreachable, util.NodesUnreachable)
+`, envVarHelp(), util.Success, util.Success, util.GeneralError, util.GeneralError, util.PartialSuccess, util.PartialSuccess, util.NodesUnreachable, util.NodesUnreachable)
+
+// envVarHelp is the part of the root help that explains environment variables. Each example selects
+// the filesystem to manage. Root sets --mgmtd-addr. Other users may not set that flag, and the help
+// hides it from them, so they set --mount, the one way they can select a filesystem. A pinned
+// --mount also reads a path outside the mount as relative to the BeeGFS root, instead of rejecting
+// it, so their example says so. Root's example also reaches sudoers, who read it through sudo. A
+// sudoer who follows it gets an error from every command they run without sudo, because
+// isCommandAuthorized() rejects the variable, so root's example says so. It runs once, when the
+// package is initialized, before main() lowers the setgid group. The group does not affect the
+// effective uid it checks.
+func envVarHelp() string {
+	intro := `Global flags apply to all commands and can all be set persistently using environment variables.
+To specify configuration using environment variables specify BEEGFS_KEY=VALUE where KEY is the
+flag name you want to specify in all capitals replacing hyphens (-) with an underscore (_).`
+	if syscall.Geteuid() == 0 {
+		return intro + `
+For example to set the --mgmtd-addr persistently for this shell session run:
+
+  export BEEGFS_MGMTD_ADDR=hostname:port
+
+To persist configuration across sessions/reboots set it in your .bashrc file or similar.
+Only root may set --mgmtd-addr. A user other than root who sets BEEGFS_MGMTD_ADDR must run every
+beegfs command with sudo, and sudo only keeps the variable if env_keep in /etc/sudoers lists it.`
+	}
+	return intro + `
+For example if more than one BeeGFS is mounted, to select one for this shell session run:
+
+  export BEEGFS_MOUNT=/mnt/beegfs
+
+Note: With BEEGFS_MOUNT set a path outside that mount is then read as relative to the BeeGFS root directory.
+
+To persist configuration across sessions/reboots set it in your .bashrc file or similar.
+Flags that only root may set are not listed here.`
+}
 
 // getTermWidthForHelp attempts to determine the width of the terminal, falling back to
 // helpMinTermWidth if there is an error (i.e., stdout is not a terminal). It also enforces a
