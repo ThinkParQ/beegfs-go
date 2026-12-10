@@ -23,6 +23,7 @@ import (
 	"github.com/thinkparq/beegfs-go/common/logger"
 	"github.com/thinkparq/beegfs-go/common/registry"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/ctl/procfs"
+	"github.com/thinkparq/beegfs-go/ctl/pkg/setgid"
 	pb "github.com/thinkparq/protobuf/go/beegfs"
 	"github.com/thinkparq/protobuf/go/beeremote"
 	pm "github.com/thinkparq/protobuf/go/management"
@@ -292,7 +293,9 @@ func ManagementClient() (*beegrpc.Mgmtd, error) {
 	var cert []byte
 	var err error
 	if !viper.GetBool(TlsDisableKey) && viper.GetString(TlsCertFile) != "" {
-		cert, err = os.ReadFile(viper.GetString(TlsCertFile))
+		// Read with the setgid group, so a certificate only group beegfs can read still works for
+		// non-root users. The certificate is public, and the CLI never shows its contents.
+		cert, err = setgid.ReadFile(viper.GetString(TlsCertFile))
 		if err != nil {
 			return nil, fmt.Errorf("reading certificate file failed: %w (hint: run 'beegfs --help' and review the options to configure TLS)", err)
 		}
@@ -403,7 +406,9 @@ func ManagementClient() (*beegrpc.Mgmtd, error) {
 	var authSecret []byte
 	if !viper.GetBool(AuthDisableKey) {
 		authFilePath := viper.GetString(AuthFileKey)
-		if authSecret, err = os.ReadFile(authFilePath); err != nil {
+		// Read with the setgid group even when the user chose the path. The CLI never shows the
+		// contents, and sends only a hash of them to the BeeGFS servers.
+		if authSecret, err = setgid.ReadFile(authFilePath); err != nil {
 			if authFilePath != BeeGFSAuthDefaultPath {
 				return nil, fmt.Errorf("couldn't read auth file at %q (non-default path): %w", authFilePath, err)
 			}
@@ -415,7 +420,7 @@ func ManagementClient() (*beegrpc.Mgmtd, error) {
 			}
 			log.Debug("default auth file path does not exist but the management address was auto-configured, attempting to also auto-configure the auth file", zap.String("authFileFromAutoClient", autoAuthFile))
 			var autoErr error
-			if authSecret, autoErr = os.ReadFile(autoAuthFile); autoErr != nil {
+			if authSecret, autoErr = setgid.ReadFile(autoAuthFile); autoErr != nil {
 				return nil, fmt.Errorf("default auth file does not exist and falling back to auto-configuring the auth file from the client failed due to an error reading the client's auth file at %q: %w",
 					autoAuthFile, autoErr)
 			}
@@ -492,7 +497,8 @@ func BeeRemoteClient() (beeremote.BeeRemoteClient, error) {
 	var cert []byte
 	var err error
 	if !viper.GetBool(TlsDisableKey) && viper.GetString(TlsCertFile) != "" {
-		cert, err = os.ReadFile(viper.GetString(TlsCertFile))
+		// Read with the setgid group for the same reason as in ManagementClient.
+		cert, err = setgid.ReadFile(viper.GetString(TlsCertFile))
 		if err != nil {
 			return nil, fmt.Errorf("reading certificate file failed: %w", err)
 		}

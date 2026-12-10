@@ -7,9 +7,13 @@ import (
 	"runtime/debug"
 
 	"github.com/thinkparq/beegfs-go/ctl/internal/cmd"
+	"github.com/thinkparq/beegfs-go/ctl/pkg/setgid"
 )
 
 func main() {
+	// Packages install this binary with group beegfs and the setgid bit, so non-root users can use
+	// the auth secret without reading it. This section is only intended for setup that needs
+	// elevated privileges, which will be dropped below.
 	if os.Geteuid() == 0 {
 		// If the CTL binary was installed using a package it will have the setgid bit set. This
 		// causes Go programs to run in "secure mode" and act as though GOTRACEBACK=none is set
@@ -32,6 +36,12 @@ func main() {
 				fmt.Fprintf(os.Stderr, "panic: %s (stack traces may be suppressed since the effective user is not root)\n", r)
 			}
 		}()
+	}
+	// Drop the setgid bit if set, forcing it to be raised when needed on specific threads using the
+	// setgid package.
+	if err := setgid.Drop(); err != nil {
+		fmt.Fprintf(os.Stderr, "unable to drop the setgid group: %v\n", err)
+		os.Exit(1)
 	}
 	os.Exit(cmd.Execute())
 }
