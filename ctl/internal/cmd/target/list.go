@@ -2,6 +2,7 @@ package target
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -146,7 +147,7 @@ func PrintTargetList(ctx context.Context, cfg PrintConfig, targets []target.GetT
 		if t.ConsistencyState != target.ConsistencyGood {
 			syncState = "unknown"
 			mappings, err := util.GetMappings(ctx)
-			if err != nil {
+			if err != nil && !errors.Is(err, util.ErrMappingRSTs) {
 				logger.Debug("unable to determine resync job state because there was an error getting entity mappings", zap.Error(err))
 			} else {
 				// Resync stats should be determined from the node that owns the primary target.
