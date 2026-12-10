@@ -31,6 +31,9 @@ func main() {
 			// means panics outside the main goroutine will return the panic without the extra text.
 			if r := recover(); r != nil {
 				fmt.Fprintf(os.Stderr, "panic: %s (stack traces may be suppressed since the effective user is not root)\n", r)
+				// recover() ended the panic, so main would return and the process would exit 0.
+				// Exit with 2 instead, the code Go uses for a panic nothing recovered.
+				os.Exit(2)
 			}
 		}()
 	}
