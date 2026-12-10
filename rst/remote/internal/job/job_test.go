@@ -2,8 +2,10 @@ package job
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -541,4 +543,320 @@ func TestNewCleansPath(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, job.GetRequest().GetPath(), "given %q", given)
 	}
+}
+
+// TestWorkResultsForRST checks that Complete hands the RST a result with parts for every request,
+// and that the recorded results do not change. Results that do not match the requests are an error
+// for a finish. For an abort they get the segment's parts with unknown progress.
+func TestWorkResultsForRST(t *testing.T) {
+	newJob := func(results map[string]worker.WorkResult) *Job {
+		job := &Job{Job: &beeremote.Job{Id: "job-1"}, WorkResults: results}
+		for i := range 2 {
+			job.Segments = append(job.Segments, &Segment{segment: &flex.WorkRequest_Segment{
+				OffsetStart: int64(i * 10), OffsetStop: int64(i*10 + 9), PartsStart: int32(i + 1), PartsStop: int32(i + 1),
+			}})
+		}
+		return job
+	}
+	completed := worker.WorkResult{WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_COMPLETED},
+		Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}}}}
+	neverSent := worker.WorkResult{WorkResult: &flex.Work{RequestId: "1", Status: &flex.Work_Status{State: flex.Work_CANCELLED}}}
+
+	t.Run("every request gets its parts", func(t *testing.T) {
+		job := newJob(map[string]worker.WorkResult{"0": completed, "1": neverSent})
+
+		results, err := job.workResultsForRST(false)
+
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		assert.Same(t, completed.WorkResult, results[0], "a result with parts is passed as it is")
+		require.Len(t, results[1].GetParts(), 1)
+		assert.Equal(t, int32(2), results[1].GetParts()[0].GetPartNumber())
+		assert.False(t, results[1].GetParts()[0].GetStarted())
+		assert.False(t, results[1].GetParts()[0].GetCompleted())
+		assert.Equal(t, flex.Work_CANCELLED, results[1].GetStatus().GetState(), "the recorded state is kept")
+		assert.Empty(t, neverSent.WorkResult.GetParts(), "the recorded result must not change")
+	})
+
+	t.Run("a missing result is an error", func(t *testing.T) {
+		_, err := newJob(map[string]worker.WorkResult{"0": completed}).workResultsForRST(false)
+		assert.ErrorContains(t, err, "1 work results for 2 work requests")
+	})
+
+	t.Run("a result for an unknown request is an error", func(t *testing.T) {
+		_, err := newJob(map[string]worker.WorkResult{"0": completed, "7": neverSent}).workResultsForRST(false)
+		assert.ErrorContains(t, err, "no work result for request 1")
+	})
+
+	t.Run("a result whose part count differs from its segment is an error", func(t *testing.T) {
+		extraPart := worker.WorkResult{WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_COMPLETED},
+			Parts: []*flex.Work_Part{{PartNumber: 1, Completed: true}, {PartNumber: 2, Completed: true}}}}
+		_, err := newJob(map[string]worker.WorkResult{"0": extraPart, "1": neverSent}).workResultsForRST(false)
+		assert.ErrorContains(t, err, "has 2 parts but its segment has 1")
+	})
+
+	assertProgressUnknown := func(t *testing.T, result *flex.Work, partNumber int32) {
+		t.Helper()
+		require.Len(t, result.GetParts(), 1)
+		assert.Equal(t, partNumber, result.GetParts()[0].GetPartNumber())
+		assert.Nil(t, result.GetParts()[0].Started, "progress must read as unknown")
+		assert.False(t, result.GetParts()[0].GetCompleted())
+	}
+
+	t.Run("an abort fills a result whose part count differs from its segment", func(t *testing.T) {
+		extraPart := worker.WorkResult{WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_COMPLETED},
+			Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}, {PartNumber: 2, Started: new(true), Completed: true}}}}
+
+		results, err := newJob(map[string]worker.WorkResult{"0": extraPart, "1": neverSent}).workResultsForRST(true)
+
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		assertProgressUnknown(t, results[0], 1)
+		assert.Equal(t, flex.Work_COMPLETED, results[0].GetStatus().GetState(), "the recorded state is kept")
+		assert.Len(t, extraPart.WorkResult.GetParts(), 2, "the recorded result must not change")
+		assert.False(t, results[1].GetParts()[0].GetStarted(), "a result without parts still never ran")
+	})
+
+	t.Run("an abort fills a missing result and keeps a result for an unknown request", func(t *testing.T) {
+		unknown := worker.WorkResult{WorkResult: &flex.Work{RequestId: "7", Status: &flex.Work_Status{State: flex.Work_CANCELLED},
+			Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true)}}}}
+
+		results, err := newJob(map[string]worker.WorkResult{"0": completed, "7": unknown}).workResultsForRST(true)
+
+		require.NoError(t, err)
+		require.Len(t, results, 3)
+		assert.Same(t, completed.WorkResult, results[0])
+		assertProgressUnknown(t, results[1], 2)
+		assert.Equal(t, "1", results[1].GetRequestId())
+		assert.Equal(t, "job-1", results[1].GetJobId())
+		assert.Same(t, unknown.WorkResult, results[2])
+	})
+}
+
+// completeRecorder is an RST that counts the finishes and aborts Complete asks it for, and keeps the
+// content lock of the last call. The embedded Provider is nil, so any other call panics.
+type completeRecorder struct {
+	rst.Provider
+	finishes    int
+	aborts      int
+	contentLock rst.ContentLock
+}
+
+func (r *completeRecorder) CompleteWorkRequests(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, abort bool, contentLock rst.ContentLock) error {
+	r.contentLock = contentLock
+	if abort {
+		r.aborts++
+		return nil
+	}
+	r.finishes++
+	return nil
+}
+
+// TestCompleteRequiresContentLock checks that a sync job is finished only while its file holds the
+// content lock, whatever state its work ended in. Otherwise the RST is not called, so the user
+// decides. An abort always reaches the RST, with the lock as Complete read it.
+func TestCompleteRequiresContentLock(t *testing.T) {
+	newJob := func(state flex.Work_State, sync bool) *Job {
+		request := &beeremote.JobRequest{Path: "/file", RemoteStorageTarget: 1}
+		if sync {
+			request.Type = &beeremote.JobRequest_Sync{Sync: &flex.SyncJob{Operation: flex.SyncJob_DOWNLOAD}}
+		} else {
+			request.Type = &beeremote.JobRequest_Mock{Mock: &flex.MockJob{}}
+		}
+		return &Job{
+			Job:      &beeremote.Job{Id: "job-1", Request: request},
+			Segments: []*Segment{{segment: &flex.WorkRequest_Segment{OffsetStop: 9, PartsStart: 1, PartsStop: 1}}},
+			WorkResults: map[string]worker.WorkResult{"0": {WorkResult: &flex.Work{RequestId: "0",
+				Status: &flex.Work_Status{State: state}}}},
+		}
+	}
+	lockCheck := func(contentLock rst.ContentLock) (readContentLockFn, *int) {
+		calls := 0
+		return func(context.Context, string) rst.ContentLock {
+			calls++
+			return contentLock
+		}, &calls
+	}
+
+	t.Run("a locked file is finished", func(t *testing.T) {
+		client := &completeRecorder{}
+		check, _ := lockCheck(rst.ContentLock{Held: true})
+
+		require.NoError(t, newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check))
+
+		assert.Equal(t, 1, client.finishes)
+		assert.Zero(t, client.aborts)
+	})
+
+	t.Run("an unlocked file neither finishes nor aborts", func(t *testing.T) {
+		client := &completeRecorder{}
+		check, _ := lockCheck(rst.ContentLock{})
+
+		err := newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check)
+
+		require.ErrorContains(t, err, "no longer locked")
+		assert.Zero(t, client.finishes)
+		assert.Zero(t, client.aborts)
+	})
+
+	t.Run("a missing file neither finishes nor aborts", func(t *testing.T) {
+		client := &completeRecorder{}
+		check, _ := lockCheck(rst.ContentLock{Missing: true})
+
+		err := newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check)
+
+		require.ErrorContains(t, err, "no longer exists")
+		assert.Zero(t, client.finishes)
+		assert.Zero(t, client.aborts)
+	})
+
+	t.Run("a lock check that fails neither finishes nor aborts", func(t *testing.T) {
+		client := &completeRecorder{}
+		check, _ := lockCheck(rst.ContentLock{Err: errors.New("meta unreachable")})
+
+		err := newJob(flex.Work_COMPLETED, true).Complete(context.Background(), client, false, check)
+
+		require.ErrorContains(t, err, "meta unreachable")
+		assert.Zero(t, client.finishes)
+		assert.Zero(t, client.aborts)
+	})
+
+	t.Run("results that do not match the segments block a finish but not an abort", func(t *testing.T) {
+		newMismatched := func() *Job {
+			job := newJob(flex.Work_COMPLETED, true)
+			job.WorkResults["0"].WorkResult.Parts = []*flex.Work_Part{{PartNumber: 1}, {PartNumber: 2}}
+			return job
+		}
+		check, calls := lockCheck(rst.ContentLock{Held: true})
+
+		client := &completeRecorder{}
+		require.ErrorContains(t, newMismatched().Complete(context.Background(), client, false, check), "this is a bug")
+		assert.Zero(t, client.finishes)
+
+		require.NoError(t, newMismatched().Complete(context.Background(), client, true, check))
+		assert.Equal(t, 1, client.aborts)
+		assert.Equal(t, 1, *calls, "only the abort reads the lock")
+	})
+
+	t.Run("a finish of work that did not complete also needs the lock", func(t *testing.T) {
+		for _, state := range []flex.Work_State{flex.Work_FAILED, flex.Work_CANCELLED, flex.Work_UNKNOWN} {
+			client := &completeRecorder{}
+			check, calls := lockCheck(rst.ContentLock{})
+
+			err := newJob(state, true).Complete(context.Background(), client, false, check)
+
+			require.ErrorContains(t, err, "no longer locked", state.String())
+			assert.Equal(t, 1, *calls, state.String())
+			assert.Zero(t, client.finishes, state.String())
+		}
+	})
+
+	t.Run("an abort reaches the RST with the lock as read", func(t *testing.T) {
+		checkErr := errors.New("meta unreachable")
+		for name, tc := range map[string]struct {
+			read rst.ContentLock
+			want rst.ContentLock
+		}{
+			"held":         {read: rst.ContentLock{Held: true}, want: rst.ContentLock{Held: true}},
+			"not held":     {read: rst.ContentLock{}, want: rst.ContentLock{}},
+			"missing":      {read: rst.ContentLock{Missing: true}, want: rst.ContentLock{Missing: true}},
+			"check failed": {read: rst.ContentLock{Held: true, Missing: true, Err: checkErr}, want: rst.ContentLock{Err: checkErr}},
+		} {
+			client := &completeRecorder{}
+			check, calls := lockCheck(tc.read)
+
+			require.NoError(t, newJob(flex.Work_CANCELLED, true).Complete(context.Background(), client, true, check), name)
+
+			assert.Equal(t, 1, *calls, name)
+			assert.Equal(t, 1, client.aborts, name)
+			assert.Equal(t, tc.want, client.contentLock, "a failed check never reads as held or missing: "+name)
+		}
+	})
+
+	t.Run("a job that is not sync is not checked", func(t *testing.T) {
+		for _, abort := range []bool{false, true} {
+			client := &completeRecorder{}
+			check, calls := lockCheck(rst.ContentLock{})
+			require.NoError(t, newJob(flex.Work_COMPLETED, false).Complete(context.Background(), client, abort, check))
+			assert.Zero(t, *calls)
+			assert.Equal(t, rst.ContentLock{}, client.contentLock)
+		}
+	})
+}
+
+// TestCheckPartsMatchSegment checks when the parts a node recorded for a request count as the parts
+// of the request's segment. A sync job compares each part's number and byte range. A mock job
+// compares only the count.
+func TestCheckPartsMatchSegment(t *testing.T) {
+	segment := &flex.WorkRequest_Segment{OffsetStart: 0, OffsetStop: 9, PartsStart: 1, PartsStop: 2}
+	// otherSegment has the same number of parts as segment, over other byte ranges.
+	otherSegment := &flex.WorkRequest_Segment{OffsetStart: 0, OffsetStop: 19, PartsStart: 1, PartsStop: 2}
+	newJob := func(sync bool) *Job {
+		request := &beeremote.JobRequest{Path: "/file", RemoteStorageTarget: 1, Type: &beeremote.JobRequest_Mock{Mock: &flex.MockJob{}}}
+		if sync {
+			request.Type = &beeremote.JobRequest_Sync{Sync: &flex.SyncJob{Operation: flex.SyncJob_UPLOAD}}
+		}
+		return &Job{Job: &beeremote.Job{Id: "job-1", Request: request}, Segments: []*Segment{{segment: segment}}}
+	}
+	reported := func(segment *flex.WorkRequest_Segment) []*flex.Work_Part {
+		parts := rst.NewWorkParts(segment)
+		for _, part := range parts {
+			part.Started = new(true)
+			part.Completed = true
+			part.EntityTag = "etag"
+		}
+		return parts
+	}
+	// downloaded returns the segment's parts with each OffsetStart set by start, the way the S3
+	// provider moves it forward as a download writes.
+	downloaded := func(segment *flex.WorkRequest_Segment, start func(*flex.Work_Part) int64) []*flex.Work_Part {
+		parts := reported(segment)
+		for _, part := range parts {
+			part.OffsetStart = start(part)
+		}
+		return parts
+	}
+
+	for name, tc := range map[string]struct {
+		sync      bool
+		requestID string
+		parts     []*flex.Work_Part
+		wantErr   string
+	}{
+		"sync parts of the segment, with progress": {sync: true, requestID: "0", parts: reported(segment)},
+		"sync parts at other byte ranges":          {sync: true, requestID: "0", parts: reported(otherSegment), wantErr: "has part 1 ending at byte 9 but its segment has part 1 ending at byte 4"},
+		"download parts moved to their end":        {sync: true, requestID: "0", parts: downloaded(segment, func(p *flex.Work_Part) int64 { return p.GetOffsetStop() + 1 })},
+		"download parts moved partway":             {sync: true, requestID: "0", parts: downloaded(segment, func(p *flex.Work_Part) int64 { return p.GetOffsetStart() + 2 })},
+		"a start before its part":                  {sync: true, requestID: "0", parts: downloaded(segment, func(p *flex.Work_Part) int64 { return p.GetOffsetStart() - 1 }), wantErr: "has part 1 at offset -1, outside its segment's part 1 at bytes 0-4"},
+		"a start past the end of its part":         {sync: true, requestID: "0", parts: downloaded(segment, func(p *flex.Work_Part) int64 { return p.GetOffsetStop() + 2 }), wantErr: "has part 1 at offset 6, outside its segment's part 1 at bytes 0-4"},
+		"sync parts of another count":              {sync: true, requestID: "0", parts: reported(otherSegment)[:1], wantErr: "has 1 parts but its segment has 2"},
+		"sync report without parts":                {sync: true, requestID: "0", wantErr: "has 0 parts but its segment has 2"},
+		"a request without a segment":              {sync: true, requestID: "1", parts: reported(segment), wantErr: `request "1" has no segment`},
+		"mock parts at other byte ranges":          {requestID: "0", parts: reported(otherSegment)},
+		"mock parts of another count":              {requestID: "0", parts: reported(otherSegment)[:1], wantErr: "has 1 parts but its segment has 2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := newJob(tc.sync).checkPartsMatchSegment(tc.requestID, tc.parts)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("a finish refuses sync parts at other byte ranges and an abort fills them", func(t *testing.T) {
+		job := newJob(true)
+		job.WorkResults = map[string]worker.WorkResult{"0": {WorkResult: &flex.Work{RequestId: "0",
+			Status: &flex.Work_Status{State: flex.Work_COMPLETED}, Parts: reported(otherSegment)}}}
+
+		_, err := job.workResultsForRST(false)
+		require.ErrorContains(t, err, "does not match its segments")
+
+		results, err := job.workResultsForRST(true)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, rst.NewWorkParts(segment)[1].GetOffsetStart(), results[0].GetParts()[1].GetOffsetStart(), "an abort gets the segment's parts")
+		assert.Nil(t, results[0].GetParts()[0].Started, "with their progress unknown")
+	})
 }

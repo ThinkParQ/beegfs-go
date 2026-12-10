@@ -498,3 +498,89 @@ func BenchmarkWithCancellationDelay(b *testing.B) {
 
 // sinkStat keeps the benchmarked reads from being optimized away.
 var sinkStat *CollectiveCancellationDelayStat
+
+// TestDetachFromShutdown pins when a context from DetachFromShutdown ends. workCtx is a child of
+// shutdownCtx, as it is in a sync node:
+//
+//   - A user's cancel of workCtx ends it.
+//   - A shutdown, which also ends workCtx, does not end it.
+//   - The timeout ends it, even after a shutdown began.
+//   - The returned cancel function ends it.
+//   - It carries workCtx's values.
+func TestDetachFromShutdown(t *testing.T) {
+	type key struct{}
+	newContexts := func() (shutdownCtx context.Context, shutdown context.CancelFunc, workCtx context.Context, cancelWork context.CancelFunc) {
+		shutdownCtx, shutdown = context.WithCancel(context.Background())
+		workCtx, cancelWork = context.WithCancel(context.WithValue(shutdownCtx, key{}, "value"))
+		return shutdownCtx, shutdown, workCtx, cancelWork
+	}
+
+	t.Run("a user's cancel ends it", func(t *testing.T) {
+		shutdownCtx, shutdown, workCtx, cancelWork := newContexts()
+		defer shutdown()
+		ctx, cancel := DetachFromShutdown(workCtx, shutdownCtx, time.Minute)
+		defer cancel()
+
+		cancelWork()
+
+		select {
+		case <-ctx.Done():
+			assert.ErrorIs(t, ctx.Err(), context.Canceled)
+		case <-time.After(testSlack):
+			t.Fatal("a user's cancel must end the context")
+		}
+	})
+
+	t.Run("a shutdown does not end it", func(t *testing.T) {
+		shutdownCtx, shutdown, workCtx, cancelWork := newContexts()
+		defer cancelWork()
+		ctx, cancel := DetachFromShutdown(workCtx, shutdownCtx, time.Minute)
+		defer cancel()
+
+		shutdown()
+
+		require.Error(t, workCtx.Err(), "a shutdown also ends the work context")
+		select {
+		case <-ctx.Done():
+			t.Fatal("a shutdown must not end the context")
+		case <-time.After(testGrace):
+		}
+	})
+
+	t.Run("the timeout ends it after a shutdown", func(t *testing.T) {
+		shutdownCtx, shutdown, workCtx, cancelWork := newContexts()
+		defer cancelWork()
+		ctx, cancel := DetachFromShutdown(workCtx, shutdownCtx, testGrace)
+		defer cancel()
+
+		shutdown()
+
+		select {
+		case <-ctx.Done():
+			assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+		case <-time.After(testSlack):
+			t.Fatal("the timeout must end the context even during a shutdown")
+		}
+	})
+
+	t.Run("the returned cancel ends it", func(t *testing.T) {
+		shutdownCtx, shutdown, workCtx, cancelWork := newContexts()
+		defer shutdown()
+		defer cancelWork()
+		ctx, cancel := DetachFromShutdown(workCtx, shutdownCtx, time.Minute)
+
+		cancel()
+
+		assert.ErrorIs(t, ctx.Err(), context.Canceled)
+	})
+
+	t.Run("it carries the work context's values", func(t *testing.T) {
+		shutdownCtx, shutdown, workCtx, cancelWork := newContexts()
+		defer shutdown()
+		defer cancelWork()
+		ctx, cancel := DetachFromShutdown(workCtx, shutdownCtx, time.Minute)
+		defer cancel()
+
+		assert.Equal(t, "value", ctx.Value(key{}))
+	})
+}

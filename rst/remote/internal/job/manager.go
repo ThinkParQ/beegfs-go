@@ -9,6 +9,7 @@ import (
 	"path"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +33,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -42,6 +44,11 @@ var (
 	attrAction    = attribute.Key("action")
 	attrReason    = attribute.Key("reason")
 )
+
+// refusedResultMessage starts the message of a work result that refuseMismatchedWorkResult recorded
+// in place of a report whose parts do not match the request's segment. The result keeps it until a
+// matching report for the same request replaces it, so it also marks a refusal already logged.
+const refusedResultMessage = "a node reported parts that do not match this request's segment"
 
 // eventTypeLastWriterClosed is the canonical event.type attribute value for LAST_WRITER_CLOSED
 // events. The pending sync tracker has no event object of its own, so the recorder it is handed is
@@ -141,6 +148,7 @@ type Manager struct {
 	workerManager *workermgr.Manager
 	// function to release the file's access locks when no longer needed.
 	releaseUnusedFileLockFn releaseUnusedFileLockFn
+	readContentLock         readContentLockFn
 	metrics                 managerMetrics
 	// pendingSync holds files that received V2Event_LAST_WRITER_CLOSED and are waiting out their
 	// per-entry cooldown before an UPLOAD job is submitted.
@@ -219,6 +227,7 @@ func NewManager(log *logger.Logger, config Config, workerManager *workermgr.Mana
 		config:                  config,
 		workerManager:           workerManager,
 		releaseUnusedFileLockFn: cfg.releaseUnusedFileLockFn,
+		readContentLock:         rst.ReadContentLock,
 		metrics: managerMetrics{
 			jobRequests:     jobRequests,
 			jobTerminal:     jobTerminal,
@@ -993,7 +1002,9 @@ func (m *Manager) SubmitJobRequest(jr *beeremote.JobRequest, originNodeID string
 	message := status.GetMessage()
 	switch state {
 	case beeremote.Job_FAILED:
-		// All work requests are cancelled so it is safe to cancel the job.
+		// No work request is still running, so it is safe to abort the job. A request that never ran
+		// counts as not started (see Job.workResultsForRST), so a partly written download is
+		// replaced with a stub.
 		if completeErr := m.completeJob(job, rstClient, true); completeErr != nil {
 			job.Status.SetMessage(appendMessage(message, "error requesting the RST abort this job (cancel the job to try again): "+completeErr.Error()))
 		} else {
@@ -1258,8 +1269,10 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 
 // updateJobState takes an already locked job and and will attempt to apply newState. The job will
 // be directly updated with the result of the operation. It is the callers responsibility to release
-// the lock on the job. It returns success only if the new state was definitively applied OR if the
-// update was forced. If it returns !success, the job state was updated (but not to the desired
+// the lock on the job. It returns success only if the new state was definitively applied, if the
+// update was forced, or if a cancel found that every work request had already completed. That last
+// job is finished and ends COMPLETED or OFFLOADED, see finishJobCompletedBeforeCancel. If it
+// returns !success, the job state was updated (but not to the desired
 // state), and the job and/or work request status messages will be updated directly. If it returns
 // !success but the job state was not updated (perhaps because the new state is invalid), it returns
 // a message that should be included in the overall UpdateJobResponse to help a user understand why
@@ -1291,9 +1304,14 @@ func (m *Manager) UpdateJobs(jobUpdate *beeremote.UpdateJobsRequest) (*beeremote
 // When the abort fails, a forced cancel still moves the job to CANCELLED and leaves the file as it
 // is. Otherwise the job is FAILED, keeps the content lock, and the cancel can be repeated.
 //
+// A cancel can lose the race with the job's work: a node answers COMPLETED before Remote has its
+// final result. If every request is then COMPLETED and the job's outcome is not yet decided (see
+// finishNotAttempted), the job is finished as UpdateWork would finish it. A forced cancel then also
+// aborts it and ends CANCELLED, as it would for a job that already completed.
+//
 // IMPORTANT: This should only be used when the state of a job's work requests need to be modified
-// on the assigned worker nodes. To update the job state in reaction to job results returned by a
-// worker node use updateJobResults().
+// on the assigned worker nodes. Results that worker nodes report on their own are handled by
+// UpdateWork().
 func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_NewState, forceUpdate bool, releaseReservation bool) (success bool, safeToDelete bool, message string) {
 	status := job.GetStatus()
 	state := status.GetState()
@@ -1370,6 +1388,7 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 				NewState:    flex.UpdateWorkRequest_CANCELLED,
 				RSTID:       job.Request.GetRemoteStorageTarget(),
 			})
+			m.stopStaleCopies(job)
 			if !success {
 				if !forceUpdate {
 					status.SetState(beeremote.Job_UNKNOWN)
@@ -1377,9 +1396,18 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 					return false, false, ""
 				}
 				status.SetMessage("canceling job: unable to confirm work request(s) are no longer running on worker nodes (cancelling anyway because this is a forced update)")
+			} else if finishNotAttempted(state) && allWorkCompleted(job) {
+				// The cancel lost the race with the work.
+				finished, safeToDelete, message := m.finishJobCompletedBeforeCancel(job)
+				if !forceUpdate {
+					return finished, safeToDelete, message
+				}
+				// Forced: end the way a forced cancel of a completed job ends. The abort below
+				// finds nothing left to undo, or undoes what a failed finish left, and the job
+				// ends CANCELLED.
 			} else {
 				status.SetState(beeremote.Job_CANCELLED)
-				status.SetMessage("verified work requests are cancelled on all worker nodes")
+				status.SetMessage("verified work requests are no longer running on any worker node")
 			}
 		} else if state == beeremote.Job_RESERVED {
 			status.SetMessage("reservation cancelled before it was claimed")
@@ -1418,6 +1446,71 @@ func (m *Manager) updateJobState(job *Job, newState beeremote.UpdateJobsRequest_
 	return false, false, fmt.Sprintf("unable to update job %s, new state %s is not supported", job.Id, newState)
 }
 
+// finishNotAttempted reports whether a job in state has no decided outcome yet, so a cancel may finish
+// it. That holds for SCHEDULED, RUNNING and ERROR, and for UNKNOWN after an unconfirmed cancel. Every
+// other state was already finished, aborted or failed, or has no work.
+func finishNotAttempted(state beeremote.Job_State) bool {
+	switch state {
+	case beeremote.Job_SCHEDULED, beeremote.Job_RUNNING, beeremote.Job_ERROR, beeremote.Job_UNKNOWN:
+		return true
+	}
+	return false
+}
+
+// allWorkCompleted reports whether every request named by the job's segments has a COMPLETED result.
+// A missing result counts as not completed. A job without requests reports false.
+func allWorkCompleted(job *Job) bool {
+	if len(job.Segments) == 0 {
+		return false
+	}
+	for i := range job.Segments {
+		requestId := strconv.Itoa(i)
+		workResult, ok := job.WorkResults[requestId]
+		if !ok || workResult.Status().GetState() != flex.Work_COMPLETED {
+			return false
+		}
+	}
+	return true
+}
+
+// finishJobCompletedBeforeCancel runs when a cancel finds that every work request of the job had
+// already completed. The nodes finished before the cancel reached them, and Remote had not yet
+// processed their final results. The job is finished the way UpdateWork finishes a completed job,
+// instead of being aborted, for two reasons:
+//
+//   - An abort cannot undo every kind of finished work. An upload made in a single request has no
+//     multipart upload to abort, so the object stays in the bucket. A download whose parts all
+//     arrived is left as it is, without the size, mtime and data state that completing it sets.
+//   - The job then reports what happened. The work is done, so the job is COMPLETED, or OFFLOADED
+//     when the request asked for a stub.
+//
+// The cancel still counts as successful, because nothing is left running. When the job cannot be
+// finished it is FAILED, as it would be in UpdateWork, and the cancel is not successful. A forced
+// cancel goes on to abort the job either way, see updateJobState.
+func (m *Manager) finishJobCompletedBeforeCancel(job *Job) (success bool, safeToDelete bool, message string) {
+	status := job.GetStatus()
+	rstClient, ok := m.workerManager.RemoteStorageTargets[job.Request.GetRemoteStorageTarget()]
+	if !ok {
+		status.SetState(beeremote.Job_FAILED)
+		status.SetMessage(fmt.Sprintf("work requests completed before they could be cancelled, but the job cannot be completed because the RST no longer exists: %d (add it back or manually cleanup any artifacts from this job)", job.Request.GetRemoteStorageTarget()))
+		return false, false, ""
+	}
+
+	if err := m.completeJob(job, rstClient, false); err != nil {
+		status.SetState(beeremote.Job_FAILED)
+		status.SetMessage("work requests completed before they could be cancelled, but completing the job failed: " + err.Error())
+		return false, false, ""
+	}
+
+	if status.GetState() == beeremote.Job_OFFLOADED {
+		status.SetMessage("work requests completed before they could be cancelled; successfully offloaded")
+	} else {
+		status.SetState(beeremote.Job_COMPLETED)
+		status.SetMessage("work requests completed before they could be cancelled; successfully completed job")
+	}
+	return true, false, fmt.Sprintf("job ID %s completed before it could be cancelled", job.GetId())
+}
+
 // UpdateWork processes work results from worker nodes for outstanding work requests and handles
 // updating the job results. Once all work requests have reached a terminal state, it handles moving
 // the overall job state to a terminal state, including finishing the job by completing or
@@ -1429,7 +1522,8 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 
 	pathEntry, commitAndRelease, err := m.pathStore.GetAndLockEntry(workResult.GetPath())
 	if err != nil {
-		if err == kvstore.ErrEntryNotInDB {
+		// ErrEntryAlreadyDeleted means the entry was deleted while this call waited for its lock.
+		if errors.Is(err, kvstore.ErrEntryNotInDB) || errors.Is(err, kvstore.ErrEntryAlreadyDeleted) {
 			return status.Errorf(codes.NotFound, "no jobs found for path %s", workResult.GetPath())
 		}
 		return status.Errorf(codes.Internal, "internal database error retrieving path entry (try again later): %s: %s", workResult.GetPath(), err)
@@ -1451,6 +1545,15 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 			zap.String("jobState", job.GetStatus().GetState().String()),
 			zap.String("workState", workResult.GetStatus().GetState().String()))
 		if entryToUpdate, ok := job.WorkResults[workResult.GetRequestId()]; ok {
+			// A forced cancel runs the RST abort from the recorded results, so they must keep
+			// matching the job's segments.
+			if job.Request.HasSync() {
+				if mismatch := job.checkPartsMatchSegment(workResult.GetRequestId(), workResult.GetParts()); mismatch != nil {
+					m.log.Warn("not recording a work result for a finished job because its parts do not match the job's segments",
+						zap.String("jobID", workResult.GetJobId()), zap.String("requestID", workResult.GetRequestId()), zap.Error(mismatch))
+					return nil
+				}
+			}
 			entryToUpdate.WorkResult = workResult
 			job.WorkResults[workResult.GetRequestId()] = entryToUpdate
 		}
@@ -1461,6 +1564,13 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 	entryToUpdate, ok := job.WorkResults[workResult.GetRequestId()]
 	if !ok {
 		return status.Errorf(codes.NotFound, "received a work response for an unknown work request: %s", workResult)
+	}
+	// Only sync jobs are checked. Mock nodes in tests report no parts.
+	if job.Request.HasSync() {
+		if mismatch := job.checkPartsMatchSegment(workResult.GetRequestId(), workResult.GetParts()); mismatch != nil {
+			m.refuseMismatchedWorkResult(job, workResult, mismatch)
+			return status.Errorf(codes.FailedPrecondition, "refusing the work result for job %s request %s because it does not match the job's segments (cancel the job): %s", workResult.GetJobId(), workResult.GetRequestId(), mismatch)
+		}
 	}
 	oldWorkState := entryToUpdate.WorkResult.GetStatus().GetState()
 	entryToUpdate.WorkResult = workResult
@@ -1622,11 +1732,129 @@ func (m *Manager) UpdateWork(workResult *flex.Work) error {
 	return nil
 }
 
+// refuseMismatchedWorkResult runs when UpdateWork gets a report whose parts do not match the
+// segment of its request (see checkPartsMatchSegment). That happens when a node runs a copy of the
+// request built from other segments, for example one remote adopted when the node answered
+// AlreadyExists. The report is not recorded, so the job's results keep matching its segments.
+// Instead:
+//   - The request's recorded result becomes UNKNOWN. UpdateWork never finishes a job while one of
+//     its results is UNKNOWN. So reports from the other requests can not finish the job with the
+//     wrong parts.
+//   - The recorded parts become the segment's parts with unknown progress. The copy may have
+//     written to the file, so an abort must not read the request as never started and restore a
+//     download's old size and mtime over the written bytes.
+//   - The job becomes UNKNOWN, so the user sees why it stopped. A cancel of an UNKNOWN job stops the
+//     work on the nodes before the RST abort. A cancel of a FAILED job would skip the nodes.
+//
+// A later report from another request may set the job back to RUNNING. The UNKNOWN result still
+// keeps it from finishing. UpdateWork answers with an error code that a node retries for its final
+// report, which sets the job UNKNOWN again. The node keeps the copy's journal entry until a cancel
+// reaches the copy, or until the job ends CANCELLED or COMPLETED and UpdateWork drops the report.
+//
+// A later matching report for the same request replaces the UNKNOWN result as usual.
+//
+// Only the first refusal on the job's path logs a warning. Later ones log at debug level, until
+// every refused result was replaced.
+func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismatch error) {
+	requestID := report.GetRequestId()
+	rstID := job.Request.GetRemoteStorageTarget()
+	// A node resends a refused report until a cancel stops its copy, and each request of the job
+	// may have its own copy. So only the first refusal on the job's path is a warning, and the
+	// ones after it are logged for debugging. The job's own state is no guide here, because a
+	// report from another request can set it back to RUNNING.
+	logRefusal := m.log.Warn
+	for _, result := range job.WorkResults {
+		if result.Status().GetState() == flex.Work_UNKNOWN && strings.HasPrefix(result.Status().GetMessage(), refusedResultMessage) {
+			logRefusal = m.log.Debug
+			break
+		}
+	}
+	logRefusal("refusing a work result whose parts do not match the job's segments",
+		zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", job.Request.GetPath()), zap.Error(mismatch))
+
+	entry := job.WorkResults[requestID]
+	before := entry.WorkResult.GetStatus().GetState()
+	recorded := &flex.Work{Path: job.Request.GetPath(), JobId: job.GetId(), RequestId: requestID}
+	if entry.WorkResult != nil {
+		recorded = proto.Clone(entry.WorkResult).(*flex.Work)
+	}
+	segments := job.GetSegments()
+	if index, err := strconv.Atoi(requestID); err == nil && index >= 0 && index < len(segments) {
+		recorded.Parts = newWorkPartsProgressUnknown(segments[index])
+	}
+	recorded.Status = &flex.Work_Status{
+		State:   flex.Work_UNKNOWN,
+		Message: refusedResultMessage + ", so it may run a copy of the request from before a remote restart: " + mismatch.Error(),
+	}
+	entry.WorkResult = recorded
+	job.WorkResults[requestID] = entry
+	if before != flex.Work_UNKNOWN {
+		m.workerManager.RecordWorkTransition(before, flex.Work_UNKNOWN, rstID)
+	}
+
+	status := job.GetStatus()
+	initialState := status.GetState()
+	status.SetState(beeremote.Job_UNKNOWN)
+	status.SetMessage(fmt.Sprintf("job cannot finish because a node reported work for request %s that does not match the job's segments (cancel the job to stop its work and abort it): %s", requestID, mismatch))
+	status.SetUpdated(timestamppb.Now())
+	if !isTerminalState(initialState) {
+		m.recordJobTerminal(job, jobStateString(beeremote.Job_UNKNOWN))
+	}
+}
+
+// stopStaleCopies runs after a cancel's answers replaced a sync job's work results. It looks for
+// answers whose parts do not match their request's segment. Such an answer comes from a copy of the
+// request from an older plan of the job, the copy whose reports UpdateWork refuses (see
+// refuseMismatchedWorkResult). UpdateWork never records the copy's parts, but workermgr.UpdateJob
+// takes the parts from every answer, so the copy's parts arrive this way instead.
+//
+// The copy has stopped, because a node drops a request once it answers a cancel. But its parts
+// cover other byte ranges than the request's segment, so the job must not finish from them. A
+// finish would refuse them as a bug, and the cancel would end the job FAILED. For each such answer:
+//   - The parts become the segment's parts with unknown progress, as in a refusal. A download abort
+//     then writes a stub, because the copy may have written to the file.
+//   - A COMPLETED answer becomes CANCELLED. The job then has a request that did not complete, so
+//     the cancel aborts it instead of finishing it.
+//
+// An answer without parts is left alone. UpdateJob then keeps the recorded parts, and a refusal
+// already recorded the segment's parts. Mock jobs are not checked, as in UpdateWork.
+func (m *Manager) stopStaleCopies(job *Job) {
+	if !job.Request.HasSync() {
+		return
+	}
+	segments := job.GetSegments()
+	for requestID, result := range job.WorkResults {
+		parts := result.WorkResult.GetParts()
+		if len(parts) == 0 {
+			continue
+		}
+		mismatch := job.checkPartsMatchSegment(requestID, parts)
+		if mismatch == nil {
+			continue
+		}
+		index, err := strconv.Atoi(requestID)
+		if err != nil || index < 0 || index >= len(segments) {
+			// The job's results are keyed by its own segments, so this cannot happen. Without a
+			// segment there are no parts to put in, and a finish refuses the result as a bug.
+			continue
+		}
+		m.log.Warn("a cancel's answer has parts that do not match the job's segments, so the job is aborted instead of finished",
+			zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", job.Request.GetPath()), zap.Error(mismatch))
+		result.WorkResult.Parts = newWorkPartsProgressUnknown(segments[index])
+		if result.Status().GetState() == flex.Work_COMPLETED {
+			result.Status().SetState(flex.Work_CANCELLED)
+			m.workerManager.RecordWorkTransition(flex.Work_COMPLETED, flex.Work_CANCELLED, job.Request.GetRemoteStorageTarget())
+		}
+		result.Status().SetMessage(result.Status().GetMessage() + "; the answer's parts do not match this request's segment, so it came from a copy of the request from an older plan of the job: " + mismatch.Error())
+		job.WorkResults[requestID] = result
+	}
+}
+
 func (m *Manager) completeJob(job *Job, client rst.Provider, abort bool) error {
 	if job.GetRequest().HasBuilder() {
 		return job.CompleteBuilder(m.ctx, client, abort, m.cancelReservedRequest)
 	}
-	return job.Complete(m.ctx, client, abort)
+	return job.Complete(m.ctx, client, abort, m.readContentLock)
 }
 
 // recordSubmitResponseStatus stores the response status of the submission that recorded job, so a
@@ -1774,8 +2002,9 @@ func generationChangedNothing(request *beeremote.JobRequest) bool {
 // job submitted for that path reaches a terminal state, so at teardown the job is typically
 // SCHEDULED or RUNNING with work requests already dispatched to sync nodes. Cancelling it means
 // stopping that work on the nodes, not relabelling the job, so the decision is left to
-// updateJobState(). That reports CANCELLED only once every node confirms the stop; an unconfirmed
-// stop leaves the job UNKNOWN and is returned as an error here.
+// updateJobState(). That succeeds only once every node confirms the work is no longer running. The
+// job then ends CANCELLED, or COMPLETED or OFFLOADED when every work request finished before the
+// cancel reached it. An unconfirmed stop leaves the job UNKNOWN and is returned as an error here.
 //
 // It takes the path lock itself, so no caller may hold it. A builder's own path is never absorbed
 // into a bulk operation, so a builder job cannot reach its own path entry through this.

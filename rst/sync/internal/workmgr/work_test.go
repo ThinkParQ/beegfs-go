@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -393,4 +394,76 @@ func TestGetBuilderResultsNilCfg(t *testing.T) {
 	})
 	assert.Contains(t, message, "no matches found")
 	assert.True(t, hasErrors)
+}
+
+// TestSendWorkResultWhileWorkEnds pins what an attempt to report a result does when work.ctx ends
+// while the attempt is in flight. The mock remote blocks the attempt until its context ends or the
+// test releases it.
+//
+//   - A user's cancel cuts off the attempt at once and does not retry. The cancel path owns the
+//     journal entry from there. Letting the attempt run would stall until the report timeout,
+//     because remote cannot accept the result while its cancel holds the path's lock.
+//   - A shutdown leaves the attempt running, so a stopping node still gets to report.
+func TestSendWorkResultWhileWorkEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		shutdown bool
+		want     sendOutcome
+	}{
+		{"a user's cancel cuts off the attempt", false, sendJobCancelled},
+		{"a shutdown leaves the attempt running", true, sendDelivered},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := beeremote.New(beeremote.Config{})
+			require.NoError(t, err)
+			// The address "mock:0" is what makes the client use the mock provider.
+			require.NoError(t, client.UpdateConfig(flex.BeeRemoteNode_builder{Address: "mock:0"}.Build(), "0"))
+			mockRemote, ok := client.Provider.(*beeremote.MockProvider)
+			require.True(t, ok)
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			mockRemote.On("updateWork", mock.Anything).Return(nil, func(ctx context.Context) error {
+				close(started)
+				select {
+				case <-ctx.Done():
+					return status.FromContextError(ctx.Err()).Err()
+				case <-release:
+					return nil
+				}
+			}).Once()
+
+			w := &worker{beeRemoteClient: client, log: zaptest.NewLogger(t)}
+			shutdownCtx, shutdown := context.WithCancel(context.Background())
+			defer shutdown()
+			workCtx, cancelWork := context.WithCancel(shutdownCtx)
+			defer cancelWork()
+
+			outcome := make(chan sendOutcome, 1)
+			go func() {
+				outcome <- w.sendWorkResult(shutdownCtx, workAssignment{ctx: workCtx}, &flex.Work{})
+			}()
+			<-started
+
+			if tc.shutdown {
+				shutdown()
+				select {
+				case got := <-outcome:
+					t.Fatalf("a shutdown must not cut off the attempt (outcome %d)", got)
+				case <-time.After(100 * time.Millisecond):
+				}
+				close(release)
+			} else {
+				cancelWork()
+			}
+
+			select {
+			case got := <-outcome:
+				assert.Equal(t, tc.want, got)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the attempt did not end, so it is waiting for the report timeout")
+			}
+			mockRemote.AssertNumberOfCalls(t, "updateWork", 1)
+		})
+	}
 }

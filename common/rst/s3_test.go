@@ -219,13 +219,13 @@ func TestCompleteRequests(t *testing.T) {
 	// If an invalid job type is specified for this RST return the correct error:
 	jobMock := proto.Clone(baseTestJob).(*beeremote.Job)
 	jobMock.Request.Type = &beeremote.JobRequest_Mock{Mock: &flex.MockJob{}}
-	err := testS3Client.CompleteWorkRequests(context.Background(), jobMock, workResponses, true)
+	err := testS3Client.CompleteWorkRequests(context.Background(), jobMock, workResponses, true, ContentLock{})
 	assert.ErrorIs(t, err, ErrReqAndRSTTypeMismatch)
 
 	// If the the job type is correct but the operation is not specified/supported, return the correct error:
 	jobSyncInvalid := proto.Clone(baseTestJob).(*beeremote.Job)
 	jobSyncInvalid.Request.Type = &beeremote.JobRequest_Sync{Sync: &flex.SyncJob{}}
-	err = testS3Client.CompleteWorkRequests(context.Background(), jobSyncInvalid, workResponses, true)
+	err = testS3Client.CompleteWorkRequests(context.Background(), jobSyncInvalid, workResponses, true, ContentLock{})
 	assert.ErrorIs(t, err, ErrUnsupportedOpForRST)
 }
 
@@ -405,17 +405,6 @@ func newDownloadAbortJob(lockedInfo *flex.JobLockedInfo) *beeremote.Job {
 	}
 }
 
-// contentLock is a content lock check for tests. It reports locked for the paths it holds, and
-// returns err for every path when err is set.
-type contentLock struct {
-	locked map[string]bool
-	err    error
-}
-
-func (c contentLock) check(ctx context.Context, path string) (bool, error) {
-	return c.locked[path], c.err
-}
-
 // TestCompleteSyncWorkRequestsDownloadAbort covers how an aborted download resolves the local file.
 // The abort decides from the work results first, then from the locked info the job was planned
 // with. It must be safe to run again on a file it already resolved.
@@ -423,19 +412,19 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 	const path = "/mnt/dest/file"
 	mtime := timestamppb.New(time.Unix(1700000000, 0))
 	notStarted := []*flex.Work{{Parts: []*flex.Work_Part{{Started: new(false)}}}}
-	locked := contentLock{locked: map[string]bool{path: true}}
-	unlocked := contentLock{}
+	locked := ContentLock{Held: true}
+	unlocked := ContentLock{}
 
 	t.Run("a download that never began removes the locked file created for it", func(t *testing.T) {
 		fs := newAbortFS()
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		// The path did not exist before the job. This is the state prepareDownloadNoFile leaves:
 		// the new file's attributes, with Exists still false.
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: false, ReadWriteLocked: true, Size: 500, RemoteSize: 500, Mtime: mtime,
 		})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, locked))
 
 		assert.Equal(t, []string{path}, fs.removed)
 		assert.Empty(t, fs.stubWrites, "an untouched file must not be replaced with a stub")
@@ -444,12 +433,12 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 	t.Run("a reservation removes its locked placeholder", func(t *testing.T) {
 		fs := newAbortFS()
 		fs.sizes[path] = 0
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		// A RESERVED job's request was built before the placeholder existed, so it records no
 		// attributes for the file. A RESERVED job has no work results.
 		job := newDownloadAbortJob(&flex.JobLockedInfo{Exists: false, RemoteSize: 500})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, nil, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, nil, true, locked))
 
 		assert.Equal(t, []string{path}, fs.removed)
 	})
@@ -459,10 +448,10 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		// The plan preallocated the file to the object's size, then the builder crashed before
 		// it claimed the job.
 		fs.sizes[path] = 500
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{Exists: false, RemoteSize: 500})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, nil, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, nil, true, locked))
 
 		assert.Equal(t, []string{path}, fs.removed)
 	})
@@ -472,21 +461,21 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		// Neither an empty placeholder nor a file preallocated to the object's size, so another
 		// job's file holds the lock.
 		fs.sizes[path] = 700
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{Exists: false, RemoteSize: 500})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, nil, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, nil, true, locked))
 
 		assert.Empty(t, fs.removed)
 	})
 
 	t.Run("an unlocked file at a path that had no file is left alone", func(t *testing.T) {
 		fs := newAbortFS()
-		r := newTestS3Client(t, fs, withContentLockCheck(unlocked.check))
+		r := newTestS3Client(t, fs)
 		// Someone else put this file there, or there is no file at all. Neither is the job's.
 		job := newDownloadAbortJob(&flex.JobLockedInfo{Exists: false, ReadWriteLocked: true, RemoteSize: 500, Mtime: mtime})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, unlocked))
 
 		assert.Empty(t, fs.removed)
 		assert.Empty(t, fs.resized, "an abort must not create the file it never had")
@@ -496,10 +485,10 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 
 	t.Run("a lock check that fails removes nothing", func(t *testing.T) {
 		fs := newAbortFS()
-		r := newTestS3Client(t, fs, withContentLockCheck(contentLock{err: errors.New("meta unreachable")}.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{Exists: false, RemoteSize: 500})
 
-		err := r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true)
+		err := r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, ContentLock{Err: errors.New("meta unreachable")})
 
 		require.ErrorContains(t, err, "meta unreachable")
 		assert.Empty(t, fs.removed)
@@ -508,14 +497,14 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 	t.Run("a download that never began restores an enlarged file", func(t *testing.T) {
 		fs := newAbortFS()
 		fs.sizes[path] = 500
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		// The file was preallocated out to the remote object's size but no bytes were written, so
 		// truncating back to its original size restores the original contents.
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: true, Size: 100, RemoteSize: 500, Mtime: mtime,
 		})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, locked))
 
 		assert.Equal(t, map[string]int64{path: 100}, fs.resized)
 		assert.Equal(t, mtime.AsTime(), fs.chtimes[path])
@@ -526,12 +515,12 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 	t.Run("a download that never began leaves a file that was not enlarged at its size", func(t *testing.T) {
 		fs := newAbortFS()
 		fs.sizes[path] = 800
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: true, Size: 800, RemoteSize: 500, Mtime: mtime,
 		})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, locked))
 
 		assert.Empty(t, fs.resized, "a file that was never enlarged must not be resized")
 		assert.Equal(t, mtime.AsTime(), fs.chtimes[path])
@@ -541,26 +530,26 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		fs := newAbortFS()
 		// An earlier abort shrank the file back to its original size.
 		fs.sizes[path] = 100
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: true, Size: 100, RemoteSize: 500, Mtime: mtime,
 		})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, locked))
 
 		assert.Equal(t, mtime.AsTime(), fs.chtimes[path])
 	})
 
 	t.Run("an unlocked existing file that an earlier abort restored is left alone", func(t *testing.T) {
 		fs := newAbortFS()
-		r := newTestS3Client(t, fs, withContentLockCheck(unlocked.check))
+		r := newTestS3Client(t, fs)
 		// The earlier abort set the stop mtime, and remote then released the lock.
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: true, Size: 100, RemoteSize: 500, Mtime: mtime,
 		})
 		job.SetStopMtime(mtime)
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, unlocked))
 
 		assert.Zero(t, fs.lstats, "a restored file must not be checked again")
 		assert.Empty(t, fs.resized)
@@ -572,12 +561,12 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		fs := newAbortFS()
 		fs.sizes[path] = 100
 		fs.mtimes[path] = mtime.AsTime()
-		r := newTestS3Client(t, fs, withContentLockCheck(unlocked.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: true, Size: 100, RemoteSize: 500, Mtime: mtime,
 		})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, unlocked))
 
 		assert.Equal(t, mtime.AsTime(), job.GetStopMtime().AsTime())
 		assert.Empty(t, fs.resized)
@@ -586,12 +575,12 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 
 	t.Run("an unlocked existing file that was removed is left alone", func(t *testing.T) {
 		fs := newAbortFS()
-		r := newTestS3Client(t, fs, withContentLockCheck(unlocked.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: true, Size: 100, RemoteSize: 500, Mtime: mtime,
 		})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, unlocked))
 
 		assert.True(t, job.HasStopMtime(), "a later abort must see this one finished")
 		assert.Empty(t, fs.resized, "an abort must not create the file")
@@ -602,12 +591,12 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		fs := newAbortFS()
 		fs.sizes[path] = 500
 		fs.mtimes[path] = mtime.AsTime()
-		r := newTestS3Client(t, fs, withContentLockCheck(unlocked.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: true, Size: 100, RemoteSize: 500, Mtime: mtime,
 		})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, unlocked))
 
 		assert.Empty(t, fs.resized, "a file without the lock is not the job's to change")
 		assert.Empty(t, fs.chtimes)
@@ -617,12 +606,12 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		fs := newAbortFS()
 		// Neither the size the plan left (500) nor the original size (100).
 		fs.sizes[path] = 700
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: true, Size: 100, RemoteSize: 500, Mtime: mtime,
 		})
 
-		err := r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true)
+		err := r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, locked)
 
 		require.ErrorContains(t, err, "its size is 700 but the job left it at 500")
 		assert.Empty(t, fs.resized, "data written to the file must not be truncated")
@@ -631,12 +620,12 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 
 	t.Run("an existing file that is gone is not restored", func(t *testing.T) {
 		fs := newAbortFS()
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		job := newDownloadAbortJob(&flex.JobLockedInfo{
 			Exists: true, Size: 100, RemoteSize: 500, Mtime: mtime,
 		})
 
-		err := r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true)
+		err := r.completeSyncWorkRequests_Download(context.Background(), job, notStarted, true, locked)
 
 		require.ErrorIs(t, err, os.ErrNotExist)
 		assert.Empty(t, fs.resized, "an abort must not create the file")
@@ -650,13 +639,21 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		{"a download that began", []*flex.Work{{Parts: []*flex.Work_Part{{Started: new(false)}, {Started: new(true), Completed: true}}}}},
 		// Parts predating the Started field. Whether bytes were written is unknowable.
 		{"a download of unknown progress", []*flex.Work{{Parts: []*flex.Work_Part{{Started: nil}}}}},
+		// The second request never ran, so the file is only partly written.
+		{"a split download whose other request never ran", []*flex.Work{{Parts: []*flex.Work_Part{{Started: new(true), Completed: true}}}, {}}},
+		// Remote fills in parts for a request no node accepted. This is the shape it sends after a
+		// submit that failed partway, see the job package's TestFailedSubmitAbortsWithPartsForEveryRequest.
+		{"a split download whose other request was never accepted", []*flex.Work{
+			{Status: &flex.Work_Status{State: flex.Work_COMPLETED}, Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}}},
+			{Status: &flex.Work_Status{State: flex.Work_CANCELLED}, Parts: NewWorkParts(&flex.WorkRequest_Segment{OffsetStart: 250, OffsetStop: 499, PartsStart: 2, PartsStop: 2})},
+		}},
 	} {
 		t.Run(tc.name+" but did not finish is replaced with a stub", func(t *testing.T) {
 			fs := newAbortFS()
-			r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+			r := newTestS3Client(t, fs)
 			job := newDownloadAbortJob(&flex.JobLockedInfo{Exists: true, Size: 100, RemoteSize: 500, Mtime: mtime})
 
-			err := r.completeSyncWorkRequests_Download(context.Background(), job, tc.results, true)
+			err := r.completeSyncWorkRequests_Download(context.Background(), job, tc.results, true, locked)
 
 			// abortFS fails every stub write, so the error shows the stub branch was taken.
 			require.ErrorIs(t, err, errStubWritten)
@@ -670,7 +667,7 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 
 	t.Run("a download that finished is left as it is", func(t *testing.T) {
 		fs := newAbortFS()
-		r := newTestS3Client(t, fs, withContentLockCheck(locked.check))
+		r := newTestS3Client(t, fs)
 		// A finished download whose job was relabelled FAILED to keep the lock, then cancelled.
 		finished := []*flex.Work{
 			{Parts: []*flex.Work_Part{{Started: new(true), Completed: true}}},
@@ -678,7 +675,7 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		}
 		job := newDownloadAbortJob(&flex.JobLockedInfo{Exists: false, ReadWriteLocked: true, Size: 500, RemoteSize: 500, Mtime: mtime})
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, finished, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), job, finished, true, locked))
 
 		assert.Empty(t, fs.stubWrites, "a finished download must not be stubbed again")
 		assert.Empty(t, fs.removed)
@@ -690,7 +687,7 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		fs := newAbortFS()
 		r := newTestS3Client(t, fs)
 
-		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), newDownloadAbortJob(nil), nil, true))
+		require.NoError(t, r.completeSyncWorkRequests_Download(context.Background(), newDownloadAbortJob(nil), nil, true, ContentLock{}))
 
 		assert.Empty(t, fs.removed)
 		assert.Empty(t, fs.chtimes)
@@ -768,6 +765,43 @@ func TestCompleteSyncWorkRequestsUploadAbort(t *testing.T) {
 
 		assert.Empty(t, api.aborted)
 	})
+
+	t.Run("an abort releases the upload whatever the content lock reads", func(t *testing.T) {
+		for name, contentLock := range map[string]ContentLock{
+			"not held":     {},
+			"check failed": {Err: errors.New("meta unreachable")},
+			"held":         {Held: true},
+		} {
+			api := &abortUploadClient{}
+			r := newTestS3Client(t, filesystem.NewMockFS(), withTestApiClient(api))
+
+			require.NoError(t, r.CompleteWorkRequests(context.Background(), newUploadJob("upload-5", "upload-5"), nil, true, contentLock), name)
+
+			assert.Equal(t, []string{"upload-5"}, api.aborted, name)
+		}
+	})
+}
+
+// TestCompleteWorkRequestsRefusesFinishWithoutLock checks that S3 refuses a finish without the
+// content lock before it calls the provider or touches the file. Remote never asks for one, so the
+// refusal reports a bug.
+func TestCompleteWorkRequestsRefusesFinishWithoutLock(t *testing.T) {
+	for _, operation := range []flex.SyncJob_Operation{flex.SyncJob_UPLOAD, flex.SyncJob_DOWNLOAD} {
+		fs := newAbortFS()
+		r := newTestS3Client(t, fs, withTestApiClient(&abortUploadClient{}))
+		job := newDownloadAbortJob(&flex.JobLockedInfo{Exists: true, Size: 500, RemoteSize: 500})
+		job.Request.GetSync().Operation = operation
+		job.Request.StubLocal = true
+		completed := []*flex.Work{{Status: &flex.Work_Status{State: flex.Work_COMPLETED},
+			Parts: []*flex.Work_Part{{Started: new(true), Completed: true}}}}
+
+		err := r.CompleteWorkRequests(context.Background(), job, completed, false, ContentLock{})
+
+		require.ErrorContains(t, err, "this is a bug", operation.String())
+		assert.Empty(t, fs.stubWrites, operation.String())
+		assert.Empty(t, fs.resized, operation.String())
+		assert.Empty(t, fs.chtimes, operation.String())
+	}
 }
 
 // cancellingRestoreClient answers HeadObject with an archived object and, when RestoreObject is

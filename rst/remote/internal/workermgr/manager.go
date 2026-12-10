@@ -215,8 +215,9 @@ func (m *Manager) Start() error {
 // error if anything goes wrong during scheduling even if the issue is potentially transient,
 // because there is no mechanism for BeeRemote to automatically retry jobs with errors later (such
 // as if all nodes in a pool are offline). This error should be returned to the user immediately to
-// let them know to retry. If all WRs were cancelled the job status is failed, and if there was an
-// issue cancelling any WRs the job status is unknown. Either way the caller must review the issue
+// let them know to retry. If no WR is still running the job status is failed, and if there was an
+// issue cancelling any WRs the job status is unknown. A WR that completed before its cancel counts
+// as no longer running. Either way the caller must review the issue
 // and clean up before the job can be submitted again.
 //
 // Note SubmitJob never reports the job as cancelled even when every WR was cancelled. Cancelling a
@@ -361,7 +362,16 @@ func newMinimalWorkResult(wr *flex.WorkRequest, state flex.Work_State, message s
 // running the work requests to set the new state and returns the updated
 // WorkResults and a bool indicating if all work requests were updated to the
 // requested state (true) or false if any updates failed or resulted in a
-// different state than what was requested. Historical messages for each
+// different state than what was requested.
+//
+// A cancel answered COMPLETED counts as updated, because that work is no longer running. So does a
+// request remote already recorded COMPLETED, see keepRecordedCompleted.
+//
+// The parts in a node's answer replace the recorded ones. A node reports progress only when a
+// request starts, reschedules or finishes, so remote's copy is often stale. Callers need current
+// parts to finish an upload or to tell whether an aborted download wrote to the file.
+//
+// Historical messages for each
 // work result will be retained separated by a semicolon for troubleshooting.
 // For example if initially a scheduling failure occurred but then the job
 // was cancelled, the message from the initial failure and result of the
@@ -408,7 +418,28 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 			continue
 		}
 
+		var resp *flex.Work
+		var err error
 		pool, ok := m.nodePools[workResult.AssignedPool]
+		if ok {
+			resp, err = pool.updateWorkRequestOnNode(jobUpdate.JobID, workResult, jobUpdate.NewState)
+		} else {
+			err = ErrNoPoolsForNodeType
+		}
+
+		// Every answer other than COMPLETED, including an error or a missing pool, leaves a recorded
+		// COMPLETED alone. See keepRecordedCompleted.
+		if jobUpdate.NewState == flex.UpdateWorkRequest_CANCELLED && oldState == flex.Work_COMPLETED &&
+			(err != nil || resp.GetStatus().GetState() != flex.Work_COMPLETED) {
+			answer := fmt.Sprintf("node answered %s: %s", resp.GetStatus().GetState(), resp.GetStatus().GetMessage())
+			if err != nil {
+				answer = err.Error()
+			}
+			keepRecordedCompleted(workResult, answer)
+			newResults[reqID] = workResult
+			continue
+		}
+
 		if !ok {
 			workResult.Status().SetState(flex.Work_UNKNOWN)
 			workResult.Status().SetMessage(workResult.Status().GetMessage() + "; " + ErrNoPoolsForNodeType.Error())
@@ -418,7 +449,6 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 			continue
 		}
 
-		resp, err := pool.updateWorkRequestOnNode(jobUpdate.JobID, workResult, jobUpdate.NewState)
 		if err != nil {
 			if errors.Is(err, worker.ErrWorkRequestNotFound) {
 				workResult.Status().SetState(flex.Work_CANCELLED)
@@ -435,15 +465,32 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 
 		workResult.Status().SetState(resp.GetStatus().GetState())
 		workResult.Status().SetMessage(workResult.Status().GetMessage() + "; " + resp.GetStatus().GetMessage())
+		if len(resp.GetParts()) > 0 {
+			// The answer comes from the node's journal, which is never behind remote's copy.
+			workResult.WorkResult.Parts = resp.GetParts()
+		}
 
-		if jobUpdate.NewState == flex.UpdateWorkRequest_CANCELLED && workResult.Status().GetState() != flex.Work_CANCELLED {
-			allUpdated = false
+		if jobUpdate.NewState == flex.UpdateWorkRequest_CANCELLED {
+			switch workResult.Status().GetState() {
+			case flex.Work_CANCELLED, flex.Work_COMPLETED:
+			default:
+				allUpdated = false
+			}
 		}
 
 		newResults[reqID] = workResult
 		m.RecordWorkTransition(oldState, workResult.Status().GetState(), jobUpdate.RSTID)
 	}
 	return newResults, allUpdated
+}
+
+// keepRecordedCompleted keeps a request remote recorded COMPLETED when a cancel's answer says
+// otherwise, and appends answer to its message. Remote records COMPLETED only from the node, and
+// sync never reruns a completed request. Once the node hands the result over it drops the request,
+// so it answers NotFound, or nothing when it still holds other requests of the job. Those answers,
+// an error and a missing pool carry no state. The request counts as stopped.
+func keepRecordedCompleted(workResult worker.WorkResult, answer string) {
+	workResult.Status().SetMessage(workResult.Status().GetMessage() + "; already completed, so the answer to the cancel is ignored: " + answer)
 }
 
 func (m *Manager) GetStubContents(ctx context.Context, path string) (uint32, string, error) {
