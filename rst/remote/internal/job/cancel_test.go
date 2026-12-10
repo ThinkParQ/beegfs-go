@@ -528,9 +528,9 @@ func TestStartAnswers(t *testing.T) {
 }
 
 // TestMergeCancelAnswersKeepsNeverAllowedToStart checks that a node's answer to a cancel never
-// changes the recorded NeverAllowedToStart. The answer carries the flag as it was when the cancel
-// copied the results. A refusal may have cleared it since, and restoring it would let a download
-// abort restore a file the request may have written.
+// changes the recorded NeverAllowedToStart. Only remote sets the flag. The answer carries the copy
+// taken when the cancel began, so the record is the authority. Taking a stale true from the answer
+// would let a download abort restore a file the request may have written.
 func TestMergeCancelAnswersKeepsNeverAllowedToStart(t *testing.T) {
 	job := &Job{
 		Job: &beeremote.Job{Id: "job-1"},

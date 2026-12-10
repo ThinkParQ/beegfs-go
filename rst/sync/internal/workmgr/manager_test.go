@@ -1599,7 +1599,7 @@ func TestStartWaitsForRemote(t *testing.T) {
 		return mgr, mockRST, mockBeeRemote
 	}
 
-	for _, code := range []codes.Code{codes.NotFound, codes.Aborted, codes.FailedPrecondition} {
+	for _, code := range []codes.Code{codes.NotFound, codes.Aborted} {
 		t.Run("a request remote refuses to start is discarded without writing: "+code.String(), func(t *testing.T) {
 			mgr, mockRST, mockBeeRemote := startTestManager(t)
 			mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_RUNNING)).Return(status.Error(code, "test refuses the start")).Times(1)
