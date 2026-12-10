@@ -5,6 +5,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -23,21 +24,42 @@ func InitGlobalFlags(cmd *cobra.Command) {
 
 	cmd.PersistentFlags().Bool(config.RawKey, false, "Print raw values without SI or IEC prefixed units (except durations).")
 
-	cmd.PersistentFlags().String(config.ManagementAddrKey, config.BeeGFSMgmtdAddrAuto, fmt.Sprintf(`The network address and gRPC port of the management node.
+	// Non-root users are only allowed to interact with filesystems already mounted on this machine
+	// by an admin, and are not allowed to interact with RSTs. Hide those flags to avoid confusion.
+	// For the same reason the help of --mount and --auth-file differs for non-root users. It must
+	// not point them at --mgmtd-addr, or at a --mount of "none", which only root may use.
+	mountHelp := `Generally the path where BeeGFS is mounted is determined automatically from the provided path(s).
+	Both absolute and relative paths inside BeeGFS are supported (e.g., "./myfile" if the cwd is somewhere in BeeGFS or "/mnt/beegfs/myfile").
+	Optionally specify the absolute path where BeeGFS is mounted to also be able to use paths relative to the BeeGFS root directory.`
+	authFileHelp := `The file containing the authentication secret.`
+	if syscall.Geteuid() == 0 {
+		cmd.PersistentFlags().String(config.ManagementAddrKey, config.BeeGFSMgmtdAddrAuto, fmt.Sprintf(`The network address and gRPC port of the management node.
 	By default determined automatically from the BeeGFS mount points on this machine.
 	If different filesystems are mounted, the intended mount point is automatically determined if the command specifies a path inside BeeGFS as the argument, or if the tool's current working directory is inside BeeGFS.
 	The intended filesystem can always be explicitly specified with --%s.`, config.BeeGFSMountPointKey))
-
-	cmd.PersistentFlags().String(config.BeeRemoteAddrKey, "127.0.0.1:9010", "The gRPC network address and port of the BeeRemote node.")
-
-	cmd.PersistentFlags().String(config.BeeGFSMountPointKey, "auto", fmt.Sprintf(`Generally the path where BeeGFS is mounted is determined automatically from the provided path(s).
-	Both absolute and relative paths inside BeeGFS are supported (e.g., "./myfile" if the cwd is somewhere in BeeGFS or "/mnt/beegfs/myfile").
-	Optionally specify the absolute path where BeeGFS is mounted to also be able to use paths relative to the BeeGFS root directory.
+		cmd.PersistentFlags().String(config.BeeRemoteAddrKey, "", "The gRPC network address and port of the BeeRemote node.")
+		mountHelp += fmt.Sprintf(`
 	This also selects the file system to manage: an automatic --%s is taken from that mount, and an explicit one must serve the same file system.
 	Alternatively set this option to %q if BeeGFS is not mounted locally or you want to interact with BeeGFS directly.
 	This will skip all local path resolution logic and require paths to be specified relative to the BeeGFS root directory.
 	Not all modes (such as migrate) and functionality (such as path recursion) is available using option %q.
-	Some modes require specifying %q, for example to interact with paths that no longer exist in BeeGFS.`, config.ManagementAddrKey, config.BeeGFSMountPointNone, config.BeeGFSMountPointNone, config.BeeGFSMountPointNone))
+	Some modes require specifying %q, for example to interact with paths that no longer exist in BeeGFS.`, config.ManagementAddrKey, config.BeeGFSMountPointNone, config.BeeGFSMountPointNone, config.BeeGFSMountPointNone)
+		authFileHelp += fmt.Sprintf(`
+	If the default file path does not exist, and the %s is set to %q then the %s path will be auto determined from the client configuration.`, config.ManagementAddrKey, config.BeeGFSMgmtdAddrAuto, config.AuthFileKey)
+	} else {
+		cmd.PersistentFlags().String(config.ManagementAddrKey, config.BeeGFSMgmtdAddrAuto, `Not supported for non-root users.`)
+		cmd.PersistentFlags().MarkHidden(config.ManagementAddrKey)
+		cmd.PersistentFlags().String(config.BeeRemoteAddrKey, "", "Not supported for non-root users.")
+		cmd.PersistentFlags().MarkHidden(config.BeeRemoteAddrKey)
+		mountHelp += `
+	This also selects the file system to manage.`
+		authFileHelp += fmt.Sprintf(`
+	If the default file path does not exist, the %s path will be auto determined from the client configuration.`, config.AuthFileKey)
+	}
+	authFileHelp += `
+	To allow use by non-root users, ensure the file is owned by the "beegfs" group and has group read permissions.`
+
+	cmd.PersistentFlags().String(config.BeeGFSMountPointKey, "auto", mountHelp)
 
 	cmd.PersistentFlags().Bool(config.AllowUnverifiedMountKey, false, fmt.Sprintf(`Use a BeeGFS mount even when CTL cannot verify which filesystem it belongs to, for example where CTL cannot read /proc/fs/beegfs.
 	CTL then uses an explicit --%s without checking that it serves the filesystem of the mount. A mount point of another file system is still an error.`, config.ManagementAddrKey))
@@ -55,9 +77,7 @@ func InitGlobalFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().Bool(config.TlsDisableVerificationKey, false, "Disable TLS server verification")
 
 	cmd.PersistentFlags().Bool(config.AuthDisableKey, false, fmt.Sprintf("Disable authentication (ignores %s).", config.AuthFileKey))
-	cmd.PersistentFlags().String(config.AuthFileKey, config.BeeGFSAuthDefaultPath, fmt.Sprintf(`The file containing the authentication secret.
-	If the default file path does not exist, and the %s is set to %q then the %s path will be auto determined from the client configuration.
-	To allow use by non-root users, ensure the file is owned by the "beegfs" group and has group read permissions.`, config.ManagementAddrKey, config.BeeGFSMgmtdAddrAuto, config.AuthFileKey))
+	cmd.PersistentFlags().String(config.AuthFileKey, config.BeeGFSAuthDefaultPath, authFileHelp)
 
 	cmd.PersistentFlags().Duration(config.ConnTimeoutKey, time.Millisecond*500, "Maximum time to attempt establishing non-gRPC connections.")
 
