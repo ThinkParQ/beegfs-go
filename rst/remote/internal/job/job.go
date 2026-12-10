@@ -400,10 +400,11 @@ type readContentLockFn func(ctx context.Context, path string) rst.ContentLock
 // job, each with its parts and with MayHaveWritten set. A request's ID is the index of its segment.
 // The recorded results never change: every result is returned as a copy.
 //
-// SubmitJob records exactly one result per request, and a node splits a segment into the same parts
-// as remote. So a result that is missing, or whose parts do not match its segment, can only follow a
-// bug, or a copy of the request from before an upgrade. A cancel records the parts each node answers
-// with, unchecked, so such parts can still reach here.
+// SubmitJob records exactly one result per request, a node splits a segment into the same parts as
+// remote, and remote records no parts that do not match (see refuseStaleCopy and
+// mergeCancelAnswers). So a result that is missing, or whose parts do not match its segment, can
+// only follow a bug. A finish refuses it. An abort goes on from the segment's parts, so a bug does
+// not keep the job's changes from being undone.
 //
 // MayHaveWritten is the inverse of the request's NeverAllowedToStart. The rules, per request:
 //   - A result whose parts match its segment is returned with its parts. checkPartsMatchSegment
@@ -413,7 +414,7 @@ type readContentLockFn func(ctx context.Context, path string) rst.ContentLock
 //   - A missing result, or one whose parts do not match, is an error for a finish. Finishing from
 //     it could finish a wrong object or file.
 //   - For an abort, such a result gets the segment's parts, and MayHaveWritten is set. A download
-//     abort then writes a stub, because the file may hold data written to another plan. An upload
+//     abort then writes a stub, because remote cannot tell what such a result wrote. An upload
 //     abort uses only the upload ID.
 //
 // A finish also refuses a result for a request the job does not have. An abort passes it on with

@@ -584,9 +584,9 @@ func (w *worker) processBuilder(shutdownCtx context.Context, work workAssignment
 //
 // The rules:
 //   - OK: the request may write.
-//   - NotFound, Aborted or FailedPrecondition: remote does not know the request, the job ended or
-//     is being cancelled, or the request's parts do not match the job's plan. The request is
-//     discarded without writing.
+//   - NotFound or Aborted: remote does not know the request, the request's parts do not match the
+//     job's plan, or the job ended or is being cancelled. The request is discarded without
+//     writing.
 //   - Any other error: remote is unreachable or could not commit. The node asks again, with a
 //     wait that grows from startRetryMinDelay to startRetryMaxDelay.
 //   - A cancel or a shutdown ends the wait, see startAnswer.
@@ -611,9 +611,6 @@ func (w *worker) askToStart(shutdownCtx context.Context, work workAssignment, re
 		switch grpcstatus.Code(err) {
 		case codes.NotFound, codes.Aborted:
 			log.Info("remote refused to start the work request, so it is discarded without writing", zap.Error(err))
-			return startRefused
-		case codes.FailedPrecondition:
-			log.Info("remote refused to start the work request because it does not match the job, so it is discarded without writing", zap.Error(err))
 			return startRefused
 		}
 		if shutdownCtx.Err() != nil {

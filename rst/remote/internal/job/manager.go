@@ -47,11 +47,6 @@ var (
 	attrReason    = attribute.Key("reason")
 )
 
-// refusedResultMessage starts the message of a work result that refuseMismatchedWorkResult recorded
-// in place of a report whose parts do not match the request's segment. The result keeps it until a
-// matching report for the same request replaces it, so it also marks a refusal already logged.
-const refusedResultMessage = "a node reported parts that do not match this request's segment"
-
 // eventTypeLastWriterClosed is the canonical event.type attribute value for LAST_WRITER_CLOSED
 // events. The pending sync tracker has no event object of its own, so the recorder it is handed is
 // pre-bound to this value (see NewManager) — keeping its labels identical to dispatchLastWriterClosed.
@@ -1605,8 +1600,7 @@ func (m *Manager) finishPendingCancels(path string, pending []*pendingCancel, fi
 // finishOrphanedCancel also runs it, with a nil pending, for a cancel that stopped before step 3.
 // It decides how the job ends from the job's results and its cancel record:
 //   - The nodes' answers, if any, are merged with the results recorded meanwhile, see
-//     mergeCancelAnswers. An answer from a stale copy of a request is then recorded as stopped,
-//     with the segment's parts, see stopStaleCopies.
+//     mergeCancelAnswers.
 //   - A work request that is neither CANCELLED nor COMPLETED may still be running. An unforced
 //     cancel then leaves the job UNKNOWN, so the cancel can be repeated. A forced cancel goes on.
 //   - A cancel can lose the race with the job's work: a node answers COMPLETED, or reports it,
@@ -1643,7 +1637,6 @@ func (m *Manager) decideCancel(job *Job, pending *pendingCancel) (success bool, 
 
 	if pending != nil {
 		mergeCancelAnswers(job, pending)
-		m.stopStaleCopies(job)
 	}
 	if !allWorkStopped(job) {
 		if !forceUpdate {
@@ -1721,9 +1714,12 @@ func (m *Manager) finishOrphanedCancel(path string, job *Job, jobs map[string]*J
 //     the answer says that could not be confirmed.
 //   - An answer without parts of its own keeps the parts recorded now. Those are the parts the
 //     cancel copied, or newer ones a report brought.
-//   - The answer keeps the recorded NeverAllowedToStart. Only remote changes that flag, under the
-//     path lock, so the record holds its newest value. A refusal may have cleared it after the
-//     cancel copied the results.
+//   - An answer whose parts do not match the request's segment also keeps the recorded parts. It
+//     comes from a stale copy that never wrote, see refuseStaleCopy. A node holds one copy of a
+//     request, so this happens only when the node held a stale copy it could not replace. Such an
+//     answer never counts as COMPLETED.
+//   - The answer keeps the recorded NeverAllowedToStart. Only remote sets that flag, and the answer
+//     carries the copy taken when the cancel began.
 func mergeCancelAnswers(job *Job, pending *pendingCancel) {
 	for requestID, answer := range pending.sent {
 		recorded, ok := job.WorkResults[requestID]
@@ -1737,6 +1733,14 @@ func mergeCancelAnswers(job *Job, pending *pendingCancel) {
 		}
 		if answer.WorkResult != nil && partsEqual(answer.WorkResult.GetParts(), pending.sentParts[requestID]) {
 			answer.WorkResult.Parts = recorded.WorkResult.GetParts()
+		} else if answer.WorkResult != nil && job.Request.HasSync() && job.checkPartsMatchSegment(requestID, answer.WorkResult.GetParts()) != nil {
+			answer.WorkResult.Parts = recorded.WorkResult.GetParts()
+			if answer.Status().GetState() == flex.Work_COMPLETED {
+				// A stale copy never writes, so it cannot have completed. Finishing from the recorded
+				// parts would finish a job whose data was never transferred.
+				answer.Status().SetState(flex.Work_CANCELLED)
+				answer.Status().SetMessage(answer.Status().GetMessage() + "; the answer came from a copy of the request from an older plan, which cannot have completed (this is a bug)")
+			}
 		}
 		answer.NeverAllowedToStart = recorded.NeverAllowedToStart
 		job.WorkResults[requestID] = answer
@@ -1874,6 +1878,9 @@ func (m *Manager) finishJobCompletedBeforeCancel(job *Job) (success bool, safeTo
 // A RUNNING report is a node asking to start a work request. The node writes nothing until this
 // answers OK, so the start is committed before the answer, and a failed commit answers Unavailable
 // so the node asks again. See refuseStart for the answers that make the node discard the request.
+//
+// A report of a sync job whose parts do not match its request's segment is refused before any
+// other rule, see refuseStaleCopy.
 func (m *Manager) UpdateWork(workResult *flex.Work) (err error) {
 	isStart := workResult.GetStatus().GetState() == flex.Work_RUNNING
 
@@ -1900,6 +1907,13 @@ func (m *Manager) UpdateWork(workResult *flex.Work) (err error) {
 	if !ok {
 		return status.Errorf(codes.NotFound, "path %s exists but does not have job ID %s", workResult.GetPath(), workResult.GetJobId())
 	}
+	// Only sync jobs are checked. A builder's request has no segment, and test mock nodes report no
+	// parts.
+	if job.Request.HasSync() {
+		if mismatch := job.checkPartsMatchSegment(workResult.GetRequestId(), workResult.GetParts()); mismatch != nil {
+			return m.refuseStaleCopy(job, workResult, mismatch)
+		}
+	}
 	if isStart {
 		if refusal := m.refuseStart(workResult.GetPath(), job, pathEntry.Value, workResult); refusal != nil {
 			return refusal
@@ -1917,15 +1931,6 @@ func (m *Manager) UpdateWork(workResult *flex.Work) (err error) {
 			zap.String("jobState", job.GetStatus().GetState().String()),
 			zap.String("workState", workResult.GetStatus().GetState().String()))
 		if entryToUpdate, ok := job.WorkResults[workResult.GetRequestId()]; ok {
-			// A forced cancel runs the RST abort from the recorded results, so they must keep
-			// matching the job's segments.
-			if job.Request.HasSync() {
-				if mismatch := job.checkPartsMatchSegment(workResult.GetRequestId(), workResult.GetParts()); mismatch != nil {
-					m.log.Warn("not recording a work result for a finished job because its parts do not match the job's segments",
-						zap.String("jobID", workResult.GetJobId()), zap.String("requestID", workResult.GetRequestId()), zap.Error(mismatch))
-					return nil
-				}
-			}
 			entryToUpdate.WorkResult = workResult
 			job.WorkResults[workResult.GetRequestId()] = entryToUpdate
 		}
@@ -1936,13 +1941,6 @@ func (m *Manager) UpdateWork(workResult *flex.Work) (err error) {
 	entryToUpdate, ok := job.WorkResults[workResult.GetRequestId()]
 	if !ok {
 		return status.Errorf(codes.NotFound, "received a work response for an unknown work request: %s", workResult)
-	}
-	// Only sync jobs are checked. Mock nodes in tests report no parts.
-	if job.Request.HasSync() {
-		if mismatch := job.checkPartsMatchSegment(workResult.GetRequestId(), workResult.GetParts()); mismatch != nil {
-			m.refuseMismatchedWorkResult(job, workResult, mismatch)
-			return status.Errorf(codes.FailedPrecondition, "refusing the work result for job %s request %s because it does not match the job's segments (cancel the job): %s", workResult.GetJobId(), workResult.GetRequestId(), mismatch)
-		}
 	}
 	oldWorkState := entryToUpdate.WorkResult.GetStatus().GetState()
 	entryToUpdate.WorkResult = workResult
@@ -2118,18 +2116,13 @@ func (m *Manager) UpdateWork(workResult *flex.Work) (err error) {
 
 // refuseStart runs when a node asks to start a work request, by reporting it RUNNING to UpdateWork.
 // path and jobs are the path entry's key and jobs, and job is the report's job. It returns the
-// answer that makes the node discard the request without writing, or nil when the start goes on
-// through UpdateWork's other checks, such as the part check:
+// answer that makes the node discard the request without writing, or nil when the start may go
+// on. UpdateWork already refused a start whose parts do not match, see refuseStaleCopy:
 //   - Aborted when the job ended. Its outcome is decided, so no request of it may write again.
 //   - NotFound when the job has no such request. Remote never committed the plan that holds it,
 //     for example when it stopped between sending the job's requests and committing the job.
 //   - Aborted when the request was recorded COMPLETED, CANCELLED or FAILED. The node runs a copy
 //     from before that end, for example one replayed from its journal after a restart.
-//   - FailedPrecondition when the parts of a sync request do not match its segment. The copy comes
-//     from an older plan of the job, for example one a node replayed after a restart of remote. Its
-//     request may reach remote after the node already replaced the copy with the current one.
-//     Nothing is recorded, because the copy has not written. A report that may follow writes goes
-//     to refuseMismatchedWorkResult instead, which marks the job UNKNOWN.
 //   - Aborted when a cancel owns the job (CANCELLING). The node then drops the request without
 //     reporting again, so the request is recorded CANCELLED here. It never wrote, and the job can
 //     end once no other request may still report, see finishOrphanedCancel.
@@ -2145,14 +2138,6 @@ func (m *Manager) refuseStart(path string, job *Job, jobs map[string]*Job, repor
 	switch recorded := entry.Status().GetState(); recorded {
 	case flex.Work_COMPLETED, flex.Work_CANCELLED, flex.Work_FAILED:
 		return status.Errorf(codes.Aborted, "work request %s of job %s already ended %s, so it must not start again", requestID, job.GetId(), recorded)
-	}
-	// Only sync jobs are checked, as in UpdateWork. Mock nodes in tests report no parts.
-	if job.Request.HasSync() {
-		if mismatch := job.checkPartsMatchSegment(requestID, report.GetParts()); mismatch != nil {
-			m.log.Info("refusing to start a copy of a work request from an older plan of its job",
-				zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", path), zap.Error(mismatch))
-			return status.Errorf(codes.FailedPrecondition, "work request %s of job %s does not match the job's segments, so it must not start: %s", requestID, job.GetId(), mismatch)
-		}
 	}
 	if !job.InCancellingState() {
 		return nil
@@ -2174,130 +2159,27 @@ func (m *Manager) refuseStart(path string, job *Job, jobs map[string]*Job, repor
 	return status.Errorf(codes.Aborted, "job %s is being cancelled, so its request %s must not start", job.GetId(), requestID)
 }
 
-// refuseMismatchedWorkResult runs when UpdateWork gets a report whose parts do not match the
-// segment of its request (see checkPartsMatchSegment). That happens when a node runs a copy of the
-// request built from other segments, for example one remote adopted when the node answered
-// AlreadyExists. A request to start such a copy never gets here, because refuseStart refuses it
-// first. The report is not recorded, so the job's results keep matching its segments. Instead:
-//   - The request's recorded result becomes UNKNOWN. UpdateWork never finishes a job while one of
-//     its results is UNKNOWN. So reports from the other requests can not finish the job with the
-//     wrong parts.
-//   - The recorded parts become the segment's parts, and the request counts as one that may have
-//     written (NeverAllowedToStart is cleared). The copy may have written to the file, so an abort
-//     must not restore a download's old size and mtime over the written bytes.
-//   - The job becomes UNKNOWN, so the user sees why it stopped. A cancel of an UNKNOWN job stops the
-//     work on the nodes before the RST abort. A cancel of a FAILED job would skip the nodes. A
-//     CANCELLING job keeps its state, because its cancel already stops the work and decides how the
-//     job ends.
+// refuseStaleCopy answers a report whose parts do not match the segment of its request, see
+// checkPartsMatchSegment. UpdateWork runs it for every report of a sync job before anything else
+// reads the report. Such a report comes from a stale copy: a copy of the request a node holds from
+// an older plan of the job.
 //
-// A later report from another request may set the job back to RUNNING. The UNKNOWN result still
-// keeps it from finishing. UpdateWork answers with an error code that a node retries for its final
-// report, which sets the job UNKNOWN again. The node keeps the copy's journal entry until a cancel
-// reaches the copy, or until the job ends CANCELLED or COMPLETED and UpdateWork drops the report.
+// A job's plan changes only when a reserved job is claimed again. A node may still hold a request of
+// the earlier claim, for example after remote restarted between sending the requests and
+// committing the job. A stale copy never writes:
+//   - A node writes a request's data only after remote answered OK to its start.
+//   - A reserved job has no work results, so refuseStart answers NotFound to every start before the
+//     job is committed. After the commit the plan no longer changes, so a copy remote let start
+//     always matches.
 //
-// A later matching report for the same request replaces the UNKNOWN result as usual.
-//
-// Only the first refusal on the job's path logs a warning. Later ones log at debug level, until
-// every refused result was replaced.
-func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismatch error) {
-	requestID := report.GetRequestId()
-	rstID := job.Request.GetRemoteStorageTarget()
-	// A node resends a refused report until a cancel stops its copy, and each request of the job
-	// may have its own copy. So only the first refusal on the job's path is a warning, and the
-	// ones after it are logged for debugging. The job's own state is no guide here, because a
-	// report from another request can set it back to RUNNING.
-	logRefusal := m.log.Warn
-	for _, result := range job.WorkResults {
-		if result.Status().GetState() == flex.Work_UNKNOWN && strings.HasPrefix(result.Status().GetMessage(), refusedResultMessage) {
-			logRefusal = m.log.Debug
-			break
-		}
-	}
-	logRefusal("refusing a work result whose parts do not match the job's segments",
-		zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", job.Request.GetPath()), zap.Error(mismatch))
-
-	entry := job.WorkResults[requestID]
-	before := entry.WorkResult.GetStatus().GetState()
-	recorded := &flex.Work{Path: job.Request.GetPath(), JobId: job.GetId(), RequestId: requestID}
-	if entry.WorkResult != nil {
-		recorded = proto.Clone(entry.WorkResult).(*flex.Work)
-	}
-	segments := job.GetSegments()
-	if index, err := strconv.Atoi(requestID); err == nil && index >= 0 && index < len(segments) {
-		recorded.Parts = rst.NewWorkParts(segments[index])
-	}
-	entry.NeverAllowedToStart = false
-	recorded.Status = &flex.Work_Status{
-		State:   flex.Work_UNKNOWN,
-		Message: refusedResultMessage + ", so it may run a copy of the request from before a remote restart: " + mismatch.Error(),
-	}
-	entry.WorkResult = recorded
-	job.WorkResults[requestID] = entry
-	if before != flex.Work_UNKNOWN {
-		m.workerManager.RecordWorkTransition(before, flex.Work_UNKNOWN, rstID)
-	}
-	if job.InCancellingState() {
-		return
-	}
-
-	status := job.GetStatus()
-	initialState := status.GetState()
-	status.SetState(beeremote.Job_UNKNOWN)
-	status.SetMessage(fmt.Sprintf("job cannot finish because a node reported work for request %s that does not match the job's segments (cancel the job to stop its work and abort it): %s", requestID, mismatch))
-	status.SetUpdated(timestamppb.Now())
-	if !isTerminalState(initialState) {
-		m.recordJobTerminal(job, jobStateString(beeremote.Job_UNKNOWN))
-	}
-}
-
-// stopStaleCopies runs after mergeCancelAnswers merged a cancel's answers into a sync job's work
-// results. It looks for answers whose parts do not match their request's segment. Such an answer
-// comes from a copy of the request from an older plan of the job, the copy whose reports UpdateWork
-// refuses (see refuseMismatchedWorkResult). UpdateWork never records the copy's parts, but the
-// merge takes the parts from every answer, so the copy's parts arrive this way instead.
-//
-// The copy has stopped, because a node drops a request once it answers a cancel. But its parts
-// cover other byte ranges than the request's segment, so the job must not finish from them. A
-// finish would refuse them as a bug, and the cancel would end the job FAILED. For each such answer:
-//   - The parts become the segment's parts, and the request counts as one that may have written,
-//     as in a refusal. A download abort then writes a stub, because the copy may have written to
-//     the file.
-//   - A COMPLETED answer becomes CANCELLED. The job then has a request that did not complete, so
-//     the cancel aborts it instead of finishing it.
-//
-// An answer without parts is left alone. The merge then keeps the recorded parts, and a refusal
-// already recorded the segment's parts. Mock jobs are not checked, as in UpdateWork.
-func (m *Manager) stopStaleCopies(job *Job) {
-	if !job.Request.HasSync() {
-		return
-	}
-	segments := job.GetSegments()
-	for requestID, result := range job.WorkResults {
-		parts := result.WorkResult.GetParts()
-		if len(parts) == 0 {
-			continue
-		}
-		mismatch := job.checkPartsMatchSegment(requestID, parts)
-		if mismatch == nil {
-			continue
-		}
-		index, err := strconv.Atoi(requestID)
-		if err != nil || index < 0 || index >= len(segments) {
-			// The job's results are keyed by its own segments, so this cannot happen. Without a
-			// segment there are no parts to put in, and a finish refuses the result as a bug.
-			continue
-		}
-		m.log.Warn("a cancel's answer has parts that do not match the job's segments, so the job is aborted instead of finished",
-			zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", job.Request.GetPath()), zap.Error(mismatch))
-		result.WorkResult.Parts = rst.NewWorkParts(segments[index])
-		result.NeverAllowedToStart = false
-		if result.Status().GetState() == flex.Work_COMPLETED {
-			result.Status().SetState(flex.Work_CANCELLED)
-			m.workerManager.RecordWorkTransition(flex.Work_COMPLETED, flex.Work_CANCELLED, job.Request.GetRemoteStorageTarget())
-		}
-		result.Status().SetMessage(result.Status().GetMessage() + "; the answer's parts do not match this request's segment, so it came from a copy of the request from an older plan of the job: " + mismatch.Error())
-		job.WorkResults[requestID] = result
-	}
+// So nothing is recorded, and the answer is NotFound. A node discards a request on NotFound, both
+// when it asks to start and when it reports, and never retries it.
+func (m *Manager) refuseStaleCopy(job *Job, report *flex.Work, mismatch error) error {
+	m.log.Info("refusing a report from a copy of a work request from an older plan of its job",
+		zap.String("jobID", job.GetId()), zap.String("requestID", report.GetRequestId()),
+		zap.String("path", job.Request.GetPath()), zap.String("workState", report.GetStatus().GetState().String()), zap.Error(mismatch))
+	return status.Errorf(codes.NotFound, "work request %s of job %s does not match the job's segments, so the node runs a copy from an older plan (discard it): %s",
+		report.GetRequestId(), job.GetId(), mismatch)
 }
 
 func (m *Manager) completeJob(job *Job, client rst.Provider, abort bool) error {
