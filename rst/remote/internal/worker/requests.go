@@ -19,6 +19,12 @@ type WorkResult struct {
 	// we don't need to implement custom GobEncode/GobDecode methods. A test verifies this and
 	// checks if the definition of Work ever changes which might break things.
 	WorkResult *flex.Work
+	// NeverAllowedToStart is true while remote knows the request wrote nothing. A node writes only
+	// after remote answered OK to the request's start (a RUNNING report to UpdateWork), and that OK
+	// clears this. Remote sets it when it records a submit, unless the node already held a copy it
+	// may have run (see BeeSyncNode.SubmitWork). It is the zero value false for a result recorded
+	// before remote kept this flag, so such a result counts as one that may have written.
+	NeverAllowedToStart bool
 }
 
 // Used to access the status of the work request. Because it returns a pointer

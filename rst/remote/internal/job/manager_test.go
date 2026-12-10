@@ -4269,7 +4269,7 @@ func completedWork(jobId string, requestID string) *flex.Work {
 		JobId:     jobId,
 		RequestId: requestID,
 		Status:    &flex.Work_Status{State: flex.Work_COMPLETED, Message: "all parts of this work request are completed"},
-		Parts:     []*flex.Work_Part{{PartNumber: 1, EntityTag: "etag-" + requestID, Started: new(true), Completed: true}},
+		Parts:     []*flex.Work_Part{{PartNumber: 1, EntityTag: "etag-" + requestID, Completed: true}},
 	}
 }
 
@@ -4516,10 +4516,9 @@ func TestFailedSubmitAbortsWithPartsForEveryRequest(t *testing.T) {
 	}
 	require.NotEmpty(t, byID["1"].GetParts(), "the abort must get parts for the request no node accepted")
 	for _, part := range byID["1"].GetParts() {
-		require.NotNil(t, part.Started)
-		assert.False(t, part.GetStarted())
 		assert.False(t, part.GetCompleted())
 	}
+	assert.False(t, byID["1"].GetMayHaveWritten(), "a request no node accepted wrote nothing")
 }
 
 // TestUpdateWorkRefusesPartsFromOtherSegments covers a node that runs a copy of a request built from
@@ -4539,7 +4538,6 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 	report := func(requestID string, state flex.Work_State, segment *flex.WorkRequest_Segment) *flex.Work {
 		parts := rst.NewWorkParts(segment)
 		for _, part := range parts {
-			part.Started = new(state == flex.Work_COMPLETED)
 			part.Completed = state == flex.Work_COMPLETED
 		}
 		return &flex.Work{Path: testJobPath, JobId: jobId, RequestId: requestID, Status: &flex.Work_Status{State: state}, Parts: parts}
@@ -4553,7 +4551,6 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 				part.OffsetStart = part.GetOffsetStop() + 1
 			} else {
 				part.OffsetStart += 2
-				part.Started = new(true)
 			}
 		}
 		return work
@@ -4583,7 +4580,8 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 		for i, segment := range segments {
 			requestID := strconv.Itoa(i)
 			job.Segments = append(job.Segments, &Segment{segment: segment})
-			job.WorkResults[requestID] = worker.WorkResult{AssignedNode: requestID, AssignedPool: worker.Mock, WorkResult: report(requestID, flex.Work_SCHEDULED, segment)}
+			// A request a node just accepted has not been let start.
+			job.WorkResults[requestID] = worker.WorkResult{AssignedNode: requestID, AssignedPool: worker.Mock, NeverAllowedToStart: true, WorkResult: report(requestID, flex.Work_SCHEDULED, segment)}
 		}
 		_, entry, commit, err := m.pathStore.CreateAndLockEntry(testJobPath)
 		require.NoError(t, err)
@@ -4612,9 +4610,7 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 		recorded := job.WorkResults["0"].WorkResult
 		assert.Equal(t, flex.Work_UNKNOWN, recorded.GetStatus().GetState())
 		assert.NoError(t, job.checkPartsMatchSegment("0", recorded.GetParts()), "the recorded parts must stay those of the segment")
-		for _, part := range recorded.GetParts() {
-			assert.False(t, part.HasStarted(), "the copy may have written, so its parts must not read as never started")
-		}
+		assert.False(t, job.WorkResults["0"].NeverAllowedToStart, "the copy may have written, so the request must not count as never started")
 
 		require.NoError(t, m.UpdateWork(report("1", flex.Work_COMPLETED, segments[1])))
 		assert.Equal(t, beeremote.Job_UNKNOWN, getJob(t, m).GetStatus().GetState(), "the other request finishing must not finish the job")
@@ -4751,16 +4747,20 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 	// A stale copy that finished its work keeps resending its refused report, so a cancel reaches it
 	// on its node. The node answers COMPLETED with the copy's parts. The cancel must abort the job,
 	// not finish it from those parts, whether it is forced or not.
+	// A silent copy never reported, so no refusal marked its request as one that may have written.
+	// Only its answer to the cancel shows it.
 	for _, tc := range []struct {
 		operation flex.SyncJob_Operation
 		force     bool
+		silent    bool
 	}{
 		{operation: flex.SyncJob_UPLOAD},
 		{operation: flex.SyncJob_UPLOAD, force: true},
 		{operation: flex.SyncJob_DOWNLOAD},
 		{operation: flex.SyncJob_DOWNLOAD, force: true},
+		{operation: flex.SyncJob_DOWNLOAD, silent: true},
 	} {
-		t.Run(fmt.Sprintf("a stale copy answering COMPLETED to a %s cancel of a %s is aborted", map[bool]string{false: "plain", true: "forced"}[tc.force], tc.operation), func(t *testing.T) {
+		t.Run(fmt.Sprintf("a %sstale copy answering COMPLETED to a %s cancel of a %s is aborted", map[bool]string{false: "", true: "silent "}[tc.silent], map[bool]string{false: "plain", true: "forced"}[tc.force], tc.operation), func(t *testing.T) {
 			answerCompletedWork := func(request *flex.UpdateWorkRequest) (*flex.Work, error) {
 				if request.GetRequestId() == "0" {
 					return report("0", flex.Work_COMPLETED, staleSegment), nil
@@ -4768,7 +4768,9 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 				return report("1", flex.Work_COMPLETED, segments[1]), nil
 			}
 			m, recorder := newManager(t, tc.operation, answerCompletedWork)
-			require.Equal(t, codes.FailedPrecondition, status.Code(m.UpdateWork(report("0", flex.Work_COMPLETED, staleSegment))))
+			if !tc.silent {
+				require.Equal(t, codes.FailedPrecondition, status.Code(m.UpdateWork(report("0", flex.Work_COMPLETED, staleSegment))))
+			}
 			require.NoError(t, m.UpdateWork(report("1", flex.Work_COMPLETED, segments[1])))
 
 			response := cancelJob(t, m, jobId, tc.force)
@@ -4787,9 +4789,7 @@ func TestUpdateWorkRefusesPartsFromOtherSegments(t *testing.T) {
 				}
 			}
 			require.NotNil(t, aborted, "the abort must get request 0's result")
-			for _, part := range aborted.GetParts() {
-				assert.False(t, part.HasStarted(), "the copy may have written, so the abort must not read its parts as never started")
-			}
+			assert.True(t, aborted.GetMayHaveWritten(), "the copy may have written, so the abort must not read the request as never started")
 		})
 	}
 }

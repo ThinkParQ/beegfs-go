@@ -1016,9 +1016,9 @@ func (m *Manager) SubmitJobRequest(jr *beeremote.JobRequest, originNodeID string
 	message := status.GetMessage()
 	switch state {
 	case beeremote.Job_FAILED:
-		// No work request is still running, so it is safe to abort the job. A request that never ran
-		// counts as not started (see Job.workResultsForRST), so a partly written download is
-		// replaced with a stub.
+		// No work request is still running, so it is safe to abort the job. Each result says
+		// whether its request may have written (see Job.workResultsForRST). A request a node
+		// accepted just now has not, because remote has not let it start yet.
 		if completeErr := m.completeJob(job, rstClient, true); completeErr != nil {
 			job.Status.SetMessage(appendMessage(message, "error requesting the RST abort this job (cancel the job to try again): "+completeErr.Error()))
 		} else {
@@ -1034,15 +1034,9 @@ func (m *Manager) SubmitJobRequest(jr *beeremote.JobRequest, originNodeID string
 		}
 	}
 
-	// TODO: https://github.com/ThinkParQ/bee-remote/issues/11
-	// Decide if this concern is valid enough to do anything about.
-	//
-	// A crash here could mean there are WRs scheduled to worker nodes but no record of the
-	// job or which nodes they were assigned to because the updated pathEntry hasn't been committed
-	// to the DB. If we had a journal mechanism we could reply the journal and broadcast to all
-	// workers they should cancel those jobs to cleanup any remnants and retry the job creation.
-	// However if we don't have a journal, is there a more simpler way we can ensure this never
-	// happens? Or is it so unlikely its not worth trying to solve?
+	// A crash before the path entry is committed leaves work requests on nodes that remote has no
+	// record of. They write nothing: each asks remote to start first, and remote answers NotFound
+	// for a job it never committed (see refuseStart). The node then discards the request.
 
 	m.log.Debug("created job", zap.Any("job", job))
 
@@ -1727,6 +1721,9 @@ func (m *Manager) finishOrphanedCancel(path string, job *Job, jobs map[string]*J
 //     the answer says that could not be confirmed.
 //   - An answer without parts of its own keeps the parts recorded now. Those are the parts the
 //     cancel copied, or newer ones a report brought.
+//   - The answer keeps the recorded NeverAllowedToStart. Only remote changes that flag, under the
+//     path lock, so the record holds its newest value. A refusal may have cleared it after the
+//     cancel copied the results.
 func mergeCancelAnswers(job *Job, pending *pendingCancel) {
 	for requestID, answer := range pending.sent {
 		recorded, ok := job.WorkResults[requestID]
@@ -1741,6 +1738,7 @@ func mergeCancelAnswers(job *Job, pending *pendingCancel) {
 		if answer.WorkResult != nil && partsEqual(answer.WorkResult.GetParts(), pending.sentParts[requestID]) {
 			answer.WorkResult.Parts = recorded.WorkResult.GetParts()
 		}
+		answer.NeverAllowedToStart = recorded.NeverAllowedToStart
 		job.WorkResults[requestID] = answer
 	}
 }
@@ -1948,6 +1946,10 @@ func (m *Manager) UpdateWork(workResult *flex.Work) (err error) {
 	}
 	oldWorkState := entryToUpdate.WorkResult.GetStatus().GetState()
 	entryToUpdate.WorkResult = workResult
+	if isStart {
+		// The node writes once this call answers OK, so from here on the request may have written.
+		entryToUpdate.NeverAllowedToStart = false
+	}
 	job.WorkResults[workResult.GetRequestId()] = entryToUpdate
 
 	// Record the work state transition. Prior state may be SCHEDULED, RUNNING, RESCHEDULED, or
@@ -2180,9 +2182,9 @@ func (m *Manager) refuseStart(path string, job *Job, jobs map[string]*Job, repor
 //   - The request's recorded result becomes UNKNOWN. UpdateWork never finishes a job while one of
 //     its results is UNKNOWN. So reports from the other requests can not finish the job with the
 //     wrong parts.
-//   - The recorded parts become the segment's parts with unknown progress. The copy may have
-//     written to the file, so an abort must not read the request as never started and restore a
-//     download's old size and mtime over the written bytes.
+//   - The recorded parts become the segment's parts, and the request counts as one that may have
+//     written (NeverAllowedToStart is cleared). The copy may have written to the file, so an abort
+//     must not restore a download's old size and mtime over the written bytes.
 //   - The job becomes UNKNOWN, so the user sees why it stopped. A cancel of an UNKNOWN job stops the
 //     work on the nodes before the RST abort. A cancel of a FAILED job would skip the nodes. A
 //     CANCELLING job keeps its state, because its cancel already stops the work and decides how the
@@ -2222,8 +2224,9 @@ func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismat
 	}
 	segments := job.GetSegments()
 	if index, err := strconv.Atoi(requestID); err == nil && index >= 0 && index < len(segments) {
-		recorded.Parts = newWorkPartsProgressUnknown(segments[index])
+		recorded.Parts = rst.NewWorkParts(segments[index])
 	}
+	entry.NeverAllowedToStart = false
 	recorded.Status = &flex.Work_Status{
 		State:   flex.Work_UNKNOWN,
 		Message: refusedResultMessage + ", so it may run a copy of the request from before a remote restart: " + mismatch.Error(),
@@ -2256,8 +2259,9 @@ func (m *Manager) refuseMismatchedWorkResult(job *Job, report *flex.Work, mismat
 // The copy has stopped, because a node drops a request once it answers a cancel. But its parts
 // cover other byte ranges than the request's segment, so the job must not finish from them. A
 // finish would refuse them as a bug, and the cancel would end the job FAILED. For each such answer:
-//   - The parts become the segment's parts with unknown progress, as in a refusal. A download abort
-//     then writes a stub, because the copy may have written to the file.
+//   - The parts become the segment's parts, and the request counts as one that may have written,
+//     as in a refusal. A download abort then writes a stub, because the copy may have written to
+//     the file.
 //   - A COMPLETED answer becomes CANCELLED. The job then has a request that did not complete, so
 //     the cancel aborts it instead of finishing it.
 //
@@ -2285,7 +2289,8 @@ func (m *Manager) stopStaleCopies(job *Job) {
 		}
 		m.log.Warn("a cancel's answer has parts that do not match the job's segments, so the job is aborted instead of finished",
 			zap.String("jobID", job.GetId()), zap.String("requestID", requestID), zap.String("path", job.Request.GetPath()), zap.Error(mismatch))
-		result.WorkResult.Parts = newWorkPartsProgressUnknown(segments[index])
+		result.WorkResult.Parts = rst.NewWorkParts(segments[index])
+		result.NeverAllowedToStart = false
 		if result.Status().GetState() == flex.Work_COMPLETED {
 			result.Status().SetState(flex.Work_CANCELLED)
 			m.workerManager.RecordWorkTransition(flex.Work_COMPLETED, flex.Work_CANCELLED, job.Request.GetRemoteStorageTarget())
