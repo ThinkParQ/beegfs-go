@@ -1056,15 +1056,16 @@ func (r *S3Client) completeSyncWorkRequests_Download(ctx context.Context, job *b
 //   - A file without the content lock is left alone. The lock is what shows the file is still the
 //     job's. Remote releases it after the job ends, and a user can clear it by hand.
 //
-// It then decides from the job's work results:
-//   - No part started: the file still holds what the plan left. A stub is restored, a file the plan
-//     created is removed, and an existing file gets back its size and mtime.
+// It then decides from the job's work results. Remote sets each result's MayHaveWritten, which is
+// false only when remote never let that request start (see flex.Work.MayHaveWritten):
+//   - No result may have written: the file still holds what the plan left. A stub is restored, a
+//     file the plan created is removed, and an existing file gets back its size and mtime.
 //   - Every part completed: the transfer finished, so there is nothing to undo.
-//   - Some part started but not every part completed: the file is replaced with a stub for the
-//     requested object. Part of the file holds downloaded data, so its old contents can't be
-//     restored, and a stub leaves the file offloaded so a later download can fetch it.
-//
-// A part from a sync that predates the Started field counts as started.
+//   - Some result may have written but not every part completed: the file is replaced with a stub
+//     for the requested object. Part of the file may hold downloaded data, so its old contents
+//     can't be restored, and a stub leaves the file offloaded so a later download can fetch it.
+//     This includes a request remote let start that ended before it wrote a byte, because remote
+//     cannot tell that request from one that wrote.
 func (r *S3Client) abortDownload(ctx context.Context, job *beeremote.Job, workResults []*flex.Work, contentLock ContentLock) (err error) {
 	request := job.GetRequest()
 	sync := request.GetSync()
@@ -1095,7 +1096,7 @@ func (r *S3Client) abortDownload(ctx context.Context, job *beeremote.Job, workRe
 		return
 	}
 
-	if workStarted := isWorkStarted(workResults); workStarted == nil || *workStarted {
+	if mayHaveWritten(workResults) {
 		if !isWorkCompleted(workResults) {
 			createErr := CreateOffloadedDataFile(ctx, r.mountPoint, request.Path, sync.RemotePath, request.RemoteStorageTarget, true, restorePolicyToDataState(request.GetRestorePolicy()))
 			if createErr != nil {
@@ -1195,21 +1196,15 @@ func isWorkCompleted(workResults []*flex.Work) bool {
 	return parts > 0
 }
 
-// isWorkStarted returns true whenever a part indicates it was started or, in order to maintain
-// backwards compatibility, when the part's optional Started field is nil.
-func isWorkStarted(workResults []*flex.Work) *bool {
+// mayHaveWritten reports whether any of workResults may have written, as remote recorded it in
+// MayHaveWritten. No results means nothing ran.
+func mayHaveWritten(workResults []*flex.Work) bool {
 	for _, result := range workResults {
-		for _, part := range result.GetParts() {
-			if part == nil || part.Started == nil {
-				// part.Started should only be nil when a sync download has been interrupted and
-				// subsequently upgraded before resuming.
-				return nil
-			} else if *part.Started {
-				return new(true)
-			}
+		if result.GetMayHaveWritten() {
+			return true
 		}
 	}
-	return new(false)
+	return false
 }
 
 func (r *S3Client) getLockedInfo(ctx context.Context, cfg *flex.JobRequestCfg) (PathState, error) {
@@ -1449,7 +1444,6 @@ func (r *S3Client) upload(
 			input.StorageClass = types.StorageClass(*storageClass)
 		}
 
-		part.SetStarted(true)
 		resp, err := r.apiClient.PutObject(workCtx, input)
 
 		if err != nil {
@@ -1471,7 +1465,6 @@ func (r *S3Client) upload(
 		ChecksumSHA256: aws.String(part.ChecksumSha256),
 	}
 
-	part.SetStarted(true)
 	resp, err := r.apiClient.UploadPart(workCtx, uploadPartReq)
 	if err != nil {
 		if shutdownCtx.Err() != nil {
@@ -1493,12 +1486,10 @@ func (r *S3Client) upload(
 // Remote's checkPartsMatchSegment relies on OffsetStop and the part number never moving.
 func (r *S3Client) download(shutdownCtx context.Context, workCtx context.Context, path string, remotePath string, part *flex.Work_Part) (result *SchedulingResult) {
 	if part.OffsetStop == -1 {
-		if part.OffsetStart == 0 {
-			// There are no bytes to write for the empty file. Resizing the file to match the remote
-			// object already happened before any part ran, so the part is still marked started. The
-			// file already reflects the remote object.
-			part.SetStarted(true)
-		} else {
+		// There are no bytes to write for the empty file. Resizing the file to match the remote
+		// object already happened before any part ran, so the file already reflects the remote
+		// object.
+		if part.OffsetStart != 0 {
 			result = &SchedulingResult{Err: fmt.Errorf("the offset stop is %d however the offset start is %d not 0 (this is likely a bug)", part.OffsetStop, part.OffsetStart)}
 		}
 		return
@@ -1546,7 +1537,6 @@ func (r *S3Client) download(shutdownCtx context.Context, workCtx context.Context
 	requestedBytes := part.OffsetStop - part.OffsetStart + 1
 	copiedBytes, copyErr := io.Copy(filePart, resp.Body)
 	if copiedBytes > 0 {
-		part.SetStarted(true)
 		part.SetOffsetStart(part.GetOffsetStart() + copiedBytes)
 	}
 

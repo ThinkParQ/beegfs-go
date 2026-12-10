@@ -23,7 +23,8 @@ func (s *alreadyExistsWorkerNodeServer) SubmitWork(ctx context.Context, request 
 
 // TestBeeSyncNodeSubmitWorkAlreadyExists checks that a node that already tracks a work request is
 // treated as having it scheduled. This happens when a job is submitted again under the same job ID
-// after remote lost the commit that recorded it. It must not crash remote.
+// after remote lost the commit that recorded it. It must not crash remote. The node's copy may have
+// written, so the answer says so.
 func TestBeeSyncNodeSubmitWorkAlreadyExists(t *testing.T) {
 	addr, cleanup := startWorkerNodeServer(t, &alreadyExistsWorkerNodeServer{})
 	defer cleanup()
@@ -44,4 +45,5 @@ func TestBeeSyncNodeSubmitWorkAlreadyExists(t *testing.T) {
 	assert.Equal(t, "job-1", work.GetJobId())
 	assert.Equal(t, "0", work.GetRequestId())
 	assert.Equal(t, "/f", work.GetPath())
+	assert.True(t, work.GetMayHaveWritten(), "the node's copy may already have written")
 }

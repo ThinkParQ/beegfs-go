@@ -295,6 +295,9 @@ func (m *Manager) SubmitJob(js JobSubmission) (map[string]worker.WorkResult, *be
 
 		result.AssignedNode = workerID
 		result.AssignedPool = nodeType
+		// A request the node accepted now waits for remote to let it start. One that failed to
+		// schedule was never accepted. Neither wrote.
+		result.NeverAllowedToStart = !result.WorkResult.GetMayHaveWritten()
 		workResults[workRequest.GetRequestId()] = result
 		m.recordInitialWork(result.WorkResult.GetStatus().GetState(), workRequest.GetRemoteStorageTarget())
 
@@ -306,6 +309,7 @@ func (m *Manager) SubmitJob(js JobSubmission) (map[string]worker.WorkResult, *be
 				workResults[unattempted.GetRequestId()] = worker.WorkResult{
 					WorkResult: newMinimalWorkResult(unattempted, flex.Work_CANCELLED,
 						"never scheduled because an earlier work request in this job could not be scheduled"),
+					NeverAllowedToStart: true,
 				}
 				m.recordInitialWork(flex.Work_CANCELLED, unattempted.GetRemoteStorageTarget())
 			}
@@ -365,11 +369,11 @@ func newMinimalWorkResult(wr *flex.WorkRequest, state flex.Work_State, message s
 // different state than what was requested.
 //
 // A cancel answered COMPLETED counts as updated, because that work is no longer running. So does a
-// request remote already recorded COMPLETED, see keepRecordedCompleted.
+// request remote already recorded COMPLETED, see KeepRecordedCompleted.
 //
 // The parts in a node's answer replace the recorded ones. A node reports progress only when a
 // request starts, reschedules or finishes, so remote's copy is often stale. Callers need current
-// parts to finish an upload or to tell whether an aborted download wrote to the file.
+// parts to finish an upload. The result's NeverAllowedToStart is kept, because only remote sets it.
 //
 // Historical messages for each
 // work result will be retained separated by a semicolon for troubleshooting.
@@ -428,14 +432,14 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 		}
 
 		// Every answer other than COMPLETED, including an error or a missing pool, leaves a recorded
-		// COMPLETED alone. See keepRecordedCompleted.
+		// COMPLETED alone. See KeepRecordedCompleted.
 		if jobUpdate.NewState == flex.UpdateWorkRequest_CANCELLED && oldState == flex.Work_COMPLETED &&
 			(err != nil || resp.GetStatus().GetState() != flex.Work_COMPLETED) {
 			answer := fmt.Sprintf("node answered %s: %s", resp.GetStatus().GetState(), resp.GetStatus().GetMessage())
 			if err != nil {
 				answer = err.Error()
 			}
-			keepRecordedCompleted(workResult, answer)
+			KeepRecordedCompleted(workResult, answer)
 			newResults[reqID] = workResult
 			continue
 		}
@@ -484,12 +488,12 @@ func (m *Manager) UpdateJob(jobUpdate JobUpdate) (map[string]worker.WorkResult, 
 	return newResults, allUpdated
 }
 
-// keepRecordedCompleted keeps a request remote recorded COMPLETED when a cancel's answer says
+// KeepRecordedCompleted keeps a request remote recorded COMPLETED when a cancel's answer says
 // otherwise, and appends answer to its message. Remote records COMPLETED only from the node, and
 // sync never reruns a completed request. Once the node hands the result over it drops the request,
 // so it answers NotFound, or nothing when it still holds other requests of the job. Those answers,
 // an error and a missing pool carry no state. The request counts as stopped.
-func keepRecordedCompleted(workResult worker.WorkResult, answer string) {
+func KeepRecordedCompleted(workResult worker.WorkResult, answer string) {
 	workResult.Status().SetMessage(workResult.Status().GetMessage() + "; already completed, so the answer to the cancel is ignored: " + answer)
 }
 

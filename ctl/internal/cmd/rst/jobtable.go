@@ -304,6 +304,10 @@ var jobStateMap = map[beeremote.Job_State]jobStateEmoji{
 	beeremote.Job_RESERVED:  {"🔒", beeremote.Job_RESERVED.String()},
 	beeremote.Job_SCHEDULED: {"⏳", beeremote.Job_SCHEDULED.String()},
 	beeremote.Job_RUNNING:   {"🔄", beeremote.Job_RUNNING.String()},
+	// A cancel is stopping the job's work requests on the worker nodes. The stop button (⏹) is
+	// followed by a variation selector, so it gets the same Zero-Width Non-Joiner as the warning
+	// sign below, for the reason given there.
+	beeremote.Job_CANCELLING: {"\u23F9\ufe0f\u200C", beeremote.Job_CANCELLING.String()},
 	// The warning sign (⚠) emoji can cause alignment issues in go-pretty tables
 	// because it is normally followed by a variation selector (`\ufe0f`), making
 	// it behave inconsistently in monospaced environments.

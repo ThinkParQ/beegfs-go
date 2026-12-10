@@ -563,9 +563,8 @@ func generateSegments(fileSize int64, segCount int64, partsPerSegment int32) []*
 	return segments
 }
 
-// NewWorkParts returns the parts of a request that has not run yet, none started or completed. Sync
-// and remote both use it, so their parts always match. A nil segment gets one empty part, whose
-// unset Started reads as unknown.
+// NewWorkParts returns the parts of a request that has not run yet, none of them completed. Sync
+// and remote both use it, so their parts always match. A nil segment gets one empty part.
 func NewWorkParts(segment *flex.WorkRequest_Segment) []*flex.Work_Part {
 	if segment == nil {
 		return []*flex.Work_Part{{}}
@@ -581,7 +580,6 @@ func NewWorkParts(segment *flex.WorkRequest_Segment) []*flex.Work_Part {
 			PartNumber:  partNum,
 			OffsetStart: offsetStart,
 			OffsetStop:  offsetStop,
-			Started:     new(false),
 		})
 	}
 }

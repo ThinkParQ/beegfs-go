@@ -173,7 +173,8 @@ func (n *BeeSyncNode) SubmitWork(request *flex.WorkRequest) (*flex.Work, error) 
 				// under the same job ID after remote lost the commit that recorded the first
 				// submission, so the same work request reaches the node twice. The node keeps
 				// running its copy and reports progress through UpdateWork, so the request is
-				// treated as scheduled here.
+				// treated as scheduled here. A node replaces a copy remote never let start, so it
+				// answers AlreadyExists only for a copy that may have written.
 				n.log.Warn("work request was already submitted to this node, treating it as scheduled", zap.String("jobId", request.GetJobId()), zap.String("requestId", request.GetRequestId()))
 				return flex.Work_builder{
 					Path:      request.GetPath(),
@@ -183,6 +184,7 @@ func (n *BeeSyncNode) SubmitWork(request *flex.WorkRequest) (*flex.Work, error) 
 						State:   flex.Work_SCHEDULED,
 						Message: "the node already had this work request",
 					}.Build(),
+					MayHaveWritten: true,
 				}.Build(), nil
 			}
 		}
