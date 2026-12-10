@@ -18,6 +18,13 @@ import (
 // This package handles the global command line tool config - the global flags, environment
 // variable bindings and config file handling.
 
+// envPrefix starts the name of the environment variable of every global flag. viper uppercases it.
+const envPrefix = "beegfs"
+
+// envKeyReplacer turns a flag name into the rest of its variable name. Environment variables cannot
+// use "-", so it becomes "_".
+var envKeyReplacer = strings.NewReplacer("-", "_")
+
 // Defines all the global flags and binds them to the backends config singleton
 func InitGlobalFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().Bool(config.DebugKey, false, "Print additional details that are normally hidden.")
@@ -112,10 +119,9 @@ func InitGlobalFlags(cmd *cobra.Command) {
 	Only select checks from 'beegfs health check' are executed with every command.
 	Checks that require a client mount or involve non-critical or potentially transient conditions (for example busy nodes) are omitted.
 	Note some alerts are always printed and cannot be suppressed.`)
-	// Environment variables should start with BEEGFS_
-	viper.SetEnvPrefix("beegfs")
-	// Environment variables cannot use "-", replace with "_"
-	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+	// Environment variables start with BEEGFS_ and use "_" for "-". See EnvVarName().
+	viper.SetEnvPrefix(envPrefix)
+	viper.SetEnvKeyReplacer(envKeyReplacer)
 	os.Setenv("BEEGFS_BINARY_NAME", "beegfs")
 
 	// Bind all persistent pflags to viper
@@ -123,6 +129,13 @@ func InitGlobalFlags(cmd *cobra.Command) {
 		viper.BindEnv(flag.Name)
 		viper.BindPFlag(flag.Name, flag)
 	})
+}
+
+// EnvVarName returns the environment variable that sets the global flag key, for example
+// BEEGFS_MGMTD_ADDR for mgmtd-addr. viper builds the same name from the prefix and the replacer
+// that InitGlobalFlags() gives it.
+func EnvVarName(key string) string {
+	return strings.ToUpper(envPrefix + "_" + envKeyReplacer.Replace(key))
 }
 
 func Cleanup() {
