@@ -18,8 +18,9 @@ import (
 func TestEncodeDecodeWorkResults(t *testing.T) {
 
 	workResult := &WorkResult{
-		AssignedNode: "test",
-		AssignedPool: BeeSync,
+		AssignedNode:        "test",
+		AssignedPool:        BeeSync,
+		NeverAllowedToStart: true,
 		WorkResult: flex.Work_builder{
 			Path:      "/foo",
 			JobId:     "1",
@@ -40,6 +41,7 @@ func TestEncodeDecodeWorkResults(t *testing.T) {
 					ChecksumSha256: "checksum11",
 				}.Build(),
 			},
+			MayHaveWritten: true,
 		}.Build(),
 	}
 
@@ -63,12 +65,13 @@ func TestEncodeDecodeWorkResults(t *testing.T) {
 
 	// First check WorkResult message:
 	expectedWorkFields := map[string]protoreflect.Kind{
-		"path":        protoreflect.StringKind,
-		"job_id":      protoreflect.StringKind,
-		"request_id":  protoreflect.StringKind,
-		"status":      protoreflect.MessageKind,
-		"parts":       protoreflect.MessageKind,
-		"job_builder": protoreflect.BoolKind,
+		"path":             protoreflect.StringKind,
+		"job_id":           protoreflect.StringKind,
+		"request_id":       protoreflect.StringKind,
+		"status":           protoreflect.MessageKind,
+		"parts":            protoreflect.MessageKind,
+		"job_builder":      protoreflect.BoolKind,
+		"may_have_written": protoreflect.BoolKind,
 	}
 	checkMessageFields(flex.Work_builder{}.Build().ProtoReflect().Descriptor().Fields(), expectedWorkFields)
 
@@ -87,7 +90,43 @@ func TestEncodeDecodeWorkResults(t *testing.T) {
 		"entity_tag":      protoreflect.StringKind,
 		"checksum_sha256": protoreflect.StringKind,
 		"completed":       protoreflect.BoolKind,
-		"started":         protoreflect.BoolKind,
 	}
 	checkMessageFields(flex.Work_Part_builder{}.Build().ProtoReflect().Descriptor().Fields(), expectedPartsFields)
+}
+
+// TestDecodeWorkResultFromOlderVersions checks that a WorkResult stored by an older remote decodes.
+// Gob matches struct fields by name, so the stand-in types below encode like the old ones did:
+//   - A part's Started field no longer exists. Gob skips it.
+//   - NeverAllowedToStart did not exist. It decodes false, so the request counts as one that may
+//     have written.
+func TestDecodeWorkResultFromOlderVersions(t *testing.T) {
+	type olderPart struct {
+		PartNumber int32
+		Completed  bool
+		Started    *bool
+	}
+	type olderWork struct {
+		Path      string
+		RequestId string
+		Parts     []*olderPart
+	}
+	type olderWorkResult struct {
+		AssignedNode string
+		WorkResult   *olderWork
+	}
+	started := true
+	var encoded bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&encoded).Encode(&olderWorkResult{
+		AssignedNode: "node-1",
+		WorkResult:   &olderWork{Path: "/foo", RequestId: "0", Parts: []*olderPart{{PartNumber: 1, Completed: true, Started: &started}}},
+	}))
+
+	decoded := &WorkResult{}
+	require.NoError(t, gob.NewDecoder(&encoded).Decode(decoded))
+
+	assert.Equal(t, "node-1", decoded.AssignedNode)
+	assert.False(t, decoded.NeverAllowedToStart, "an older record must count as one that may have written")
+	require.Len(t, decoded.WorkResult.GetParts(), 1)
+	assert.Equal(t, int32(1), decoded.WorkResult.GetParts()[0].GetPartNumber())
+	assert.True(t, decoded.WorkResult.GetParts()[0].GetCompleted())
 }

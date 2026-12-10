@@ -341,7 +341,7 @@ func TestCancelRecordGob(t *testing.T) {
 	})
 
 	t.Run("a job stored without a record decodes with a zero one", func(t *testing.T) {
-		// Older versions wrote the same values up to and including the not-started parts.
+		// Older versions wrote the same values up to and including the slot before the cancel record.
 		jobData, err := proto.Marshal(job.Job)
 		require.NoError(t, err)
 		var buf bytes.Buffer
@@ -437,15 +437,25 @@ func TestStartAnswers(t *testing.T) {
 		defer func() { require.NoError(t, release()) }()
 		return pathEntry.Value[jobId].WorkResults[requestID].WorkResult.GetStatus().GetState()
 	}
+	neverAllowedToStart := func(t *testing.T, m *Manager, jobId string, requestID string) bool {
+		t.Helper()
+		pathEntry, release, err := m.pathStore.GetAndLockEntry(newReservationRequest(false, "").GetPath())
+		require.NoError(t, err)
+		defer func() { require.NoError(t, release()) }()
+		return pathEntry.Value[jobId].WorkResults[requestID].NeverAllowedToStart
+	}
 
 	t.Run("a request of a scheduled job may start, and the job is RUNNING", func(t *testing.T) {
 		m := newScriptedManager(t, 2, nil, answerNotFound)
 		jobId := submitSplitJob(t, m)
+		require.True(t, neverAllowedToStart(t, m, jobId, "0"), "a submitted request has not been let start")
 
 		require.NoError(t, m.UpdateWork(start(jobId, "0")))
 
 		assert.Equal(t, beeremote.Job_RUNNING, getReservationTestJob(t, m, jobId).GetStatus().GetState())
 		assert.Equal(t, flex.Work_RUNNING, recordedState(t, m, jobId, "0"))
+		assert.False(t, neverAllowedToStart(t, m, jobId, "0"), "the node writes once remote answers OK")
+		assert.True(t, neverAllowedToStart(t, m, jobId, "1"), "the other request has not asked to start")
 	})
 
 	t.Run("a request the job does not have must not start", func(t *testing.T) {
@@ -476,6 +486,7 @@ func TestStartAnswers(t *testing.T) {
 
 			assert.Equal(t, codes.Aborted, status.Code(err), err)
 			assert.Equal(t, ended, recordedState(t, m, jobId, "0"), "a refused start must not change the record")
+			assert.True(t, neverAllowedToStart(t, m, jobId, "0"), "a refused start must not count as allowed")
 		})
 	}
 
@@ -509,5 +520,33 @@ func TestStartAnswers(t *testing.T) {
 		assert.Equal(t, beeremote.Job_CANCELLED, job.GetStatus().GetState(), job.GetStatus().GetMessage())
 		assert.Zero(t, recorder.finishes)
 		assert.Equal(t, 1, recorder.aborts)
+		require.Len(t, recorder.abortResults, 2)
+		for _, result := range recorder.abortResults {
+			assert.False(t, result.GetMayHaveWritten(), "request %s was never let start, so a download abort may restore the file", result.GetRequestId())
+		}
 	})
+}
+
+// TestMergeCancelAnswersKeepsNeverAllowedToStart checks that a node's answer to a cancel never
+// changes the recorded NeverAllowedToStart. The answer carries the flag as it was when the cancel
+// copied the results. A refusal may have cleared it since, and restoring it would let a download
+// abort restore a file the request may have written.
+func TestMergeCancelAnswersKeepsNeverAllowedToStart(t *testing.T) {
+	job := &Job{
+		Job: &beeremote.Job{Id: "job-1"},
+		WorkResults: map[string]worker.WorkResult{
+			"0": {AssignedNode: "0", WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_UNKNOWN}}},
+		},
+	}
+	pending := &pendingCancel{
+		sent: map[string]worker.WorkResult{
+			"0": {AssignedNode: "0", NeverAllowedToStart: true, WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_CANCELLED}}},
+		},
+		sentParts: map[string][]*flex.Work_Part{},
+	}
+
+	mergeCancelAnswers(job, pending)
+
+	assert.Equal(t, flex.Work_CANCELLED, job.WorkResults["0"].WorkResult.GetStatus().GetState(), "the answer is taken")
+	assert.False(t, job.WorkResults["0"].NeverAllowedToStart, "the recorded flag is kept")
 }

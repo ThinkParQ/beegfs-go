@@ -682,17 +682,11 @@ func TestUpdateJobCancelAnsweredCompleted(t *testing.T) {
 	assert.Equal(t, "/test/file", result.WorkResult.GetPath(), "fields remote owns must be kept")
 }
 
-// TestUpdateJobCancelKeepsProgressFromAnswer covers a download cancelled while it is writing. The
-// abort that follows decides what to do with the local file from the parts' Started flags:
-//
-//   - A part started: the file was written to, so the abort replaces it with a stub.
-//   - No part started: the original contents are untouched, so the abort restores the file's size
-//     and mtime.
-//
-// Remote's copy of the parts dates from before the download began, so every part shows not
-// started. The node's answer to the cancel carries the progress from its journal. Remote must keep
-// that progress, or the abort restores the size and mtime of a file it has already partly
-// overwritten.
+// TestUpdateJobCancelKeepsProgressFromAnswer covers a download cancelled while it is writing. A
+// download moves each part's OffsetStart forward as its resume point. Remote's copy of the parts
+// dates from before the download began. The node's answer to the cancel carries the progress from
+// its journal, and remote must keep it. The test also checks that the cancel keeps the result's
+// NeverAllowedToStart, which only remote sets.
 func TestUpdateJobCancelKeepsProgressFromAnswer(t *testing.T) {
 	mgr, _, cleanup := newWorkTestManager(t, []worker.Config{schedulingWorkerConfig()})
 	defer cleanup()
@@ -704,7 +698,9 @@ func TestUpdateJobCancelKeepsProgressFromAnswer(t *testing.T) {
 	require.NoError(t, err)
 	// The parts as remote recorded them from the node's answer to the submit, before any ran.
 	recorded := workResults["req-0"]
-	recorded.WorkResult.Parts = []*flex.Work_Part{{PartNumber: 1, OffsetStart: 0, OffsetStop: 999, Started: new(false)}}
+	require.True(t, recorded.NeverAllowedToStart, "a request a node just accepted has not been let start")
+	recorded.WorkResult.Parts = []*flex.Work_Part{{PartNumber: 1, OffsetStart: 0, OffsetStop: 999}}
+	recorded.NeverAllowedToStart = false
 	workResults["req-0"] = recorded
 
 	pool := mgr.nodePools[worker.Mock]
@@ -716,7 +712,7 @@ func TestUpdateJobCancelKeepsProgressFromAnswer(t *testing.T) {
 			RequestId: "req-0",
 			Status:    &flex.Work_Status{State: flex.Work_CANCELLED, Message: "the work context was cancelled before all parts can be synced"},
 			// The node wrote the first 400 bytes before the cancel stopped it.
-			Parts: []*flex.Work_Part{{PartNumber: 1, OffsetStart: 400, OffsetStop: 999, Started: new(true)}},
+			Parts: []*flex.Work_Part{{PartNumber: 1, OffsetStart: 400, OffsetStop: 999}},
 		},
 	}
 
@@ -729,7 +725,8 @@ func TestUpdateJobCancelKeepsProgressFromAnswer(t *testing.T) {
 	result := results["req-0"]
 	assert.Equal(t, flex.Work_CANCELLED, result.Status().GetState())
 	require.Len(t, result.WorkResult.GetParts(), 1)
-	assert.True(t, result.WorkResult.GetParts()[0].GetStarted(), "the abort must see that the download wrote to the file")
+	assert.Equal(t, int64(400), result.WorkResult.GetParts()[0].GetOffsetStart(), "the parts must carry the node's progress")
+	assert.False(t, result.NeverAllowedToStart, "the cancel must keep the flag remote recorded")
 }
 
 // TestUpdateJobCancelKeepsRecordedCompleted checks that an answer without state (NotFound, no answer,
@@ -761,7 +758,7 @@ func TestUpdateJobCancelKeepsRecordedCompleted(t *testing.T) {
 			require.NoError(t, err)
 			recorded := workResults["req-0"]
 			recorded.Status().SetState(tc.recorded)
-			recorded.WorkResult.Parts = []*flex.Work_Part{{PartNumber: 1, EntityTag: "etag-1", Started: new(true), Completed: true}}
+			recorded.WorkResult.Parts = []*flex.Work_Part{{PartNumber: 1, EntityTag: "etag-1", Completed: true}}
 			if tc.noPool {
 				recorded.AssignedPool = worker.Type("removed")
 			}
@@ -784,4 +781,51 @@ func TestUpdateJobCancelKeepsRecordedCompleted(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSubmitJobRecordsNeverAllowedToStart checks NeverAllowedToStart on each result SubmitJob
+// records. A download abort restores the file only when no request may have written.
+//   - A request a node accepted waits for remote to let it start, so it wrote nothing.
+//   - A copy the node already held may have written. The node client reports it with MayHaveWritten.
+//   - A request that failed to schedule, and one never attempted after it, reached no node.
+func TestSubmitJobRecordsNeverAllowedToStart(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		mayHaveWritten bool
+	}{
+		{name: "a request the node accepted"},
+		{name: "a copy the node already held", mayHaveWritten: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := schedulingWorkerConfig()
+			config.MockConfig.Expectations[1].ReturnArgs = []any{worker.MockSubmitWorkFn(func(request *flex.WorkRequest) (*flex.Work, error) {
+				return &flex.Work{
+					JobId: request.GetJobId(), RequestId: request.GetRequestId(),
+					Status:         &flex.Work_Status{State: flex.Work_SCHEDULED},
+					MayHaveWritten: tc.mayHaveWritten,
+				}, nil
+			}), nil}
+			mgr, _, cleanup := newWorkTestManager(t, []worker.Config{config})
+			defer cleanup()
+
+			results, _, err := mgr.SubmitJob(JobSubmission{JobID: "job-1", WorkRequests: []*flex.WorkRequest{mockWR("job-1", "req-0")}})
+
+			require.NoError(t, err)
+			assert.Equal(t, !tc.mayHaveWritten, results["req-0"].NeverAllowedToStart)
+		})
+	}
+
+	t.Run("requests that reached no node", func(t *testing.T) {
+		mgr, _, cleanup := newWorkTestManager(t, []worker.Config{schedulingWorkerConfig()})
+		defer cleanup()
+
+		results, _, err := mgr.SubmitJob(JobSubmission{JobID: "job-1", WorkRequests: []*flex.WorkRequest{
+			unknownTypeWR("job-1", "req-0"), mockWR("job-1", "req-1"),
+		}})
+
+		require.Error(t, err)
+		require.Len(t, results, 2)
+		assert.True(t, results["req-0"].NeverAllowedToStart, "a request that failed to schedule wrote nothing")
+		assert.True(t, results["req-1"].NeverAllowedToStart, "a request never attempted wrote nothing")
+	})
 }

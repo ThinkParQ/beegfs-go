@@ -28,6 +28,9 @@ type Worker interface {
 	// SubmitWork() should only return an error if the request was definitely not created on
 	// the node. Otherwise this can lead to orphaned requests because BeeRemote assumes an error
 	// means the request could not be sent to the node or created due to an internal node error.
+	//
+	// The returned work's MayHaveWritten is true when the node already held a copy of the request
+	// that may have written. Otherwise the request has not started on the node.
 	SubmitWork(*flex.WorkRequest) (*flex.Work, error)
 	UpdateWork(*flex.UpdateWorkRequest) (*flex.Work, error)
 	// TODO: https://github.com/ThinkParQ/bee-remote/issues/55

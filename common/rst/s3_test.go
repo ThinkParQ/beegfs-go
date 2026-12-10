@@ -271,54 +271,20 @@ func TestIsWorkRequestReadySkipsRemoteCallsWhileShuttingDown(t *testing.T) {
 	assert.Equal(t, 1, api.headObjectCalls)
 }
 
-// TestIsWorkStarted covers the tri-state the download abort path dispatches on. A part that has
-// never run reports false; only a result predating the Started field reports unknown.
-func TestIsWorkStarted(t *testing.T) {
-	part := func(started *bool) *flex.Work_Part { return &flex.Work_Part{Started: started} }
-	work := func(parts ...*flex.Work_Part) []*flex.Work {
-		return []*flex.Work{{Parts: parts}}
-	}
-
-	tests := []struct {
+// TestMayHaveWritten covers the check the download abort dispatches on. Remote sets MayHaveWritten
+// on each result, and any one result that may have written decides.
+func TestMayHaveWritten(t *testing.T) {
+	for _, tt := range []struct {
 		name    string
 		results []*flex.Work
-		want    *bool
+		want    bool
 	}{
-		{name: "no results", results: nil, want: new(false)},
-		{name: "no parts", results: []*flex.Work{{}}, want: new(false)},
-		{
-			// This is the case newWorkFromRequest produces for a freshly built request. It must be
-			// distinguishable from a legacy result or the abort path stubs a file it never touched.
-			name:    "parts built but never run",
-			results: work(part(new(false)), part(new(false))),
-			want:    new(false),
-		},
-		{name: "a part has run", results: work(part(new(false)), part(new(true))), want: new(true)},
-		{name: "every part has run", results: work(part(new(true))), want: new(true)},
-		{
-			// Only produced by a sync that predates the Started field.
-			name:    "a part predates the Started field",
-			results: work(part(new(false)), part(nil)),
-			want:    nil,
-		},
-		{name: "a nil part", results: work(nil), want: nil},
-		{
-			// Unknown wins over not-started, but a part known to have run is decisive.
-			name:    "a started part alongside a legacy part",
-			results: work(part(new(true)), part(nil)),
-			want:    new(true),
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "no results", results: nil, want: false},
+		{name: "no result may have written", results: []*flex.Work{{}, {Parts: []*flex.Work_Part{{}}}}, want: false},
+		{name: "one result may have written", results: []*flex.Work{{}, {MayHaveWritten: true}}, want: true},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := isWorkStarted(tt.results)
-			if tt.want == nil {
-				assert.Nil(t, got)
-				return
-			}
-			require.NotNil(t, got)
-			assert.Equal(t, *tt.want, *got)
+			assert.Equal(t, tt.want, mayHaveWritten(tt.results))
 		})
 	}
 }
@@ -411,7 +377,7 @@ func newDownloadAbortJob(lockedInfo *flex.JobLockedInfo) *beeremote.Job {
 func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 	const path = "/mnt/dest/file"
 	mtime := timestamppb.New(time.Unix(1700000000, 0))
-	notStarted := []*flex.Work{{Parts: []*flex.Work_Part{{Started: new(false)}}}}
+	notStarted := []*flex.Work{{Parts: []*flex.Work_Part{{}}}}
 	locked := ContentLock{Held: true}
 	unlocked := ContentLock{}
 
@@ -636,15 +602,15 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		name    string
 		results []*flex.Work
 	}{
-		{"a download that began", []*flex.Work{{Parts: []*flex.Work_Part{{Started: new(false)}, {Started: new(true), Completed: true}}}}},
-		// Parts predating the Started field. Whether bytes were written is unknowable.
-		{"a download of unknown progress", []*flex.Work{{Parts: []*flex.Work_Part{{Started: nil}}}}},
+		{"a download that began", []*flex.Work{{MayHaveWritten: true, Parts: []*flex.Work_Part{{}, {Completed: true}}}}},
+		// Remote let the request start, so it cannot tell whether bytes were written.
+		{"a download that was let start but shows no progress", []*flex.Work{{MayHaveWritten: true, Parts: []*flex.Work_Part{{}}}}},
 		// The second request never ran, so the file is only partly written.
-		{"a split download whose other request never ran", []*flex.Work{{Parts: []*flex.Work_Part{{Started: new(true), Completed: true}}}, {}}},
+		{"a split download whose other request never ran", []*flex.Work{{MayHaveWritten: true, Parts: []*flex.Work_Part{{Completed: true}}}, {}}},
 		// Remote fills in parts for a request no node accepted. This is the shape it sends after a
 		// submit that failed partway, see the job package's TestFailedSubmitAbortsWithPartsForEveryRequest.
 		{"a split download whose other request was never accepted", []*flex.Work{
-			{Status: &flex.Work_Status{State: flex.Work_COMPLETED}, Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}}},
+			{Status: &flex.Work_Status{State: flex.Work_COMPLETED}, MayHaveWritten: true, Parts: []*flex.Work_Part{{PartNumber: 1, Completed: true}}},
 			{Status: &flex.Work_Status{State: flex.Work_CANCELLED}, Parts: NewWorkParts(&flex.WorkRequest_Segment{OffsetStart: 250, OffsetStop: 499, PartsStart: 2, PartsStop: 2})},
 		}},
 	} {
@@ -670,8 +636,8 @@ func TestCompleteSyncWorkRequestsDownloadAbort(t *testing.T) {
 		r := newTestS3Client(t, fs)
 		// A finished download whose job was relabelled FAILED to keep the lock, then cancelled.
 		finished := []*flex.Work{
-			{Parts: []*flex.Work_Part{{Started: new(true), Completed: true}}},
-			{Parts: []*flex.Work_Part{{Started: new(true), Completed: true}}},
+			{MayHaveWritten: true, Parts: []*flex.Work_Part{{Completed: true}}},
+			{MayHaveWritten: true, Parts: []*flex.Work_Part{{Completed: true}}},
 		}
 		job := newDownloadAbortJob(&flex.JobLockedInfo{Exists: false, ReadWriteLocked: true, Size: 500, RemoteSize: 500, Mtime: mtime})
 
@@ -793,7 +759,7 @@ func TestCompleteWorkRequestsRefusesFinishWithoutLock(t *testing.T) {
 		job.Request.GetSync().Operation = operation
 		job.Request.StubLocal = true
 		completed := []*flex.Work{{Status: &flex.Work_Status{State: flex.Work_COMPLETED},
-			Parts: []*flex.Work_Part{{Started: new(true), Completed: true}}}}
+			MayHaveWritten: true, Parts: []*flex.Work_Part{{Completed: true}}}}
 
 		err := r.CompleteWorkRequests(context.Background(), job, completed, false, ContentLock{})
 

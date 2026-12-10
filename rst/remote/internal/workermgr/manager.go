@@ -295,6 +295,9 @@ func (m *Manager) SubmitJob(js JobSubmission) (map[string]worker.WorkResult, *be
 
 		result.AssignedNode = workerID
 		result.AssignedPool = nodeType
+		// A request the node accepted now waits for remote to let it start. One that failed to
+		// schedule was never accepted. Neither wrote.
+		result.NeverAllowedToStart = !result.WorkResult.GetMayHaveWritten()
 		workResults[workRequest.GetRequestId()] = result
 		m.recordInitialWork(result.WorkResult.GetStatus().GetState(), workRequest.GetRemoteStorageTarget())
 
@@ -306,6 +309,7 @@ func (m *Manager) SubmitJob(js JobSubmission) (map[string]worker.WorkResult, *be
 				workResults[unattempted.GetRequestId()] = worker.WorkResult{
 					WorkResult: newMinimalWorkResult(unattempted, flex.Work_CANCELLED,
 						"never scheduled because an earlier work request in this job could not be scheduled"),
+					NeverAllowedToStart: true,
 				}
 				m.recordInitialWork(flex.Work_CANCELLED, unattempted.GetRemoteStorageTarget())
 			}
@@ -369,7 +373,7 @@ func newMinimalWorkResult(wr *flex.WorkRequest, state flex.Work_State, message s
 //
 // The parts in a node's answer replace the recorded ones. A node reports progress only when a
 // request starts, reschedules or finishes, so remote's copy is often stale. Callers need current
-// parts to finish an upload or to tell whether an aborted download wrote to the file.
+// parts to finish an upload. The result's NeverAllowedToStart is kept, because only remote sets it.
 //
 // Historical messages for each
 // work result will be retained separated by a semicolon for troubleshooting.
