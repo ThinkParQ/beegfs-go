@@ -1,0 +1,25 @@
+name: "Build packages"
+description: "Builds the deb and rpm packages into dist/amd64 and dist/arm64. Needs this repository checked out at the workspace root with full history (fetch-depth: 0), since goreleaser derives the version from tags."
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up build environment
+      uses: ./.github/actions/setup-build
+    - name: Run GoReleaser
+      uses: goreleaser/goreleaser-action@286f3b13b1b49da4ac219696163fb8c1c93e1200 # v6
+      with:
+        distribution: goreleaser
+        version: "~> v2"
+        # Snapshot so no tag is required. Signing is skipped: these packages are only ever
+        # run artifacts, so a signature adds nothing, and taking the GPG key would expose it
+        # to anyone who can push a branch (workflow_dispatch runs the branch's own workflow).
+        args: release --clean --snapshot --skip=publish,archive,sign
+      env:
+        GOPRIVATE: github.com/thinkparq/*
+    - name: Separate deb and rpm by arch
+      shell: bash
+      run: |
+        mkdir -p dist/amd64 dist/arm64
+        cp dist/*.amd64.* dist/amd64/
+        cp dist/*.arm64.* dist/arm64/
