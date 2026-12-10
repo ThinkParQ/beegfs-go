@@ -485,6 +485,10 @@ func BeeRemoteClient() (beeremote.BeeRemoteClient, error) {
 		return beeRemoteClient, nil
 	}
 
+	if viper.GetString(BeeRemoteAddrKey) == "" {
+		return nil, fmt.Errorf("no remote address specified, specify one with --%s", BeeRemoteAddrKey)
+	}
+
 	var cert []byte
 	var err error
 	if !viper.GetBool(TlsDisableKey) && viper.GetString(TlsCertFile) != "" {

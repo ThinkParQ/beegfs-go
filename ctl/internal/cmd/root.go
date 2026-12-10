@@ -253,8 +253,13 @@ var pprofStarted bool
 // globalPersistentPreRunE() implements any functionality that should run before all commands after
 // all configuration is known and the only thing remaining is to execute the command.
 func globalPersistentPreRunE(cmd *cobra.Command) error {
-	// Enable performance profiling via pprof if requested:
-	if viper.GetString(config.PprofAddress) != "" && !pprofStarted {
+	if err := isCommandAuthorized(cmd); err != nil {
+		return err
+	}
+	// Enable performance profiling via pprof if requested. Only root may. isCommandAuthorized()
+	// rejects the flag for other users, but it lets generated commands such as help run before that
+	// check, so check root here as well.
+	if viper.GetString(config.PprofAddress) != "" && !pprofStarted && syscall.Geteuid() == 0 {
 		pprofStarted = true
 		log, _ := config.GetLogger()
 		log.Debug("starting pprof")
@@ -269,7 +274,7 @@ func globalPersistentPreRunE(cmd *cobra.Command) error {
 	if viper.GetInt(config.NumWorkersKey) < 1 {
 		return fmt.Errorf("the number of workers must be at least 1")
 	}
-	return isCommandAuthorized(cmd)
+	return nil
 }
 
 func globalPersistentPostRunE(cmd *cobra.Command) error {
@@ -311,6 +316,29 @@ func isCommandAuthorized(cmd *cobra.Command) error {
 	}
 
 	euid := syscall.Geteuid()
+	if euid != 0 {
+		// Only allow non-root users to interact with filesystems mounted by their administrator.
+		if viper.IsSet(config.ManagementAddrKey) {
+			return fmt.Errorf("only root is allowed to specify --%s, the %s for non-root users must be auto-configured from a mounted filesystem (select one with --%s if multiple are mounted)", config.ManagementAddrKey, config.ManagementAddrKey, config.BeeGFSMountPointKey)
+		}
+		if viper.IsSet(config.AllowUnverifiedMountKey) {
+			return fmt.Errorf("only root is allowed to set --%s", config.AllowUnverifiedMountKey)
+		}
+		// Disallow setting any flags that might cause a non-root user to break their environment.
+		if viper.IsSet(config.UseProxyKey) {
+			return fmt.Errorf("only root is allowed to set --%s", config.UseProxyKey)
+		}
+		// Non-root users cannot use Remote commands.
+		if viper.IsSet(config.BeeRemoteAddrKey) {
+			return fmt.Errorf("only root is allowed to set --%s", config.BeeRemoteAddrKey)
+		}
+		// Non-root users using pprof should be harmless, but a future change might allow it to leak
+		// unintended information about internal state.
+		if viper.IsSet(config.PprofAddress) {
+			return fmt.Errorf("only root is allowed to enable pprof with --%s", config.PprofAddress)
+		}
+	}
+
 	if _, ok := cmd.Annotations["authorization.AllowAllUsers"]; ok {
 		if mount := viper.GetString(config.BeeGFSMountPointKey); mount == config.BeeGFSMountPointNone && euid != 0 {
 			// By forcing non-root users to interact with BeeGFS through a mount point Linux will
@@ -358,14 +386,7 @@ Global Flags:
 Flags:
 {{end}}{{wrapFlagUsages .LocalFlags | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}{{end}}
 {{if (eq .Name "beegfs")}}
-Global flags apply to all commands and can all be set persistently using environment variables.
-To specify configuration using environment variables specify BEEGFS_KEY=VALUE where KEY is the 
-flag name you want to specify in all capitals replacing hyphens (-) with an underscore (_).
-For example to set the --mgmtd-addr persistently for this shell session run: 
-
-  export BEEGFS_MGMTD_ADDR=hostname:port
-
-To persist across sessions/reboots set it in your .bashrc file or similar.
+%s
 
 Exit Codes:
 
@@ -376,7 +397,36 @@ Exit Codes:
 {{ else }}
 See "beegfs --help" for a list of global flags that also apply to this command.
 {{end}}
-`, util.Success, util.Success, util.GeneralError, util.GeneralError, util.PartialSuccess, util.PartialSuccess, util.NodesUnreachable, util.NodesUnreachable)
+`, envVarHelp(), util.Success, util.Success, util.GeneralError, util.GeneralError, util.PartialSuccess, util.PartialSuccess, util.NodesUnreachable, util.NodesUnreachable)
+
+// envVarHelp is the part of the root help that explains environment variables. Each example selects
+// the filesystem to manage. Root sets --mgmtd-addr. Other users may not set that flag, and the help
+// hides it from them, so they set --mount, the one way they can select a filesystem. A pinned
+// --mount also reads a path outside the mount as relative to the BeeGFS root, instead of rejecting
+// it, so their example says so. It runs once, when the package is initialized, before main()
+// lowers the setgid group. The group does not affect the effective uid it checks.
+func envVarHelp() string {
+	intro := `Global flags apply to all commands and can all be set persistently using environment variables.
+To specify configuration using environment variables specify BEEGFS_KEY=VALUE where KEY is the
+flag name you want to specify in all capitals replacing hyphens (-) with an underscore (_).`
+	if syscall.Geteuid() == 0 {
+		return intro + `
+For example to set the --mgmtd-addr persistently for this shell session run:
+
+  export BEEGFS_MGMTD_ADDR=hostname:port
+
+To persist configuration across sessions/reboots set it in your .bashrc file or similar.`
+	}
+	return intro + `
+For example if more than one BeeGFS is mounted, to select one for this shell session run:
+
+  export BEEGFS_MOUNT=/mnt/beegfs
+
+Note: With BEEGFS_MOUNT set a path outside that mount is then read as relative to the BeeGFS root directory.
+
+To persist configuration across sessions/reboots set it in your .bashrc file or similar.
+Flags that only root may set are not listed here.`
+}
 
 // getTermWidthForHelp attempts to determine the width of the terminal, falling back to
 // helpMinTermWidth if there is an error (i.e., stdout is not a terminal). It also enforces a
