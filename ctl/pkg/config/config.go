@@ -483,6 +483,8 @@ func ManagementClient() (*beegrpc.Mgmtd, error) {
 
 }
 
+// beeRemoteClient is the client BeeRemoteClient() built, or nil until a build succeeds. It has no
+// lock, like mgmtClient: commands resolve it before they start parallel work.
 var beeRemoteClient beeremote.BeeRemoteClient
 
 func BeeRemoteClient() (beeremote.BeeRemoteClient, error) {
@@ -521,10 +523,12 @@ func BeeRemoteClient() (beeremote.BeeRemoteClient, error) {
 		beegrpc.WithAuthSecret(mgmtd.GetAuthSecretBytes()),
 		beegrpc.WithProxy(viper.GetBool(UseProxyKey)),
 	)
+	if err != nil {
+		return nil, err
+	}
 
 	beeRemoteClient = beeremote.NewBeeRemoteClient(conn)
-
-	return beeRemoteClient, err
+	return beeRemoteClient, nil
 }
 
 var beeRemoteRegistry *registry.CachedComponentRegistry

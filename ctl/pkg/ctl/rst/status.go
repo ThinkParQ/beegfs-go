@@ -170,6 +170,16 @@ func (s PathStatus) string(disableEmojis bool) string {
 // returns any error encountered. Processing respects ctx cancellation, and remote verification is
 // enabled when cfg.VerifyRemote is true.
 func GetStatus(ctx context.Context, pm util.PathInputMethod, cfg GetStatusCfg) (<-chan *GetStatusResult, func() error, error) {
+	// The walk and the workers below run on separate goroutines, and both reach the cached mount
+	// and clients in the config package, which have no lock. So resolve them here first. The mount
+	// comes first, so the paths can select the filesystem. See ResolveMountFromFirstPath().
+	if err := pm.ResolveMountFromFirstPath(); err != nil {
+		return nil, nil, err
+	}
+	if _, err := config.BeeRemoteClient(); err != nil {
+		return nil, nil, err
+	}
+
 	// Reserve one core for another Goroutine walking the paths and retrieving job information from
 	// the database. If there is only a single core don't set the numWorkers less than one.
 	numWorkers := max(viper.GetInt(config.NumWorkersKey)-1, 1)
