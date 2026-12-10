@@ -101,9 +101,7 @@ func (s *GRPCSubscriber) Connect(forMetaID beegfs.NumId) (retry bool, err error)
 		beegrpc.WithAuthSecret(s.authSecret),
 		beegrpc.WithNode(&beegfs.LegacyId{
 			NodeType: beegfs.Meta,
-			// This will be zero if node ID detection is skipped. That is an invalid NumId which
-			// will cause the caller to be unable to parse an entity ID from the legacy ID.
-			NumId: forMetaID,
+			NumId:    forMetaID,
 		}),
 		// ForceCodecV2 is experimental but has no wire-compatible alternative: rawBytesCodec.Name()
 		// returns "proto", keeping the content-type as application/grpc+proto, and Marshal passes
