@@ -326,6 +326,38 @@ func isGeneratedCommand(cmd *cobra.Command) bool {
 	return false
 }
 
+// rootOnlyFlagError runs in isCommandAuthorized() for users other than root. It returns an error
+// when the user set the root-only global flag key, and nil when the user did not. instead says what
+// the user can do instead, or is "" when nothing applies.
+//
+// viper takes a global flag from the command line or from its BEEGFS_* environment variable.
+// viper.IsSet() is true for either source. It is false for the flag's default and for an empty
+// variable. The error names the source the value came from, because the user may not know a
+// variable is set:
+//   - A typed flag is named as the flag.
+//   - A variable is named as the variable. A shell profile such as /etc/profile may set it for
+//     every user on the machine, often so that root's runs through sudo get it. The error says to
+//     unset it, or to run the command with sudo.
+//
+// Nothing else sets these keys before a command runs. A value from neither source returns an error
+// that says so, instead of a guess at the source.
+func rootOnlyFlagError(cmd *cobra.Command, key string, instead string) error {
+	if !viper.IsSet(key) {
+		return nil
+	}
+	if instead != "" {
+		instead = " (" + instead + ")"
+	}
+	envVar := cmdConfig.EnvVarName(key)
+	switch {
+	case cmd.Flags().Changed(key):
+		return fmt.Errorf("only root is allowed to set --%s%s", key, instead)
+	case os.Getenv(envVar) != "":
+		return fmt.Errorf("only root is allowed to set %s, which is set in the environment: unset it, or run the command with sudo%s", envVar, instead)
+	}
+	return fmt.Errorf("only root is allowed to set --%s, but it was set neither on the command line nor in %s (this is likely a bug)", key, envVar)
+}
+
 // isCommandAuthorized enforces "opt-out" user authorization requiring commands to explicitly
 // declare using an annotation they can be run by users that do not have root privileges.
 func isCommandAuthorized(cmd *cobra.Command) error {
@@ -338,25 +370,25 @@ func isCommandAuthorized(cmd *cobra.Command) error {
 
 	euid := syscall.Geteuid()
 	if euid != 0 {
-		// Only allow non-root users to interact with filesystems mounted by their administrator.
-		if viper.IsSet(config.ManagementAddrKey) {
-			return fmt.Errorf("only root is allowed to specify --%s, the %s for non-root users must be auto-configured from a mounted filesystem (select one with --%s if multiple are mounted)", config.ManagementAddrKey, config.ManagementAddrKey, config.BeeGFSMountPointKey)
-		}
-		if viper.IsSet(config.AllowUnverifiedMountKey) {
-			return fmt.Errorf("only root is allowed to set --%s", config.AllowUnverifiedMountKey)
-		}
-		// Disallow setting any flags that might cause a non-root user to break their environment.
-		if viper.IsSet(config.UseProxyKey) {
-			return fmt.Errorf("only root is allowed to set --%s", config.UseProxyKey)
-		}
-		// Non-root users cannot use Remote commands.
-		if viper.IsSet(config.BeeRemoteAddrKey) {
-			return fmt.Errorf("only root is allowed to set --%s", config.BeeRemoteAddrKey)
-		}
-		// Non-root users using pprof should be harmless, but a future change might allow it to leak
-		// unintended information about internal state.
-		if viper.IsSet(config.PprofAddress) {
-			return fmt.Errorf("only root is allowed to enable pprof with --%s", config.PprofAddress)
+		// The global flags only root may set. instead is what a non-root user can do instead, or ""
+		// when nothing applies.
+		for _, f := range []struct{ key, instead string }{
+			// Only allow non-root users to interact with filesystems mounted by their
+			// administrator.
+			{config.ManagementAddrKey, "non-root users use the management node of a mounted filesystem, select one with --" + config.BeeGFSMountPointKey + " if several are mounted"},
+			{config.AllowUnverifiedMountKey, ""},
+			// Disallow setting any flags that might cause a non-root user to break their
+			// environment.
+			{config.UseProxyKey, ""},
+			// Non-root users cannot use Remote commands.
+			{config.BeeRemoteAddrKey, ""},
+			// Non-root users using pprof should be harmless, but a future change might allow it to
+			// leak unintended information about internal state.
+			{config.PprofAddress, ""},
+		} {
+			if err := rootOnlyFlagError(cmd, f.key, f.instead); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -424,8 +456,11 @@ See "beegfs --help" for a list of global flags that also apply to this command.
 // the filesystem to manage. Root sets --mgmtd-addr. Other users may not set that flag, and the help
 // hides it from them, so they set --mount, the one way they can select a filesystem. A pinned
 // --mount also reads a path outside the mount as relative to the BeeGFS root, instead of rejecting
-// it, so their example says so. It runs once, when the package is initialized, before main()
-// lowers the setgid group. The group does not affect the effective uid it checks.
+// it, so their example says so. Root's example also reaches sudoers, who read it through sudo. A
+// sudoer who follows it gets an error from every command they run without sudo, because
+// isCommandAuthorized() rejects the variable, so root's example says so. It runs once, when the
+// package is initialized, before main() lowers the setgid group. The group does not affect the
+// effective uid it checks.
 func envVarHelp() string {
 	intro := `Global flags apply to all commands and can all be set persistently using environment variables.
 To specify configuration using environment variables specify BEEGFS_KEY=VALUE where KEY is the
@@ -436,7 +471,9 @@ For example to set the --mgmtd-addr persistently for this shell session run:
 
   export BEEGFS_MGMTD_ADDR=hostname:port
 
-To persist configuration across sessions/reboots set it in your .bashrc file or similar.`
+To persist configuration across sessions/reboots set it in your .bashrc file or similar.
+Only root may set --mgmtd-addr. A user other than root who sets BEEGFS_MGMTD_ADDR must run every
+beegfs command with sudo, and sudo only keeps the variable if env_keep in /etc/sudoers lists it.`
 	}
 	return intro + `
 For example if more than one BeeGFS is mounted, to select one for this shell session run:
