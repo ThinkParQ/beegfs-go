@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 
 	"github.com/thinkparq/beegfs-go/ctl/internal/cmd"
+	"github.com/thinkparq/beegfs-go/ctl/pkg/setgid"
 )
 
 func main() {
@@ -32,6 +33,14 @@ func main() {
 				fmt.Fprintf(os.Stderr, "panic: %s (stack traces may be suppressed since the effective user is not root)\n", r)
 			}
 		}()
+	}
+	// Packages install this binary with group beegfs and the setgid bit, so non-root users can use
+	// the auth secret without reading it. Lower the group before parsing anything, so it is only
+	// raised when intended. The traceback setup above must run first, because it compares the effective
+	// gid with the real gid.
+	if err := setgid.Drop(); err != nil {
+		fmt.Fprintf(os.Stderr, "unable to drop the setgid group: %v\n", err)
+		os.Exit(1)
 	}
 	os.Exit(cmd.Execute())
 }

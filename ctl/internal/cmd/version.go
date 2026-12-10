@@ -7,6 +7,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/config"
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -32,9 +33,10 @@ var versionCmd = &cobra.Command{
 			fmt.Println("\nDebug Info:")
 			euid := syscall.Geteuid()
 			uid := syscall.Getuid()
-			egid := syscall.Getegid()
-			gid := syscall.Getgid()
-			fmt.Printf("* The binary was invoked with the following permissions: euid %d | uid %d | egid %d | gid %d\n", euid, uid, egid, gid)
+			// main lowers the setgid group with setgid.Drop before this runs, so egid equals gid. The
+			// saved gid still shows the setgid group, if the binary has one.
+			gid, egid, sgid := unix.Getresgid()
+			fmt.Printf("* The binary is running with the following permissions: euid %d | uid %d | egid %d | gid %d | saved set-gid %d\n", euid, uid, egid, gid, sgid)
 		}
 	},
 }

@@ -48,9 +48,9 @@ var resolver nssResolver
 
 func (r *nssResolver) start() error {
 	proc := exec.Command(nssResolverPath)
-	// Name resolution needs no BeeGFS privilege. The CLI is installed setgid beegfs so it can read
-	// the group-beegfs auth secret, which would otherwise leave this child running with
-	// egid=beegfs. Mirrors index.CallerSysProcAttr, which does the same for the GUFI subprocesses.
+	// Name resolution needs no BeeGFS privilege. The CLI's main already lowered the setgid group
+	// with setgid.Drop, so this child starts without it. Setting the credential anyway keeps that
+	// true if Drop ever moves or goes away. Mirrors index.CallerSysProcAttr.
 	proc.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{
 			Uid:         uint32(os.Getuid()),
