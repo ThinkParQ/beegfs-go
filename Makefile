@@ -118,10 +118,31 @@ check-vulnerabilities:
 # Run the unit tests
 # Test each package the way it is built for release: everything ships CGO_ENABLED=0 except
 # beegfs-nss-resolver, whose whole purpose is to be the one binary built with cgo.
+CGO_DISABLED_PACKAGES := $$(go list ./... | grep -v /ctl/cmd/beegfs-nss-resolver)
+CGO_ENABLED_PACKAGES := ./ctl/cmd/beegfs-nss-resolver/...
+
 .PHONY: test-unit
 test-unit:
-	@CGO_ENABLED=0 go test $$(go list ./... | grep -v /ctl/cmd/beegfs-nss-resolver)
-	@CGO_ENABLED=1 go test ./ctl/cmd/beegfs-nss-resolver/...
+	@CGO_ENABLED=0 go test $(CGO_DISABLED_PACKAGES)
+	@CGO_ENABLED=1 go test $(CGO_ENABLED_PACKAGES)
+
+COVERAGE_DIR := coverage
+COVREPORT := github.com/cancue/covreport@151699582beb8300b4f3fc7f448dc7b67fe9b499
+
+.PHONY: coverage
+coverage:
+	@rm -rf $(COVERAGE_DIR) && mkdir -p $(COVERAGE_DIR)
+	@CGO_ENABLED=0 go test -coverpkg=./... -coverprofile=$(COVERAGE_DIR)/cgo-disabled.out \
+		$(CGO_DISABLED_PACKAGES) || touch $(COVERAGE_DIR)/tests-failed
+	@CGO_ENABLED=1 go test -coverpkg=./... -coverprofile=$(COVERAGE_DIR)/cgo-enabled.out \
+		$(CGO_ENABLED_PACKAGES) || touch $(COVERAGE_DIR)/tests-failed
+# The CGO-off and CGO-on test runs each write their own profile. Join them into one file,
+# keeping only the first "mode:" header, because covreport reads a single profile.
+	@{ cat $(COVERAGE_DIR)/cgo-disabled.out; tail -n +2 $(COVERAGE_DIR)/cgo-enabled.out; } \
+		> $(COVERAGE_DIR)/coverage.out
+	@go run $(COVREPORT) -i $(COVERAGE_DIR)/coverage.out -o $(COVERAGE_DIR)/coverage.html
+	@go tool cover -func=$(COVERAGE_DIR)/coverage.out | tail -1
+	@test ! -e $(COVERAGE_DIR)/tests-failed
 
 # Verify that go mod tidy has been run.
 .PHONY: check-go-tidy

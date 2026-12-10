@@ -1,0 +1,39 @@
+name: Coverage
+
+on:
+  push:
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run unit tests with coverage
+        run: make coverage
+      - name: Publish coverage summary
+        if: always()
+        run: |
+          total=$(go tool cover -func=coverage/coverage.out | awk '/^total:/ {print $3}')
+          {
+            echo "## Unit test coverage"
+            echo
+            echo "**$total** of statements are run by unit tests."
+            echo
+            echo "Download the \`coverage-report\` artifact and open \`coverage.html\` to browse coverage by folder and file, down to the untested lines."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage/coverage.html
+            coverage/coverage.out
+          retention-days: 30
