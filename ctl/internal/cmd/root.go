@@ -278,12 +278,10 @@ func globalPersistentPreRunE(cmd *cobra.Command) error {
 }
 
 func globalPersistentPostRunE(cmd *cobra.Command) error {
-	// The completion and help commands are auto generated so we cannot easily add an annotation,
-	// but they shouldn't ever require license checks (otherwise we would require TLS configuration
-	// to generate packages). However in case we add sub-commands with the same names ensure this
-	// only applies to the top level commands.
-	if (cmd.Parent().Name() == "completion" && cmd.Parent().Parent().Name() == BinaryName) ||
-		(cmd.Name() == "help" && cmd.Parent().Name() == BinaryName) {
+	// Generated commands never run the health checks. They shouldn't ever require license checks
+	// (otherwise we would require TLS configuration to generate packages). The hidden completion
+	// command must also print nothing but completions, because the shell reads its output.
+	if isGeneratedCommand(cmd) {
 		return nil
 	}
 
@@ -304,14 +302,37 @@ func globalPersistentPostRunE(cmd *cobra.Command) error {
 	return nil
 }
 
+// isGeneratedCommand reports whether cobra generated cmd, so it cannot carry our annotations. These
+// commands are:
+//   - the top-level help command.
+//   - the children of the top-level completion command, which print the completion scripts.
+//   - the hidden top-level __complete command. Those scripts call it on every Tab press. Its alias
+//     __completeNoDesc has the same name.
+//
+// A command we add later with one of these names, deeper in the tree, does not count.
+func isGeneratedCommand(cmd *cobra.Command) bool {
+	parent := cmd.Parent()
+	if parent == nil {
+		return false
+	}
+	switch {
+	case cmd.Name() == "help" && parent.Name() == BinaryName:
+		return true
+	case cmd.Name() == cobra.ShellCompRequestCmd && parent.Name() == BinaryName:
+		return true
+	case parent.Name() == "completion" && parent.Parent() != nil && parent.Parent().Name() == BinaryName:
+		return true
+	}
+	return false
+}
+
 // isCommandAuthorized enforces "opt-out" user authorization requiring commands to explicitly
 // declare using an annotation they can be run by users that do not have root privileges.
 func isCommandAuthorized(cmd *cobra.Command) error {
-	// The completion and help commands are auto generated so we cannot easily add an annotation,
-	// but they should be runnable by all users. However in case we add sub-commands with the same
-	// names ensure this only applies to the top level commands.
-	if (cmd.Parent().Name() == "completion" && cmd.Parent().Parent().Name() == BinaryName) ||
-		(cmd.Name() == "help" && cmd.Parent().Name() == BinaryName) {
+	// Generated commands are runnable by all users. They return before the checks of root-only
+	// flags below on purpose. A user whose environment sets a root-only variable can still read the
+	// help and complete commands.
+	if isGeneratedCommand(cmd) {
 		return nil
 	}
 
