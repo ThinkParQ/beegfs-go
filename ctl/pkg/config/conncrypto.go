@@ -49,8 +49,20 @@ func loadConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
 		return nil, beecrypt.KeyPairID{}, fmt.Errorf("invalid --%s %q (valid: legacy, plain, authenticated, encrypted, encrypted-fips)", ProtocolKey, protocol)
 	}
 
-	if mode.Check() != nil {
+	kxGroup, err := parseKxGroups(viper.GetString(KeyExchangeGroupsKey))
+	if err != nil {
+		return nil, beecrypt.KeyPairID{}, err
+	}
+
+	checkCfg := beecrypt.Config{Role: beecrypt.RoleInitiator, Mode: mode, KxGroup: beecrypt.KxGroupSecP384r1}
+	if checkCfg.Check() != nil {
 		return nil, beecrypt.KeyPairID{}, fmt.Errorf("--%s %s is not FIPS compliant and not available in FIPS mode, use encrypted-fips instead", ProtocolKey, viper.GetString(ProtocolKey))
+	}
+	checkCfg.KxGroup = kxGroup
+	if err := checkCfg.Check(); errors.Is(err, beecrypt.ErrFIPS) {
+		return nil, beecrypt.KeyPairID{}, fmt.Errorf("--%s %s is not FIPS compliant and not available in FIPS mode", KeyExchangeGroupsKey, kxGroup.Resolve(mode))
+	} else if err != nil {
+		return nil, beecrypt.KeyPairID{}, fmt.Errorf("checking --%s %s: %w", KeyExchangeGroupsKey, kxGroup.Resolve(mode), err)
 	}
 
 	if viper.GetBool(TlsDisableKey) {
@@ -77,7 +89,29 @@ func loadConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
 		return nil, beecrypt.KeyPairID{}, fmt.Errorf("loading key file %q: %w", path, err)
 	}
 
-	return &util.ConnCrypto{KeyPair: keyPair, Mode: mode}, mgmtdID, nil
+	return &util.ConnCrypto{KeyPair: keyPair, Mode: mode, KxGroup: kxGroup}, mgmtdID, nil
+}
+
+var KeyExchangeGroupsDefault = beecrypt.KxGroupDefault.String()
+
+func KeyExchangeGroupsValues() string {
+	var names []string
+	for _, g := range beecrypt.KxGroups() {
+		names = append(names, g.String())
+	}
+	return strings.Join(names, ", ")
+}
+
+func parseKxGroups(value string) (beecrypt.KxGroup, error) {
+	if value == "" {
+		return beecrypt.KxGroupDefault, nil
+	}
+
+	group, err := beecrypt.ParseKxGroup(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --%s %q (valid: %s)", KeyExchangeGroupsKey, value, KeyExchangeGroupsValues())
+	}
+	return group, nil
 }
 
 const SystemKeyFile = "/etc/beegfs/client-key.pem"

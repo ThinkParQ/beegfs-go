@@ -57,9 +57,10 @@ const (
 	// Note if the auth path is automatically determined the path will be updated in Viper.
 	AuthFileKey = "auth-file"
 
-	ProtocolKey = "protocol"
-	KeyFileKey  = "key-file"
-	MgmtdIdKey  = "mgmtd-id"
+	ProtocolKey          = "protocol"
+	KeyExchangeGroupsKey = "key-exchange-groups"
+	KeyFileKey           = "key-file"
+	MgmtdIdKey           = "mgmtd-id"
 	// Disable TLS transport security for gRPC communication.
 	TlsDisableKey = "tls-disable"
 	// Disable TLS server verification for gRPC communication.
@@ -182,6 +183,7 @@ type GlobalConfig struct {
 	AuthFile                    string
 	AuthDisable                 bool
 	Protocol                    string
+	KeyExchangeGroups           string
 	KeyFile                     string
 	MgmtdId                     string
 	RemoteAddress               string
@@ -232,6 +234,7 @@ func InitViperFromExternal(cfg GlobalConfig) error {
 	globalFlagSet.String(AuthFileKey, cfg.AuthFile, "")
 	globalFlagSet.Bool(AuthDisableKey, cfg.AuthDisable, "")
 	globalFlagSet.String(ProtocolKey, cfg.Protocol, "")
+	globalFlagSet.String(KeyExchangeGroupsKey, cfg.KeyExchangeGroups, "")
 	globalFlagSet.String(KeyFileKey, cfg.KeyFile, "")
 	globalFlagSet.String(MgmtdIdKey, cfg.MgmtdId, "")
 	globalFlagSet.String(BeeRemoteAddrKey, cfg.RemoteAddress, "")

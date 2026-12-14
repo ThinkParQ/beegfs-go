@@ -61,6 +61,9 @@ func InitGlobalFlags(cmd *cobra.Command) {
 
 	cmd.PersistentFlags().String(config.ProtocolKey, config.ProtocolLegacy, fmt.Sprintf(`The connection protocol for BeeMsg and gRPC: legacy, plain, authenticated, encrypted or encrypted-fips.
 	Must match the configuration of the BeeGFS services. With any protocol other than legacy, --%s is required, a key file is needed (see --%s), --%s is not allowed and --%s, --%s and the other TLS options are ignored.`, config.MgmtdIdKey, config.KeyFileKey, config.TlsDisableKey, config.AuthFileKey, config.AuthDisableKey))
+	cmd.PersistentFlags().String(config.KeyExchangeGroupsKey, config.KeyExchangeGroupsDefault, fmt.Sprintf(`The TLS key exchange groups for BeeMsg and gRPC: %s.
+	Must match the configuration of the BeeGFS services. %q selects secp256r1 with plain and authenticated, and secp384r1mlkem1024-fallback with encrypted and encrypted-fips.
+	The -fallback values also accept the classic part of the hybrid group. The x25519 values are not available in FIPS mode. Ignored with --%s legacy.`, config.KeyExchangeGroupsValues(), config.KeyExchangeGroupsDefault, config.ProtocolKey))
 	cmd.PersistentFlags().String(config.KeyFileKey, "", fmt.Sprintf(`The PKCS#8 PEM private key file identifying this client.
 	If not set, ~/.config/beegfs/key.pem is used, or %s if the first does not exist. Create a key file with "beegfs auth generate-key".`, config.SystemKeyFile))
 	cmd.PersistentFlags().String(config.MgmtdIdKey, "", "The key pair ID of the management (sha256:<64 hex digits>).")

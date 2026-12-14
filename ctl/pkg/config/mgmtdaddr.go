@@ -320,7 +320,7 @@ func newMgmtdClient(addr string, cert []byte, authSecret []byte) (*beegrpc.Mgmtd
 	if crypto != nil {
 		return beegrpc.NewMgmtd(
 			addr,
-			beegrpc.WithKeyPair(crypto.KeyPair, crypto.Mode, mgmtdID),
+			beegrpc.WithKeyPair(crypto.KeyPair, crypto.Mode, crypto.KxGroup, mgmtdID),
 			beegrpc.WithProxy(viper.GetBool(UseProxyKey)),
 			hints,
 		)

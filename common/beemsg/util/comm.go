@@ -100,6 +100,7 @@ func recvResponse(conn *net.UDPConn, buf []byte) <-chan error {
 type ConnCrypto struct {
 	KeyPair *beecrypt.KeyPair
 	Mode    beecrypt.TransportMode
+	KxGroup beecrypt.KxGroup
 }
 
 type ConnAuth struct {
@@ -145,8 +146,13 @@ func ConnectTCP(ctx context.Context, addrs []string, auth ConnAuth, timeout time
 
 	// Authenticate the connection if requested
 	if auth.Crypto != nil {
-		transport, peerID, err := beecrypt.Handshake(ctx, conn, beecrypt.RoleInitiator,
-			auth.Crypto.Mode, auth.Crypto.KeyPair, func(id beecrypt.KeyPairID) bool {
+		cfg := beecrypt.Config{
+			Role:    beecrypt.RoleInitiator,
+			Mode:    auth.Crypto.Mode,
+			KxGroup: auth.Crypto.KxGroup,
+		}
+		transport, peerID, err := beecrypt.Handshake(ctx, conn, cfg, auth.Crypto.KeyPair,
+			func(id beecrypt.KeyPairID) bool {
 				return slices.Contains(auth.PeerIDs, id)
 			})
 		if err != nil {

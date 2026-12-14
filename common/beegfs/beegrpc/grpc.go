@@ -28,6 +28,7 @@ type connOpts struct {
 	NodeID     *beegfs.LegacyId
 	KeyPair    *beecrypt.KeyPair
 	Mode       beecrypt.TransportMode
+	KxGroup    beecrypt.KxGroup
 	MgmtdID    beecrypt.KeyPairID
 	// extraDialOpts are appended verbatim to the grpc.DialOption slice passed to grpc.NewClient.
 	extraDialOpts []grpc.DialOption
@@ -76,10 +77,11 @@ func WithAuthSecret(secret []byte) connOpt {
 	}
 }
 
-func WithKeyPair(keyPair *beecrypt.KeyPair, mode beecrypt.TransportMode, mgmtdID beecrypt.KeyPairID) connOpt {
+func WithKeyPair(keyPair *beecrypt.KeyPair, mode beecrypt.TransportMode, kxGroup beecrypt.KxGroup, mgmtdID beecrypt.KeyPairID) connOpt {
 	return func(co *connOpts) {
 		co.KeyPair = keyPair
 		co.Mode = mode
+		co.KxGroup = kxGroup
 		co.MgmtdID = mgmtdID
 	}
 }
@@ -158,10 +160,13 @@ func NewClientConn(address string, cOpts ...connOpt) (*grpc.ClientConn, error) {
 	// client and server TLS configuration will likely return a vague `error reading server preface:
 	// EOF`. It is up to the caller to intercept this error and display a meaningful error/hint.
 	if config.KeyPair != nil {
-		creds := credentials.NewTLS(config.KeyPair.GRPCClientTLSConfig(config.Mode, func(id beecrypt.KeyPairID) bool {
+		tlsConfig, err := config.KeyPair.GRPCClientTLSConfig(config.Mode, config.KxGroup, func(id beecrypt.KeyPairID) bool {
 			return id == config.MgmtdID
-		}))
-		opts = append(opts, grpc.WithTransportCredentials(creds))
+		})
+		if err != nil {
+			return nil, fmt.Errorf("creating gRPC TLS config: %w", err)
+		}
+		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 	} else if config.TLSDisable {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	} else {

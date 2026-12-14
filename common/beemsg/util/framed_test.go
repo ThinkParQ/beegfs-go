@@ -29,6 +29,8 @@ func TestConnectTCPFramed(t *testing.T) {
 	}
 }
 
+const testKxGroup = beecrypt.KxGroupSecP384r1MLKEM1024Fallback
+
 func testConnectTCPFramed(t *testing.T, mode beecrypt.TransportMode) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -47,8 +49,9 @@ func testConnectTCPFramed(t *testing.T, mode beecrypt.TransportMode) {
 			}
 			go func() {
 				defer conn.Close()
-				tp, peerID, err := beecrypt.Handshake(ctx, conn, beecrypt.RoleResponder,
-					mode, server, func(id beecrypt.KeyPairID) bool { return id == client.ID() })
+				cfg := beecrypt.Config{Role: beecrypt.RoleResponder, Mode: mode, KxGroup: testKxGroup}
+				tp, peerID, err := beecrypt.Handshake(ctx, conn, cfg, server,
+					func(id beecrypt.KeyPairID) bool { return id == client.ID() })
 				if err != nil || peerID != client.ID() {
 					return
 				}
@@ -62,7 +65,7 @@ func testConnectTCPFramed(t *testing.T, mode beecrypt.TransportMode) {
 	}()
 
 	auth := ConnAuth{
-		Crypto:  &ConnCrypto{KeyPair: client, Mode: mode},
+		Crypto:  &ConnCrypto{KeyPair: client, Mode: mode, KxGroup: testKxGroup},
 		PeerIDs: []beecrypt.KeyPairID{client.ID(), server.ID()},
 	}
 
