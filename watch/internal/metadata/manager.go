@@ -51,7 +51,6 @@ type Config struct {
 	EventLogTarget         string `mapstructure:"event-log-target"`
 	EventBufferSize        int    `mapstructure:"event-buffer-size"`
 	EventBufferGCFrequency int    `mapstructure:"event-buffer-gc-frequency"`
-	EventVersion           string `mapstructure:"event-version"`
 }
 
 // New creates a new Metadata manager that handles reading events from the
@@ -74,10 +73,6 @@ func New(ctx context.Context, log *logger.Logger, metaConfigs []Config) (*Manage
 		return nil, nil, fmt.Errorf("multiple metadata services were specified but currently only one is supported")
 	}
 	config = metaConfigs[0]
-
-	if config.EventVersion != "" {
-		log.Warn("ignoring the deprecated event-version setting because watch only supports the v2 event protocol, remove it from [[metadata]]", zap.String("event-version", config.EventVersion))
-	}
 
 	// Cleanup old socket if needed:
 	stat, err := os.Stat(config.EventLogTarget)
