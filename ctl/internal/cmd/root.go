@@ -18,6 +18,7 @@ import (
 	"github.com/thinkparq/beegfs-go/ctl/internal/cmd/auth"
 	"github.com/thinkparq/beegfs-go/ctl/internal/cmd/benchmark"
 	"github.com/thinkparq/beegfs-go/ctl/internal/cmd/buddygroup"
+	configcmd "github.com/thinkparq/beegfs-go/ctl/internal/cmd/config"
 	"github.com/thinkparq/beegfs-go/ctl/internal/cmd/copy"
 	"github.com/thinkparq/beegfs-go/ctl/internal/cmd/debug"
 	"github.com/thinkparq/beegfs-go/ctl/internal/cmd/entry"
@@ -111,6 +112,7 @@ func Execute() int {
 	cmd.AddCommand(versionCmd)
 	cmd.AddCommand(license.NewCmd())
 	cmd.AddCommand(auth.NewCmd())
+	cmd.AddCommand(configcmd.NewCmd())
 	cmd.AddCommand(node.NewCmd())
 	cmd.AddCommand(target.NewCmd())
 	cmd.AddCommand(pool.NewCmd())
