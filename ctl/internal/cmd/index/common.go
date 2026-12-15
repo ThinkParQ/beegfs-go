@@ -130,7 +130,7 @@ func checkIndexExists(cfg indexPkg.GlobalCfg, indexPath string) error {
 	if _, err := os.Stat(dbPath); err != nil {
 		if os.IsNotExist(err) {
 			if _, legacyErr := os.Stat(filepath.Join(indexPath, ".bdm.db")); legacyErr == nil {
-				return fmt.Errorf("%w: index at %q was created by an older BeeGFS version (.bdm.db). Run 'beegfs index migrate' to convert it in place, or 'beegfs index rescan' to rebuild it from the filesystem", errLegacyIndex, indexPath)
+				return fmt.Errorf("%w: index at %q was created by an older BeeGFS version (.bdm.db). Run 'beegfs index migrate' to convert it in place, or remove the index and run 'beegfs index create' to rebuild it from the filesystem", errLegacyIndex, indexPath)
 			} else if !os.IsNotExist(legacyErr) {
 				return fmt.Errorf("checking legacy index at %q: %w", indexPath, legacyErr)
 			}

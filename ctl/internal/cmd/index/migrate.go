@@ -38,8 +38,8 @@ selects which entry to use (defaulting to the current directory).
 Fields introduced in newer plugin versions (stripe_default_num_targets,
 storage_pool_id, path_info_flags, orig_parent_uid, orig_parent_entry_id,
 file_data_state, and the RST columns) will be NULL for entries migrated from
-old indexes. These are populated only after re-indexing with the current
-BeeGFS plugin (beegfs index rescan or create).
+old indexes. These are populated only after the index is removed and created
+again with the current BeeGFS plugin (beegfs index create).
 
 The migrated index is placed under the nested layout
 <index-root>/<mount-name>/..., where <mount-name> is the basename of the BeeGFS

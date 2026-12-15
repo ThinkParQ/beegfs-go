@@ -7,18 +7,26 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	"github.com/thinkparq/beegfs-go/ctl/internal/cmdfmt"
 	"github.com/thinkparq/beegfs-go/ctl/pkg/config"
 	indexPkg "github.com/thinkparq/beegfs-go/ctl/pkg/ctl/index"
 	"go.uber.org/zap"
 )
 
+const rescanKeepsDeletedWarning = `WARNING: A rescan does not remove index entries of directories that were deleted from the
+file system, so find, ls and query still return them. To clear them, remove the index and run
+'beegfs index create' again.`
+
 func newRescanCmd(globalCfg *indexPkg.GlobalCfg, parentFlags *pflag.FlagSet) *cobra.Command {
 	backendCfg := indexPkg.RescanCfg{}
 
 	cmd := &cobra.Command{
-		Use:   "rescan <directory-path> [<directory-path>...]",
-		Short: "Rebuild the index for one or more directories",
+		Use:    "rescan <directory-path> [<directory-path>...]",
+		Short:  "Rebuild the index for one or more directories",
+		Hidden: true,
 		Long: `Rebuild the index for one or more directories.
+
+` + rescanKeepsDeletedWarning + `
 
 All paths must lie within the single indexed BeeGFS mount. The index has one
 root, and every path is resolved beneath it; the tree summary exists only at
@@ -55,6 +63,7 @@ Example: rescan the entire filesystem index
 `,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			log, _ := config.GetLogger()
+			cmdfmt.Printf("%s\n\n", rescanKeepsDeletedWarning)
 
 			paths := args
 			if len(paths) == 0 {
