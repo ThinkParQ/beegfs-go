@@ -73,7 +73,7 @@ generate-notices:
 # Commonly this is done by running `make test` in CI, but could also be done locally.
 # If you ran `make test` locally you may want to use `git reset` to revert the changes.
 .PHONY: test
-test: check-go-version check-gofmt check-linters check-go-tidy test-unit check-vulnerabilities check-licenses
+test: check-go-version check-gofmt check-linters check-go-tidy test-unit test-race check-vulnerabilities check-licenses
 
 # Verify the installed version of Go matches go.mod. CI installs whatever version of Go is requested
 # by go.mod, so this is mostly helpful when testing locally in case tooling breaks between versions.
@@ -122,6 +122,12 @@ check-vulnerabilities:
 test-unit:
 	@CGO_ENABLED=0 go test $$(go list ./... | grep -v /ctl/cmd/beegfs-nss-resolver)
 	@CGO_ENABLED=1 go test ./ctl/cmd/beegfs-nss-resolver/...
+
+# TODO: Run the race detector on every package. These still fail under -race:
+# watch/internal/subscribermgr, common/beemsg/util, ctl/pkg/util, rst/sync/internal/workmgr.
+.PHONY: test-race
+test-race:
+	@CGO_ENABLED=1 go test -race $$(go list ./watch/... | grep -v /watch/internal/subscribermgr)
 
 # Verify that go mod tidy has been run.
 .PHONY: check-go-tidy
