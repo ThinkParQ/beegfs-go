@@ -21,7 +21,7 @@ func NewCmd() *cobra.Command {
 	}
 
 	cmd.AddCommand(
-		newGenerateKeyCmd(),
+		newKeyCmd(),
 		newRegisterCmd(),
 		newIdCmd(),
 		newTokenCmd(),
@@ -38,7 +38,7 @@ func newRegisterCmd() *cobra.Command {
 		Long: fmt.Sprintf(`Register the key pair of this client with the management.
 
 The key file is the given path, --key-file, ~/.config/beegfs/key.pem or %s, in this order.
-If it does not exist yet, it is generated first, like "beegfs auth generate-key" does.
+If it does not exist yet, it is generated first, like "beegfs auth key generate" does.
 
 An identity token is read from stdin. On a terminal, it is prompted for without echo. Leave it
 empty if the management accepts new clients without a token.`, config.SystemKeyFile),
@@ -90,9 +90,23 @@ empty if the management accepts new clients without a token.`, config.SystemKeyF
 	return cmd
 }
 
-func newGenerateKeyCmd() *cobra.Command {
+func newKeyCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "key",
+		Short: "Manage local key pair files",
+		Args:  cobra.NoArgs,
+	}
+
+	cmd.AddCommand(
+		newKeyGenerateCmd(),
+		newKeyPrintIdCmd(),
+	)
+	return cmd
+}
+
+func newKeyGenerateCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "generate-key [<path>]",
+		Use:   "generate [<path>]",
 		Short: "Generate a new key pair file.",
 		Long: `Generate a new key pair file.
 
@@ -116,6 +130,37 @@ overwritten.`,
 			}
 
 			cmdfmt.Printf("Generated key pair %s at %s\n", id, path)
+			return nil
+		},
+	}
+}
+
+func newKeyPrintIdCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "print-id [<key-file>]",
+		Short: "Print the key pair ID of a key file.",
+		Long: fmt.Sprintf(`Print the key pair ID of a key file.
+
+Runs locally without contacting the management. The key file is the given path, --key-file,
+~/.config/beegfs/key.pem or %s, in this order. Accepts the key files of all BeeGFS
+services. The ID is printed to stdout.`, config.SystemKeyFile),
+		Args: cobra.MaximumNArgs(1),
+		Annotations: map[string]string{
+			"authorization.AllowAllUsers": "",
+			"health.SkipAlerts":           "",
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			path := ""
+			if len(args) > 0 {
+				path = args[0]
+			}
+
+			_, id, err := auth.KeyPairID(path)
+			if err != nil {
+				return err
+			}
+
+			fmt.Println(id)
 			return nil
 		},
 	}

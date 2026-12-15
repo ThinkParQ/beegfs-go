@@ -65,7 +65,7 @@ func InitGlobalFlags(cmd *cobra.Command) {
 	Must match the configuration of the BeeGFS services. %q selects secp256r1 with plain and authenticated, and secp384r1mlkem1024-fallback with encrypted and encrypted-fips.
 	The -fallback values also accept the classic part of the hybrid group. The x25519 values are not available in FIPS mode. Ignored with --%s legacy.`, config.KeyExchangeGroupsValues(), config.KeyExchangeGroupsDefault, config.ProtocolKey))
 	cmd.PersistentFlags().String(config.KeyFileKey, "", fmt.Sprintf(`The PKCS#8 PEM private key file identifying this client.
-	If not set, ~/.config/beegfs/key.pem is used, or %s if the first does not exist. Create a key file with "beegfs auth generate-key".`, config.SystemKeyFile))
+	If not set, ~/.config/beegfs/key.pem is used, or %s if the first does not exist. Create a key file with "beegfs auth key generate".`, config.SystemKeyFile))
 	cmd.PersistentFlags().String(config.MgmtdIdKey, "", "The key pair ID of the management (sha256:<64 hex digits>).")
 	cmd.PersistentFlags().Duration(config.ConnTimeoutKey, time.Millisecond*500, "Maximum time to attempt establishing non-gRPC connections.")
 

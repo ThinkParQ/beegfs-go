@@ -79,14 +79,9 @@ func loadConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
 		return nil, beecrypt.KeyPairID{}, err
 	}
 
-	pem, err := os.ReadFile(path)
+	keyPair, err := LoadKeyFile(path)
 	if err != nil {
-		return nil, beecrypt.KeyPairID{}, fmt.Errorf("reading key file %q: %w", path, err)
-	}
-	keyPair, err := beecrypt.LoadKeyPair(pem)
-	clear(pem)
-	if err != nil {
-		return nil, beecrypt.KeyPairID{}, fmt.Errorf("loading key file %q: %w", path, err)
+		return nil, beecrypt.KeyPairID{}, err
 	}
 
 	return &util.ConnCrypto{KeyPair: keyPair, Mode: mode, KxGroup: kxGroup}, mgmtdID, nil
@@ -141,7 +136,7 @@ func fileExists(path string) bool {
 func FindKeyFile() (string, error) {
 	if path := viper.GetString(KeyFileKey); path != "" {
 		if !fileExists(path) {
-			return "", fmt.Errorf("key file %q does not exist, create it with \"beegfs auth generate-key %s\"", path, path)
+			return "", fmt.Errorf("key file %q does not exist, create it with \"beegfs auth key generate %s\"", path, path)
 		}
 		return path, nil
 	}
@@ -154,7 +149,7 @@ func FindKeyFile() (string, error) {
 		return SystemKeyFile, nil
 	}
 
-	return "", fmt.Errorf("no key file found at %s or %s, create one with \"beegfs auth generate-key\" or set --%s", userPath, SystemKeyFile, KeyFileKey)
+	return "", fmt.Errorf("no key file found at %s or %s, create one with \"beegfs auth key generate\" or set --%s", userPath, SystemKeyFile, KeyFileKey)
 }
 
 func GenerateKeyFile(path string) (string, beecrypt.KeyPairID, error) {
@@ -199,6 +194,19 @@ func GenerateKeyFile(path string) (string, beecrypt.KeyPairID, error) {
 	}
 
 	return path, keyPair.ID(), nil
+}
+
+func LoadKeyFile(path string) (*beecrypt.KeyPair, error) {
+	pem, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading key file %q: %w", path, err)
+	}
+	keyPair, err := beecrypt.LoadKeyPair(pem)
+	clear(pem)
+	if err != nil {
+		return nil, fmt.Errorf("loading key file %q: %w", path, err)
+	}
+	return keyPair, nil
 }
 
 func EnsureKeyFile() (path string, generated bool, err error) {

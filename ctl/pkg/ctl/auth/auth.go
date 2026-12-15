@@ -37,6 +37,21 @@ func GenerateKey(path string) (string, string, error) {
 	return path, id.String(), nil
 }
 
+func KeyPairID(path string) (string, string, error) {
+	if path == "" {
+		var err error
+		if path, err = config.FindKeyFile(); err != nil {
+			return "", "", err
+		}
+	}
+
+	keyPair, err := config.LoadKeyFile(path)
+	if err != nil {
+		return "", "", err
+	}
+	return path, keyPair.ID().String(), nil
+}
+
 func Register(ctx context.Context, keyFile string, name string, token string) (RegisterResult, error) {
 	if config.ProtocolIsLegacy() {
 		return RegisterResult{}, fmt.Errorf("registering an identity requires a --%s other than legacy", config.ProtocolKey)
