@@ -74,6 +74,12 @@ func (sm *Manager) UpdateConfiguration(newConfig any) error {
 		return err
 	}
 
+	for _, c := range newSubscribersConfig {
+		if c.SkipNodeIDDetection {
+			sm.log.Warn("ignoring the deprecated skip-node-id-detection setting because watch always waits for the metadata node ID before connecting to a subscriber, remove it from this [[subscriber]]", zap.Int("id", c.ID), zap.String("name", c.Name))
+		}
+	}
+
 	toAdd, toRemove, toVerify := evaluateAddedAndRemovedSubscribers(sm.handlers, newSubscribers)
 	noUpdates := true
 
