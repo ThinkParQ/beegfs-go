@@ -1,6 +1,9 @@
 package types
 
 import (
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,14 +18,30 @@ func entry(seqID uint64) *RingEntry {
 
 // seqIDsOf extracts the SeqID from each buffer slot, returning 0 for nil slots.
 // Used when comparing buffer contents after Push, which also sets Marshaled bytes.
-func seqIDsOf(buf []*RingEntry) []uint64 {
+func seqIDsOf(buf []atomic.Pointer[RingEntry]) []uint64 {
 	out := make([]uint64, len(buf))
-	for i, e := range buf {
+	for i, e := range entriesOf(buf) {
 		if e != nil {
 			out[i] = e.Meta.SeqId
 		}
 	}
 	return out
+}
+
+func slots(entries ...*RingEntry) []atomic.Pointer[RingEntry] {
+	buf := make([]atomic.Pointer[RingEntry], len(entries))
+	for i, e := range entries {
+		buf[i].Store(e)
+	}
+	return buf
+}
+
+func entriesOf(buf []atomic.Pointer[RingEntry]) []*RingEntry {
+	entries := make([]*RingEntry, len(buf))
+	for i := range buf {
+		entries[i] = buf[i].Load()
+	}
+	return entries
 }
 
 // Test case for a MultiCursorRingBuffer.
@@ -41,7 +60,7 @@ func TestAllEventsAcknowledged(t *testing.T) {
 		{
 			name: "One subscriber has acknowledged all events but the other hasn't.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(0), entry(1), entry(2), entry(3), nil},
+				buffer: slots(entry(0), entry(1), entry(2), entry(3), nil),
 				start:  0,
 				end:    4,
 				cursors: map[int]*SubscriberCursor{
@@ -54,7 +73,7 @@ func TestAllEventsAcknowledged(t *testing.T) {
 		{
 			name: "One subscriber has acknowledged all events but the other hasn't (reversed).",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(0), entry(1), entry(2), entry(3), nil},
+				buffer: slots(entry(0), entry(1), entry(2), entry(3), nil),
 				start:  0,
 				end:    4,
 				cursors: map[int]*SubscriberCursor{
@@ -67,7 +86,7 @@ func TestAllEventsAcknowledged(t *testing.T) {
 		{
 			name: "All subscribers are caught up.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(0), entry(1), entry(2), entry(3), nil},
+				buffer: slots(entry(0), entry(1), entry(2), entry(3), nil),
 				start:  0,
 				end:    4,
 				cursors: map[int]*SubscriberCursor{
@@ -125,7 +144,7 @@ func TestPush(t *testing.T) {
 	}
 
 	// GC should happen every 100 events, meaning everything before index 199 and after 299 should be nil:
-	for i, e := range rb.buffer {
+	for i, e := range entriesOf(rb.buffer) {
 		if i >= 200 && i < 300 {
 			assert.NotNil(t, e)
 		} else {
@@ -135,7 +154,7 @@ func TestPush(t *testing.T) {
 
 	// If we push one more event, GC should happen making it the only one in the buffer:
 	rb.Push(&pb.Event{SeqId: 301})
-	for i, e := range rb.buffer {
+	for i, e := range entriesOf(rb.buffer) {
 		if i == 300 {
 			assert.NotNil(t, e)
 		} else {
@@ -150,7 +169,7 @@ func TestCollectGarbage(t *testing.T) {
 		{
 			name: "Test when no events should be cleared because we haven't run out of space and a cursor still points to the start of the buffer.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(0), entry(1), entry(2), entry(3), nil, nil},
+				buffer: slots(entry(0), entry(1), entry(2), entry(3), nil, nil),
 				start:  0,
 				end:    4,
 				cursors: map[int]*SubscriberCursor{
@@ -164,7 +183,7 @@ func TestCollectGarbage(t *testing.T) {
 		{
 			name: "Test when we run out of space but only the oldest event can be cleared (GC should always end with two nil events).",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(0), entry(1), entry(2), entry(3), entry(4), nil},
+				buffer: slots(entry(0), entry(1), entry(2), entry(3), entry(4), nil),
 				start:  0,
 				end:    5,
 				cursors: map[int]*SubscriberCursor{
@@ -178,7 +197,7 @@ func TestCollectGarbage(t *testing.T) {
 		{
 			name: "Test when multiple events can be cleared.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(0), entry(1), entry(2), entry(3), nil},
+				buffer: slots(entry(0), entry(1), entry(2), entry(3), nil),
 				start:  0,
 				end:    4,
 				cursors: map[int]*SubscriberCursor{
@@ -192,7 +211,7 @@ func TestCollectGarbage(t *testing.T) {
 		{
 			name: "Test when multiple events can be cleared and the buffer wraps around.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(5), entry(6), nil, entry(0), entry(1), entry(2), entry(3), entry(4)},
+				buffer: slots(entry(5), entry(6), nil, entry(0), entry(1), entry(2), entry(3), entry(4)),
 				start:  3,
 				end:    2,
 				cursors: map[int]*SubscriberCursor{
@@ -207,7 +226,7 @@ func TestCollectGarbage(t *testing.T) {
 
 	for _, test := range tests {
 		dropped := test.input.collectGarbage()
-		assert.Equal(t, test.expected, test.input.buffer, test.name)
+		assert.Equal(t, test.expected, entriesOf(test.input.buffer), test.name)
 		if test.expectedReturn == nil {
 			assert.Nil(t, dropped)
 		} else {
@@ -222,7 +241,7 @@ func TestGetOldestAckCursor(t *testing.T) {
 		{
 			name: "Test when ackCursor and end offsets are positive.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(0), entry(1), entry(2), entry(3), nil},
+				buffer: slots(entry(0), entry(1), entry(2), entry(3), nil),
 				start:  0,
 				end:    4,
 				cursors: map[int]*SubscriberCursor{
@@ -235,7 +254,7 @@ func TestGetOldestAckCursor(t *testing.T) {
 		{
 			name: "Test when ackCursor and end offsets are zero then positive.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(0), entry(1), entry(2), entry(3), nil},
+				buffer: slots(entry(0), entry(1), entry(2), entry(3), nil),
 				start:  0,
 				end:    4,
 				cursors: map[int]*SubscriberCursor{
@@ -248,7 +267,7 @@ func TestGetOldestAckCursor(t *testing.T) {
 		{
 			name: "Test when ackCursor and end offsets are zero then negative.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(2), entry(3), nil, entry(0), entry(1)},
+				buffer: slots(entry(2), entry(3), nil, entry(0), entry(1)),
 				start:  3,
 				end:    2,
 				cursors: map[int]*SubscriberCursor{
@@ -261,7 +280,7 @@ func TestGetOldestAckCursor(t *testing.T) {
 		{
 			name: "Test when ackCursor and end offsets are negative then zero.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(2), entry(3), nil, entry(0), entry(1)},
+				buffer: slots(entry(2), entry(3), nil, entry(0), entry(1)),
 				start:  3,
 				end:    2,
 				cursors: map[int]*SubscriberCursor{
@@ -274,7 +293,7 @@ func TestGetOldestAckCursor(t *testing.T) {
 		{
 			name: "Test when ackCursor and end offsets are negative then positive.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(2), entry(3), entry(4), nil, entry(1)},
+				buffer: slots(entry(2), entry(3), entry(4), nil, entry(1)),
 				start:  4,
 				end:    3,
 				cursors: map[int]*SubscriberCursor{
@@ -287,7 +306,7 @@ func TestGetOldestAckCursor(t *testing.T) {
 		{
 			name: "Test when ackCursor and end offsets are positive then negative.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(2), entry(3), entry(4), nil, entry(1)},
+				buffer: slots(entry(2), entry(3), entry(4), nil, entry(1)),
 				start:  4,
 				end:    3,
 				cursors: map[int]*SubscriberCursor{
@@ -300,7 +319,7 @@ func TestGetOldestAckCursor(t *testing.T) {
 		{
 			name: "Test when ackCursor and end offsets are all negative and the oldest is in the middle of the ackCursor map.",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{entry(5), entry(6), nil, entry(1), entry(2), entry(3), entry(4)},
+				buffer: slots(entry(5), entry(6), nil, entry(1), entry(2), entry(3), entry(4)),
 				start:  3,
 				end:    2,
 				cursors: map[int]*SubscriberCursor{
@@ -314,7 +333,7 @@ func TestGetOldestAckCursor(t *testing.T) {
 		{
 			name: "Test when ackCursor and end offsets are all negative and the oldest is at the start of the ackCursor map. ",
 			input: &MultiCursorRingBuffer{
-				buffer: []*RingEntry{nil, entry(1), entry(2), entry(3), entry(4)},
+				buffer: slots(nil, entry(1), entry(2), entry(3), entry(4)),
 				start:  1,
 				end:    0,
 				cursors: map[int]*SubscriberCursor{
@@ -365,6 +384,65 @@ func TestMCRBGetEventAndResetSendCursor(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, rb.cursors[1].ackCursor, rb.cursors[1].sendCursor)
 		// Then re-run once as if we were resending lost events.
+	}
+}
+
+func TestSubscribersReceiveEveryEventInOrderWhilePushing(t *testing.T) {
+	const eventCount = 10000
+	rb := NewMultiCursorRingBuffer(eventCount+1, 64)
+	subscriberIDs := []int{1, 2}
+	for _, id := range subscriberIDs {
+		rb.AddCursor(id)
+	}
+
+	received := make(map[int][]uint64, len(subscriberIDs))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var pushingDone atomic.Bool
+	for _, id := range subscriberIDs {
+		wg.Go(func() {
+			seqIDs := make([]uint64, 0, eventCount)
+			defer func() {
+				mu.Lock()
+				received[id] = seqIDs
+				mu.Unlock()
+			}()
+			for {
+				drained := pushingDone.Load()
+				e, err := rb.GetEvent(id)
+				if !assert.NoError(t, err) {
+					return
+				}
+				if e == nil {
+					if drained {
+						return
+					}
+					runtime.Gosched()
+					continue
+				}
+				seqIDs = append(seqIDs, e.Meta.SeqId)
+				if !assert.NoError(t, rb.AckEvent(id, e.Meta.SeqId)) {
+					return
+				}
+			}
+		})
+	}
+
+	for seqID := uint64(1); seqID <= eventCount; seqID++ {
+		dropped, err := rb.Push(&pb.Event{SeqId: seqID})
+		if !assert.NoError(t, err) || !assert.Nil(t, dropped) {
+			break
+		}
+	}
+	pushingDone.Store(true)
+	wg.Wait()
+
+	expected := make([]uint64, eventCount)
+	for i := range expected {
+		expected[i] = uint64(i + 1)
+	}
+	for _, id := range subscriberIDs {
+		assert.Equal(t, expected, received[id], "subscriber %d", id)
 	}
 }
 
@@ -565,7 +643,7 @@ func TestSeekToEnd(t *testing.T) {
 		// Construct a buffer where end has wrapped around to index 0 so that the last
 		// event is at the highest index. SeekToEnd must use modular arithmetic to find it.
 		rb := &MultiCursorRingBuffer{
-			buffer: []*RingEntry{nil, entry(1), entry(2), entry(3), entry(4)},
+			buffer: slots(nil, entry(1), entry(2), entry(3), entry(4)),
 			start:  1,
 			end:    0,
 			cursors: map[int]*SubscriberCursor{
@@ -582,30 +660,25 @@ func TestSeekToEnd(t *testing.T) {
 		assert.Equal(t, 0, rb.cursors[1].ackCursor)
 	})
 
-	// This test is intentionally commented out, but can be used to prove/examine the existence of
-	// various races that are deemed acceptable in the design of the multicursor ring buffer.
-	//
-	// t.Run("seek-to-end race with concurrent push is benign", func(t *testing.T) {
-	//  rb := NewMultiCursorRingBuffer(8, 4)
-	//  rb.AddCursor(1)
-	//  // Pre-fill so wrap-around is plausible.
-	//  for i := 1; i <= 8; i++ {
-	//      rb.Push(&pb.Event{SeqId: uint64(i)})
-	//  }
-
-	// 	var wg sync.WaitGroup
-	// 	wg.Add(1)
-	// 	go func() {
-	// 		defer wg.Done()
-	// 		for i := 9; i <= 10000; i++ {
-	// 			rb.Push(&pb.Event{SeqId: uint64(i)})
-	// 		}
-	// 	}()
-	// 	for range 1000 {
-	// 		_, _ = rb.SeekToEnd(1)
-	// 	}
-	// 	wg.Wait()
-	// })
+	t.Run("returns a pushed seqID while events are being pushed", func(t *testing.T) {
+		const eventCount = 10000
+		rb := NewMultiCursorRingBuffer(8, 4)
+		rb.AddCursor(1)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for seqID := uint64(1); seqID <= eventCount; seqID++ {
+				_, _ = rb.Push(&pb.Event{SeqId: seqID})
+			}
+		})
+		for range 1000 {
+			lastSeqID, err := rb.SeekToEnd(1)
+			assert.NoError(t, err)
+			if lastSeqID != NoSeqId {
+				assert.LessOrEqual(t, lastSeqID, uint64(eventCount))
+			}
+		}
+		wg.Wait()
+	})
 }
 
 func TestSearchIndexOfSeqID(t *testing.T) {
