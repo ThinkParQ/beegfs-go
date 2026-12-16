@@ -68,10 +68,11 @@ func NewExecutor(cfg GlobalCfg) (Executor, error) {
 	}, nil
 }
 
-// CallerSysProcAttr makes an index subprocess run with the caller's real uid/gid.
-// The CLI is installed setgid beegfs (to read the group-beegfs auth secret), which
-// otherwise leaves children with egid=beegfs and lets GUFI enforce index and
-// source-tree permissions as the beegfs group rather than the invoking user.
+// CallerSysProcAttr makes an index subprocess run with the caller's real uid and gid. The packaged
+// CLI is setgid. Its main lowers the group with setgid.Drop, so a child of the CLI already starts
+// without it. This credential still matters for a library caller that is setgid
+// and never called Drop. Without it, GUFI would check index and source-tree permissions with that
+// group instead of the caller's.
 func CallerSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{
 		Credential: &syscall.Credential{
