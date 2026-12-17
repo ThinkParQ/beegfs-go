@@ -25,6 +25,7 @@ func NewCmd() *cobra.Command {
 		newRegisterCmd(),
 		newIdCmd(),
 		newTokenCmd(),
+		newMgmtdCmd(),
 	)
 	return cmd
 }

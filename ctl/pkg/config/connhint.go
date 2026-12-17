@@ -24,7 +24,7 @@ func connHint(err error, nonLegacy bool) error {
 	case strings.Contains(msg, "no application protocol"):
 		hint = fmt.Sprintf("the management uses a non-legacy connection protocol, set --%s and --%s", ProtocolKey, MgmtdIdKey)
 	case nonLegacy && strings.Contains(msg, "key pair ID doesn't match"):
-		hint = fmt.Sprintf("the key pair ID of the management differs from --%s, or the management uses the legacy connection protocol", MgmtdIdKey)
+		hint = fmt.Sprintf("the key pair ID of the management differs from --%s or from the one stored in ~/.config/beegfs/known_mgmtd, or the management uses the legacy connection protocol. If its key pair was replaced, verify the new ID and run \"beegfs auth mgmtd forget <address>\"", MgmtdIdKey)
 	case nonLegacy && strings.Contains(msg, "does not look like a TLS handshake"):
 		hint = fmt.Sprintf("the management does not use TLS, it probably uses the legacy connection protocol with TLS disabled, check --%s", ProtocolKey)
 	case strings.Contains(msg, "does not look like a TLS handshake"):

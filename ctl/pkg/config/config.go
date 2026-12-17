@@ -305,7 +305,7 @@ func UncheckedManagementClient() (*beegrpc.Mgmtd, error) {
 func managementClient(checkFsUUID bool) (*beegrpc.Mgmtd, error) {
 	log, _ := GetLogger()
 
-	crypto, _, err := ConnCrypto()
+	crypto, err := ConnCrypto()
 	if err != nil {
 		return nil, err
 	}
@@ -724,7 +724,7 @@ func NodeStore(ctx context.Context) (*beemsg.NodeStore, error) {
 		return nil, err
 	}
 
-	crypto, mgmtdID, err := ConnCrypto()
+	crypto, err := ConnCrypto()
 	if err != nil {
 		return nil, err
 	}
@@ -733,6 +733,10 @@ func NodeStore(ctx context.Context) (*beemsg.NodeStore, error) {
 	// globalConfig don't affect them!
 	nodeStore = beemsg.NewNodeStore(viper.GetDuration(ConnTimeoutKey), mgmtd.GetAuthSecret())
 	if crypto != nil {
+		mgmtdID, err := MgmtdID(mgmtd.GetAddress(), crypto)
+		if err != nil {
+			return nil, err
+		}
 		nodeStore.SetConnCrypto(crypto, mgmtdID)
 	}
 

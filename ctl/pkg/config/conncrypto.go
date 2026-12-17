@@ -19,24 +19,23 @@ import (
 )
 
 var (
-	connCryptoOnce    sync.Once
-	connCrypto        *util.ConnCrypto
-	connCryptoMgmtdID beecrypt.KeyPairID
-	connCryptoErr     error
+	connCryptoOnce sync.Once
+	connCrypto     *util.ConnCrypto
+	connCryptoErr  error
 )
 
-func ConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
+func ConnCrypto() (*util.ConnCrypto, error) {
 	connCryptoOnce.Do(func() {
-		connCrypto, connCryptoMgmtdID, connCryptoErr = loadConnCrypto()
+		connCrypto, connCryptoErr = loadConnCrypto()
 	})
-	return connCrypto, connCryptoMgmtdID, connCryptoErr
+	return connCrypto, connCryptoErr
 }
 
-func loadConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
+func loadConnCrypto() (*util.ConnCrypto, error) {
 	var mode beecrypt.TransportMode
 	switch protocol := strings.ToLower(viper.GetString(ProtocolKey)); protocol {
 	case "", ProtocolLegacy:
-		return nil, beecrypt.KeyPairID{}, nil
+		return nil, nil
 	case "plain":
 		mode = beecrypt.TransportModePlain
 	case "authenticated":
@@ -46,45 +45,40 @@ func loadConnCrypto() (*util.ConnCrypto, beecrypt.KeyPairID, error) {
 	case "encrypted-fips":
 		mode = beecrypt.TransportModeEncryptedFIPS
 	default:
-		return nil, beecrypt.KeyPairID{}, fmt.Errorf("invalid --%s %q (valid: legacy, plain, authenticated, encrypted, encrypted-fips)", ProtocolKey, protocol)
+		return nil, fmt.Errorf("invalid --%s %q (valid: legacy, plain, authenticated, encrypted, encrypted-fips)", ProtocolKey, protocol)
 	}
 
 	kxGroup, err := parseKxGroups(viper.GetString(KeyExchangeGroupsKey))
 	if err != nil {
-		return nil, beecrypt.KeyPairID{}, err
+		return nil, err
 	}
 
 	checkCfg := beecrypt.Config{Role: beecrypt.RoleInitiator, Mode: mode, KxGroup: beecrypt.KxGroupSecP384r1}
 	if checkCfg.Check() != nil {
-		return nil, beecrypt.KeyPairID{}, fmt.Errorf("--%s %s is not FIPS compliant and not available in FIPS mode, use encrypted-fips instead", ProtocolKey, viper.GetString(ProtocolKey))
+		return nil, fmt.Errorf("--%s %s is not FIPS compliant and not available in FIPS mode, use encrypted-fips instead", ProtocolKey, viper.GetString(ProtocolKey))
 	}
 	checkCfg.KxGroup = kxGroup
 	if err := checkCfg.Check(); errors.Is(err, beecrypt.ErrFIPS) {
-		return nil, beecrypt.KeyPairID{}, fmt.Errorf("--%s %s is not FIPS compliant and not available in FIPS mode", KeyExchangeGroupsKey, kxGroup.Resolve(mode))
+		return nil, fmt.Errorf("--%s %s is not FIPS compliant and not available in FIPS mode", KeyExchangeGroupsKey, kxGroup.Resolve(mode))
 	} else if err != nil {
-		return nil, beecrypt.KeyPairID{}, fmt.Errorf("checking --%s %s: %w", KeyExchangeGroupsKey, kxGroup.Resolve(mode), err)
+		return nil, fmt.Errorf("checking --%s %s: %w", KeyExchangeGroupsKey, kxGroup.Resolve(mode), err)
 	}
 
 	if viper.GetBool(TlsDisableKey) {
-		return nil, beecrypt.KeyPairID{}, fmt.Errorf("--%s cannot be used with --%s %s, gRPC always uses TLS there", TlsDisableKey, ProtocolKey, viper.GetString(ProtocolKey))
-	}
-
-	mgmtdID, err := beecrypt.ParseKeyPairID(viper.GetString(MgmtdIdKey))
-	if err != nil {
-		return nil, beecrypt.KeyPairID{}, fmt.Errorf("--%s must be set to the management's key pair ID (sha256:<64 hex digits>): %w", MgmtdIdKey, err)
+		return nil, fmt.Errorf("--%s cannot be used with --%s %s, gRPC always uses TLS there", TlsDisableKey, ProtocolKey, viper.GetString(ProtocolKey))
 	}
 
 	path, err := FindKeyFile()
 	if err != nil {
-		return nil, beecrypt.KeyPairID{}, err
+		return nil, err
 	}
 
 	keyPair, err := LoadKeyFile(path)
 	if err != nil {
-		return nil, beecrypt.KeyPairID{}, err
+		return nil, err
 	}
 
-	return &util.ConnCrypto{KeyPair: keyPair, Mode: mode, KxGroup: kxGroup}, mgmtdID, nil
+	return &util.ConnCrypto{KeyPair: keyPair, Mode: mode, KxGroup: kxGroup}, nil
 }
 
 var KeyExchangeGroupsDefault = beecrypt.KxGroupDefault.String()

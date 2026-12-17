@@ -308,7 +308,7 @@ func describeMounts(clients []procfs.Client, log *logger.Logger) string {
 // newMgmtdClient creates a management client for addr with the TLS settings from viper. Creating
 // the client does not connect. The connection is made by the first RPC.
 func newMgmtdClient(addr string, cert []byte, authSecret []byte) (*beegrpc.Mgmtd, error) {
-	crypto, mgmtdID, err := ConnCrypto()
+	crypto, err := ConnCrypto()
 	if err != nil {
 		return nil, err
 	}
@@ -318,6 +318,10 @@ func newMgmtdClient(addr string, cert []byte, authSecret []byte) (*beegrpc.Mgmtd
 	)
 
 	if crypto != nil {
+		mgmtdID, err := MgmtdID(addr, crypto)
+		if err != nil {
+			return nil, err
+		}
 		return beegrpc.NewMgmtd(
 			addr,
 			beegrpc.WithKeyPair(crypto.KeyPair, crypto.Mode, crypto.KxGroup, mgmtdID),

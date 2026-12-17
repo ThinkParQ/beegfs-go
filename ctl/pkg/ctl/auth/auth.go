@@ -66,7 +66,7 @@ func Register(ctx context.Context, keyFile string, name string, token string) (R
 		return RegisterResult{KeyFile: keyFile, GeneratedKey: generated}, err
 	}
 
-	crypto, _, err := config.ConnCrypto()
+	crypto, err := config.ConnCrypto()
 	if err != nil {
 		return RegisterResult{}, err
 	}

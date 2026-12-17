@@ -103,6 +103,7 @@ func Execute() int {
 	// Initialize global config that can be later accessed through Viper.
 	cmdConfig.InitGlobalFlags(cmd)
 	defer cmdConfig.Cleanup()
+	config.ConfirmMgmtdID = auth.ConfirmMgmtdID
 	// WARNING: Configuration in Viper is not set at this point based on user provided flags. This
 	// does not happen until after a command is executed and all configuration is merged together.
 	// To add functionality that should run before all commands that depends on global configuration

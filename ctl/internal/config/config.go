@@ -60,13 +60,14 @@ func InitGlobalFlags(cmd *cobra.Command) {
 	To allow use by non-root users, ensure the file is owned by the "beegfs" group and has group read permissions.`, config.ManagementAddrKey, config.BeeGFSMgmtdAddrAuto, config.AuthFileKey))
 
 	cmd.PersistentFlags().String(config.ProtocolKey, config.ProtocolLegacy, fmt.Sprintf(`The connection protocol for BeeMsg and gRPC: legacy, plain, authenticated, encrypted or encrypted-fips.
-	Must match the configuration of the BeeGFS services. With any protocol other than legacy, --%s is required, a key file is needed (see --%s), --%s is not allowed and --%s, --%s and the other TLS options are ignored.`, config.MgmtdIdKey, config.KeyFileKey, config.TlsDisableKey, config.AuthFileKey, config.AuthDisableKey))
+	Must match the configuration of the BeeGFS services. With any protocol other than legacy, --%s is required unless confirmed on a terminal, a key file is needed (see --%s), --%s is not allowed and --%s, --%s and the other TLS options are ignored.`, config.MgmtdIdKey, config.KeyFileKey, config.TlsDisableKey, config.AuthFileKey, config.AuthDisableKey))
 	cmd.PersistentFlags().String(config.KeyExchangeGroupsKey, config.KeyExchangeGroupsDefault, fmt.Sprintf(`The TLS key exchange groups for BeeMsg and gRPC: %s.
 	Must match the configuration of the BeeGFS services. %q selects secp256r1 with plain and authenticated, and secp384r1mlkem1024-fallback with encrypted and encrypted-fips.
 	The -fallback values also accept the classic part of the hybrid group. The x25519 values are not available in FIPS mode. Ignored with --%s legacy.`, config.KeyExchangeGroupsValues(), config.KeyExchangeGroupsDefault, config.ProtocolKey))
 	cmd.PersistentFlags().String(config.KeyFileKey, "", fmt.Sprintf(`The PKCS#8 PEM private key file identifying this client.
 	If not set, ~/.config/beegfs/key.pem is used, or %s if the first does not exist. Create a key file with "beegfs auth key generate".`, config.SystemKeyFile))
-	cmd.PersistentFlags().String(config.MgmtdIdKey, "", "The key pair ID of the management (sha256:<64 hex digits>).")
+	cmd.PersistentFlags().String(config.MgmtdIdKey, "", `The key pair ID of the management (sha256:<64 hex digits>).
+	If not set, the ID stored in ~/.config/beegfs/known_mgmtd for the management address is used. If none is stored, it is shown on the terminal for confirmation and stored.`)
 	cmd.PersistentFlags().Duration(config.ConnTimeoutKey, time.Millisecond*500, "Maximum time to attempt establishing non-gRPC connections.")
 
 	cmd.PersistentFlags().Int8(config.LogLevelKey, 0, fmt.Sprintf(`By default all logging is disabled example for fatal errors. 
