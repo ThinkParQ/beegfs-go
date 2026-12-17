@@ -478,48 +478,62 @@ func TestJobGobDecodeIgnoresTrailingValues(t *testing.T) {
 	assert.Equal(t, job.GetId(), decoded.GetId())
 }
 
-// TestJobGobKeepsStarted checks that a part's Started field keeps its presence through GobEncode
-// and GobDecode. Plain gob decodes Started=false as unset, which means the part started, so a
-// cancelled download would stub its file. It also checks that an older version, which decodes the
-// work results with plain gob and stops, still reads a job this version stored.
-func TestJobGobKeepsStarted(t *testing.T) {
+// TestJobGobKeepsNeverAllowedToStart checks the work results' NeverAllowedToStart through GobEncode
+// and GobDecode. A download abort restores the file only when every request was never allowed to
+// start, so a lost true would stub a file, and a lost false would restore a written one. It also
+// checks two older layouts:
+//   - Builds that recorded the parts that had not started stored them in the slot before the cancel
+//     record. The slot is dropped and the cancel record still decodes.
+//   - An older version decodes the work results with plain gob and stops. It still reads a job this
+//     version stored.
+func TestJobGobKeepsNeverAllowedToStart(t *testing.T) {
 	job, err := New(beeremote.JobRequest_builder{
 		Path:                "/test/file",
 		RemoteStorageTarget: 1,
-		Mock:                flex.MockJob_builder{NumTestSegments: 1}.Build(),
+		Mock:                flex.MockJob_builder{NumTestSegments: 2}.Build(),
 	}.Build())
 	require.NoError(t, err)
-	job.WorkResults["0"] = worker.WorkResult{
-		AssignedNode: "node1",
-		WorkResult: flex.Work_builder{
-			RequestId: "0",
-			Parts: []*flex.Work_Part{
-				flex.Work_Part_builder{PartNumber: 1, Started: new(false)}.Build(),
-				flex.Work_Part_builder{PartNumber: 2, Started: new(true)}.Build(),
-				flex.Work_Part_builder{PartNumber: 3}.Build(),
-			},
-		}.Build(),
-	}
+	job.WorkResults["0"] = worker.WorkResult{AssignedNode: "node1", NeverAllowedToStart: true,
+		WorkResult: &flex.Work{RequestId: "0", Parts: []*flex.Work_Part{{PartNumber: 1}}}}
+	job.WorkResults["1"] = worker.WorkResult{AssignedNode: "node1",
+		WorkResult: &flex.Work{RequestId: "1", Parts: []*flex.Work_Part{{PartNumber: 2}}}}
+	job.cancel = cancelRecord{From: beeremote.Job_RUNNING, Forced: true}
+
 	data, err := job.GobEncode()
 	require.NoError(t, err)
-
 	decoded := &Job{}
 	require.NoError(t, decoded.GobDecode(data))
-	parts := decoded.WorkResults["0"].WorkResult.GetParts()
-	require.Len(t, parts, 3)
-	assert.True(t, parts[0].HasStarted() && !parts[0].GetStarted(), "part 1 must keep Started=false")
-	assert.True(t, parts[1].HasStarted() && parts[1].GetStarted(), "part 2 must keep Started=true")
-	assert.False(t, parts[2].HasStarted(), "part 3 must keep Started unset")
+	assert.True(t, decoded.WorkResults["0"].NeverAllowedToStart)
+	assert.False(t, decoded.WorkResults["1"].NeverAllowedToStart)
+	assert.Equal(t, job.cancel, decoded.cancel)
 
-	// Decode the way older versions do: segments, then work results, then stop.
-	jobFieldLength := binary.BigEndian.Uint16(data[:2])
-	dec := gob.NewDecoder(bytes.NewReader(data[2+jobFieldLength:]))
-	var segments []*Segment
-	require.NoError(t, dec.Decode(&segments))
-	var workResults map[string]worker.WorkResult
-	require.NoError(t, dec.Decode(&workResults))
-	assert.Equal(t, "node1", workResults["0"].AssignedNode)
-	assert.Len(t, workResults["0"].WorkResult.GetParts(), 3)
+	t.Run("a filled slot before the cancel record is dropped", func(t *testing.T) {
+		jobData, err := proto.Marshal(job.Job)
+		require.NoError(t, err)
+		var buf bytes.Buffer
+		enc := gob.NewEncoder(&buf)
+		require.NoError(t, enc.Encode(job.Segments))
+		require.NoError(t, enc.Encode(job.WorkResults))
+		require.NoError(t, enc.Encode(map[string][]int{"0": {0}}))
+		require.NoError(t, enc.Encode(job.cancel))
+		length := binary.BigEndian.AppendUint16(nil, uint16(len(jobData)))
+
+		decoded := &Job{}
+		require.NoError(t, decoded.GobDecode(slices.Concat(length, jobData, buf.Bytes())))
+		assert.Equal(t, job.cancel, decoded.cancel)
+		assert.Len(t, decoded.WorkResults, 2)
+	})
+
+	t.Run("an older version reads the work results and stops", func(t *testing.T) {
+		jobFieldLength := binary.BigEndian.Uint16(data[:2])
+		dec := gob.NewDecoder(bytes.NewReader(data[2+jobFieldLength:]))
+		var segments []*Segment
+		require.NoError(t, dec.Decode(&segments))
+		var workResults map[string]worker.WorkResult
+		require.NoError(t, dec.Decode(&workResults))
+		assert.Equal(t, "node1", workResults["0"].AssignedNode)
+		assert.Len(t, workResults["0"].WorkResult.GetParts(), 1)
+	})
 }
 
 // TestNewCleansPath checks that New records a job under the cleaned path, so every spelling of a
@@ -546,8 +560,9 @@ func TestNewCleansPath(t *testing.T) {
 }
 
 // TestWorkResultsForRST checks that Complete hands the RST a result with parts for every request,
-// and that the recorded results do not change. Results that do not match the requests are an error
-// for a finish. For an abort they get the segment's parts with unknown progress.
+// that MayHaveWritten is the inverse of the recorded NeverAllowedToStart, and that the recorded
+// results do not change. Results that do not match the requests are an error for a finish. For an
+// abort they get the segment's parts and count as ones that may have written.
 func TestWorkResultsForRST(t *testing.T) {
 	newJob := func(results map[string]worker.WorkResult) *Job {
 		job := &Job{Job: &beeremote.Job{Id: "job-1"}, WorkResults: results}
@@ -559,8 +574,8 @@ func TestWorkResultsForRST(t *testing.T) {
 		return job
 	}
 	completed := worker.WorkResult{WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_COMPLETED},
-		Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}}}}
-	neverSent := worker.WorkResult{WorkResult: &flex.Work{RequestId: "1", Status: &flex.Work_Status{State: flex.Work_CANCELLED}}}
+		Parts: []*flex.Work_Part{{PartNumber: 1, Completed: true}}}}
+	neverSent := worker.WorkResult{NeverAllowedToStart: true, WorkResult: &flex.Work{RequestId: "1", Status: &flex.Work_Status{State: flex.Work_CANCELLED}}}
 
 	t.Run("every request gets its parts", func(t *testing.T) {
 		job := newJob(map[string]worker.WorkResult{"0": completed, "1": neverSent})
@@ -569,11 +584,13 @@ func TestWorkResultsForRST(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Len(t, results, 2)
-		assert.Same(t, completed.WorkResult, results[0], "a result with parts is passed as it is")
+		assert.True(t, proto.Equal(completed.WorkResult, &flex.Work{RequestId: "0", Status: completed.WorkResult.GetStatus(), Parts: results[0].GetParts()}), "a result with parts keeps them")
+		assert.True(t, results[0].GetMayHaveWritten(), "a request remote let start may have written")
+		assert.False(t, completed.WorkResult.GetMayHaveWritten(), "the recorded result must not change")
 		require.Len(t, results[1].GetParts(), 1)
 		assert.Equal(t, int32(2), results[1].GetParts()[0].GetPartNumber())
-		assert.False(t, results[1].GetParts()[0].GetStarted())
 		assert.False(t, results[1].GetParts()[0].GetCompleted())
+		assert.False(t, results[1].GetMayHaveWritten(), "a request remote never let start wrote nothing")
 		assert.Equal(t, flex.Work_CANCELLED, results[1].GetStatus().GetState(), "the recorded state is kept")
 		assert.Empty(t, neverSent.WorkResult.GetParts(), "the recorded result must not change")
 	})
@@ -595,41 +612,43 @@ func TestWorkResultsForRST(t *testing.T) {
 		assert.ErrorContains(t, err, "has 2 parts but its segment has 1")
 	})
 
-	assertProgressUnknown := func(t *testing.T, result *flex.Work, partNumber int32) {
+	assertSegmentPartsMayHaveWritten := func(t *testing.T, result *flex.Work, partNumber int32) {
 		t.Helper()
 		require.Len(t, result.GetParts(), 1)
 		assert.Equal(t, partNumber, result.GetParts()[0].GetPartNumber())
-		assert.Nil(t, result.GetParts()[0].Started, "progress must read as unknown")
 		assert.False(t, result.GetParts()[0].GetCompleted())
+		assert.True(t, result.GetMayHaveWritten(), "a result that does not match may have written")
 	}
 
 	t.Run("an abort fills a result whose part count differs from its segment", func(t *testing.T) {
 		extraPart := worker.WorkResult{WorkResult: &flex.Work{RequestId: "0", Status: &flex.Work_Status{State: flex.Work_COMPLETED},
-			Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true), Completed: true}, {PartNumber: 2, Started: new(true), Completed: true}}}}
+			Parts: []*flex.Work_Part{{PartNumber: 1, Completed: true}, {PartNumber: 2, Completed: true}}},
+			NeverAllowedToStart: true}
 
 		results, err := newJob(map[string]worker.WorkResult{"0": extraPart, "1": neverSent}).workResultsForRST(true)
 
 		require.NoError(t, err)
 		require.Len(t, results, 2)
-		assertProgressUnknown(t, results[0], 1)
+		assertSegmentPartsMayHaveWritten(t, results[0], 1)
 		assert.Equal(t, flex.Work_COMPLETED, results[0].GetStatus().GetState(), "the recorded state is kept")
 		assert.Len(t, extraPart.WorkResult.GetParts(), 2, "the recorded result must not change")
-		assert.False(t, results[1].GetParts()[0].GetStarted(), "a result without parts still never ran")
+		assert.False(t, results[1].GetMayHaveWritten(), "a result without parts that was never let start wrote nothing")
 	})
 
 	t.Run("an abort fills a missing result and keeps a result for an unknown request", func(t *testing.T) {
 		unknown := worker.WorkResult{WorkResult: &flex.Work{RequestId: "7", Status: &flex.Work_Status{State: flex.Work_CANCELLED},
-			Parts: []*flex.Work_Part{{PartNumber: 1, Started: new(true)}}}}
+			Parts: []*flex.Work_Part{{PartNumber: 1}}}}
 
 		results, err := newJob(map[string]worker.WorkResult{"0": completed, "7": unknown}).workResultsForRST(true)
 
 		require.NoError(t, err)
 		require.Len(t, results, 3)
-		assert.Same(t, completed.WorkResult, results[0])
-		assertProgressUnknown(t, results[1], 2)
+		assert.Equal(t, "0", results[0].GetRequestId())
+		assertSegmentPartsMayHaveWritten(t, results[1], 2)
 		assert.Equal(t, "1", results[1].GetRequestId())
 		assert.Equal(t, "job-1", results[1].GetJobId())
-		assert.Same(t, unknown.WorkResult, results[2])
+		assert.Equal(t, "7", results[2].GetRequestId())
+		assert.True(t, results[2].GetMayHaveWritten(), "a result for an unknown request keeps its recorded flag")
 	})
 }
 
@@ -801,7 +820,6 @@ func TestCheckPartsMatchSegment(t *testing.T) {
 	reported := func(segment *flex.WorkRequest_Segment) []*flex.Work_Part {
 		parts := rst.NewWorkParts(segment)
 		for _, part := range parts {
-			part.Started = new(true)
 			part.Completed = true
 			part.EntityTag = "etag"
 		}
@@ -857,6 +875,6 @@ func TestCheckPartsMatchSegment(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		assert.Equal(t, rst.NewWorkParts(segment)[1].GetOffsetStart(), results[0].GetParts()[1].GetOffsetStart(), "an abort gets the segment's parts")
-		assert.Nil(t, results[0].GetParts()[0].Started, "with their progress unknown")
+		assert.True(t, results[0].GetMayHaveWritten(), "and counts the request as one that may have written")
 	})
 }

@@ -1281,8 +1281,6 @@ func TestNewWorkParts(t *testing.T) {
 	require.Len(t, parts, 2)
 	for i, part := range parts {
 		assert.Equal(t, int32(3+i), part.GetPartNumber())
-		require.NotNil(t, part.Started, "a recorded part must say it has not started")
-		assert.False(t, part.GetStarted())
 		assert.False(t, part.GetCompleted())
 	}
 	assert.Equal(t, int64(0), parts[0].GetOffsetStart())
@@ -1291,5 +1289,5 @@ func TestNewWorkParts(t *testing.T) {
 
 	parts = NewWorkParts(nil)
 	require.Len(t, parts, 1)
-	assert.Nil(t, parts[0].Started)
+	assert.True(t, proto.Equal(&flex.Work_Part{}, parts[0]), "a nil segment gets one empty part")
 }

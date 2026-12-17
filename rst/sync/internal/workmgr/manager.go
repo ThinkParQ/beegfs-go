@@ -839,7 +839,23 @@ func (m *Manager) initScheduler(priority int, start string, stop string) (entrie
 // The job entry indexes the request so UpdateWork can find it. It is written before the journal
 // entry, so a committed request is always indexed. If the journal commit then fails, the index entry
 // is removed again.
+//
+// A request this node already holds is handled by whether remote allowed it to start (see
+// workEntry.StartAllowed):
+//   - Allowed: it may have written, so this answers AlreadyExists and remote adopts it.
+//   - Not allowed: it never wrote. It comes from an older plan of the job that remote never
+//     committed, for example one replayed from the journal after both services restarted. The old
+//     copy is cancelled and this request replaces it, because remote's new plan may cut the file
+//     differently. Adopting the old copy would leave a request remote refuses to start, and the job
+//     would never end.
+//   - If the old copy cannot be removed, this answers AlreadyExists, as before.
 func (m *Manager) SubmitWorkRequest(wr *flex.WorkRequest) (*flex.Work, error) {
+	return m.submitWorkRequest(wr, true)
+}
+
+// submitWorkRequest is SubmitWorkRequest. mayReplace is false after one replacement, so a copy that
+// could not be removed answers AlreadyExists instead of being replaced again.
+func (m *Manager) submitWorkRequest(wr *flex.WorkRequest, mayReplace bool) (*flex.Work, error) {
 	releaseRPC, err := m.admitRPC()
 	if err != nil {
 		return nil, err
@@ -879,9 +895,19 @@ func (m *Manager) SubmitWorkRequest(wr *flex.WorkRequest) (*flex.Work, error) {
 		}
 	}
 
-	if _, ok := job.Value[workRequestId]; ok {
+	if existingID, ok := job.Value[workRequestId]; ok {
 		releaseJob()
-		return nil, status.Errorf(codes.AlreadyExists, "%s", fmt.Errorf("already handling work request ID %s for job ID %s (refusing to create duplicate entries)", workRequestId, jobId))
+		if !mayReplace || m.startWasAllowed(existingID) {
+			return nil, status.Errorf(codes.AlreadyExists, "%s", fmt.Errorf("already handling work request ID %s for job ID %s (refusing to create duplicate entries)", workRequestId, jobId))
+		}
+		m.log.Info("replacing a copy of the work request that remote never allowed to start", zap.String("jobID", jobId), zap.String("requestID", workRequestId), zap.String("submissionID", existingID))
+		// A cancel ends a copy that waits for remote's answer at once, see askToStart. It removes
+		// the journal and job index entries, also when it answers with an error for the copy's
+		// state, so the second call below sees whether the copy is gone.
+		if _, err := m.UpdateWork(flex.UpdateWorkRequest_builder{JobId: jobId, RequestId: workRequestId, NewState: flex.UpdateWorkRequest_CANCELLED}.Build()); err != nil && status.Code(err) != codes.NotFound {
+			m.log.Debug("cancelling the copy that is being replaced returned an error", zap.String("jobID", jobId), zap.String("requestID", workRequestId), zap.Error(err))
+		}
+		return m.submitWorkRequest(wr, false)
 	}
 
 	// Have the MapStore auto generate the submission ID based. This will be a base 36 encoded
@@ -939,6 +965,20 @@ func (m *Manager) SubmitWorkRequest(wr *flex.WorkRequest) (*flex.Work, error) {
 	)
 
 	return workResult.Work, nil
+}
+
+// startWasAllowed reports whether remote allowed the journal entry submissionID to start. An entry
+// that cannot be read is treated as allowed, so its request is adopted rather than replaced.
+//
+// The read takes no lock, because the worker holds the entry while it waits for remote. The answer
+// cannot change meanwhile: remote holds the job's path lock while it sends this request, and its
+// answer to the worker needs that same lock.
+func (m *Manager) startWasAllowed(submissionID string) bool {
+	entry, err := m.workJournal.GetEntry(submissionID)
+	if err != nil {
+		return !errors.Is(err, kvstore.ErrEntryNotInDB)
+	}
+	return entry.Value.StartAllowed
 }
 
 // UpdateWork will attempt to modify the state of the specified work request if it exists on this

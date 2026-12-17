@@ -334,9 +334,8 @@ func TestSubmitWorkRequest(t *testing.T) {
 	resp, err := mgr.SubmitWorkRequest(testRequest1)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
-	// Trying to submit the same request twice should return an error:
-	_, err = mgr.SubmitWorkRequest(testRequest1)
-	require.Error(t, err)
+	// A second copy of the same request is replaced or refused depending on whether remote already
+	// allowed the first to start. TestStartWaitsForRemote covers both, because here it is a race.
 
 	// Then simulate the RST returning an error (note if an error happens the state is always failed):
 	mockRST.On("ExecuteWorkRequestPart", mock.Anything, matchJobAndRequestID("1", "0"), mock.Anything).Return(fmt.Errorf("test wants an error")).Times(1)
@@ -1578,4 +1577,171 @@ func TestRPCsRejectedAfterStop(t *testing.T) {
 	work, err = mgr.UpdateWork(flex.UpdateWorkRequest_builder{JobId: "0", RequestId: "0", NewState: flex.UpdateWorkRequest_CANCELLED}.Build())
 	require.Nil(t, work)
 	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+// TestStartWaitsForRemote covers the start of a work request. A node writes nothing until remote
+// answered OK to the request's RUNNING report, see askToStart.
+func TestStartWaitsForRemote(t *testing.T) {
+	startTestManager := func(t *testing.T) (*Manager, *rst.MockClient, *beeremote.MockProvider) {
+		t.Helper()
+		mgr, deferredFuncs, err := getTestManager(t)
+		t.Cleanup(func() {
+			mgr.Stop()
+			for i := len(deferredFuncs) - 1; i >= 0; i-- {
+				deferredFuncs[i](t)
+			}
+		})
+		require.NoError(t, err)
+		mockRST := &rst.MockClient{}
+		mgr.remoteStorageTargets.SetMockClientForTesting(0, mockRST)
+		mockBeeRemote, _ := mgr.beeRemoteClient.Provider.(*beeremote.MockProvider)
+		mockRST.On("IsWorkRequestReady", matchJobAndRequestID("0", "0")).Return(true, time.Duration(0), nil)
+		return mgr, mockRST, mockBeeRemote
+	}
+
+	for _, code := range []codes.Code{codes.NotFound, codes.Aborted} {
+		t.Run("a request remote refuses to start is discarded without writing: "+code.String(), func(t *testing.T) {
+			mgr, mockRST, mockBeeRemote := startTestManager(t)
+			mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_RUNNING)).Return(status.Error(code, "test refuses the start")).Times(1)
+
+			_, err := mgr.SubmitWorkRequest(proto.Clone(baseTestRequest).(*flex.WorkRequest))
+			require.NoError(t, err)
+
+			require.Eventually(t, func() bool { return assertDBEntriesLenForTesting(mgr, 0) == nil }, 5*time.Second, 25*time.Millisecond,
+				"a refused request must leave no journal or job entry")
+			mockRST.AssertNotCalled(t, "ExecuteWorkRequestPart", mock.Anything, mock.Anything, mock.Anything)
+			mockBeeRemote.AssertExpectations(t)
+		})
+	}
+
+	t.Run("a request waits until remote can answer, then writes", func(t *testing.T) {
+		mgr, mockRST, mockBeeRemote := startTestManager(t)
+		mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_RUNNING)).Return(status.Error(codes.Unavailable, "test remote is down")).Times(1)
+		mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_RUNNING)).Return(nil).Times(1)
+		mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_COMPLETED)).Return(nil).Times(1)
+		mockRST.On("ExecuteWorkRequestPart", mock.Anything, matchJobAndRequestID("0", "0"), mock.Anything).Return(nil).Times(2)
+
+		_, err := mgr.SubmitWorkRequest(proto.Clone(baseTestRequest).(*flex.WorkRequest))
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool { return assertDBEntriesLenForTesting(mgr, 0) == nil }, 10*time.Second, 25*time.Millisecond)
+		mockRST.AssertExpectations(t)
+		mockBeeRemote.AssertExpectations(t)
+	})
+
+	t.Run("a copy remote never allowed to start is replaced by a new copy of the request", func(t *testing.T) {
+		mgr, mockRST, mockBeeRemote := startTestManager(t)
+		asking := make(chan struct{})
+		var once sync.Once
+		// The first copy waits for remote's answer until it is cancelled. The second copy may start.
+		mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_RUNNING)).Return(nil, func(ctx context.Context) error {
+			once.Do(func() { close(asking) })
+			<-ctx.Done()
+			return status.Error(codes.Canceled, ctx.Err().Error())
+		}).Times(1)
+		mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_RUNNING)).Return(nil).Times(1)
+		mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_COMPLETED)).Return(nil).Times(1)
+		mockRST.On("ExecuteWorkRequestPart", mock.Anything, matchJobAndRequestID("0", "0"), mock.Anything).Return(nil).Times(2)
+
+		_, err := mgr.SubmitWorkRequest(proto.Clone(baseTestRequest).(*flex.WorkRequest))
+		require.NoError(t, err)
+		select {
+		case <-asking:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the worker never asked remote to start the request")
+		}
+
+		replaced := make(chan error, 1)
+		go func() {
+			_, err := mgr.SubmitWorkRequest(proto.Clone(baseTestRequest).(*flex.WorkRequest))
+			replaced <- err
+		}()
+		select {
+		case err := <-replaced:
+			require.NoError(t, err, "a copy that never started must be replaced, not adopted")
+		case <-time.After(5 * time.Second):
+			t.Fatal("the replacement waited for remote's answer to the old copy")
+		}
+
+		require.Eventually(t, func() bool { return assertDBEntriesLenForTesting(mgr, 0) == nil }, 10*time.Second, 25*time.Millisecond)
+		mockRST.AssertExpectations(t)
+		mockBeeRemote.AssertExpectations(t)
+	})
+
+	t.Run("a copy remote allowed to start is not replaced", func(t *testing.T) {
+		mgr, mockRST, mockBeeRemote := startTestManager(t)
+		writing := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_RUNNING)).Return(nil).Times(1)
+		mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_COMPLETED)).Return(nil).Times(1)
+		mockRST.On("ExecuteWorkRequestPart", mock.Anything, matchJobAndRequestID("0", "0"), mock.Anything).Run(func(mock.Arguments) {
+			once.Do(func() { close(writing) })
+			<-release
+		}).Return(nil).Times(2)
+
+		_, err := mgr.SubmitWorkRequest(proto.Clone(baseTestRequest).(*flex.WorkRequest))
+		require.NoError(t, err)
+		select {
+		case <-writing:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the request never started writing")
+		}
+
+		// A replacement would cancel the writing copy and wait for it, so the call is bounded.
+		resubmitted := make(chan error, 1)
+		go func() {
+			_, err := mgr.SubmitWorkRequest(proto.Clone(baseTestRequest).(*flex.WorkRequest))
+			resubmitted <- err
+		}()
+		select {
+		case err = <-resubmitted:
+			close(release)
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("the resubmission waited for the writing copy, so it tried to replace it")
+		}
+
+		assert.Equal(t, codes.AlreadyExists, status.Code(err), "a copy that may have written must be adopted: %v", err)
+		require.Eventually(t, func() bool { return assertDBEntriesLenForTesting(mgr, 0) == nil }, 10*time.Second, 25*time.Millisecond)
+		mockRST.AssertExpectations(t)
+	})
+
+	t.Run("a cancel during the wait answers CANCELLED at once and nothing is written", func(t *testing.T) {
+		mgr, mockRST, mockBeeRemote := startTestManager(t)
+		asking := make(chan struct{})
+		var once sync.Once
+		mockBeeRemote.On("updateWork", matchRespIDsAndStatus("0", "0", flex.Work_RUNNING)).Return(nil, func(ctx context.Context) error {
+			once.Do(func() { close(asking) })
+			<-ctx.Done()
+			return status.Error(codes.Canceled, ctx.Err().Error())
+		})
+
+		_, err := mgr.SubmitWorkRequest(proto.Clone(baseTestRequest).(*flex.WorkRequest))
+		require.NoError(t, err)
+		select {
+		case <-asking:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the worker never asked remote to start the request")
+		}
+
+		type result struct {
+			work *flex.Work
+			err  error
+		}
+		cancelled := make(chan result, 1)
+		go func() {
+			work, err := mgr.UpdateWork(flex.UpdateWorkRequest_builder{JobId: "0", RequestId: "0", NewState: flex.UpdateWorkRequest_CANCELLED}.Build())
+			cancelled <- result{work, err}
+		}()
+		select {
+		case r := <-cancelled:
+			require.NoError(t, r.err)
+			assert.Equal(t, flex.Work_CANCELLED, r.work.GetStatus().GetState(), r.work.GetStatus().GetMessage())
+		case <-time.After(5 * time.Second):
+			t.Fatal("the cancel waited for remote's answer to the start")
+		}
+		require.Eventually(t, func() bool { return assertDBEntriesLenForTesting(mgr, 0) == nil }, 5*time.Second, 25*time.Millisecond)
+		mockRST.AssertNotCalled(t, "ExecuteWorkRequestPart", mock.Anything, mock.Anything, mock.Anything)
+	})
 }
